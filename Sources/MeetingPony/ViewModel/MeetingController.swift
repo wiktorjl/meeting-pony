@@ -1,0 +1,971 @@
+import AVFoundation
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum SessionMode: Equatable {
+    case liveCall(sourceName: String)
+    case liveDemo
+    case audioImport(fileName: String)
+}
+
+enum RecordingPhase: Equatable {
+    case idle
+    case starting
+    case recording(SessionMode)
+    case finalizing
+    case summarizing
+
+    var isRecording: Bool {
+        if case .recording = self { return true }
+        return false
+    }
+
+    var isBusy: Bool {
+        self != .idle
+    }
+}
+
+enum InspectorTab: String, CaseIterable {
+    case summary = "Summary"
+    case speakers = "Speakers"
+}
+
+enum MicSpeakerMode: String, CaseIterable, Identifiable {
+    case recognizeMultiple = "Multi-Speaker Mic"
+    case onlyYou = "Mic = Only You"
+
+    var id: String { rawValue }
+}
+
+@MainActor
+final class MeetingController: ObservableObject {
+    // MARK: - Published State
+
+    @Published var meetings: [MeetingRecord] = []
+    @Published var selectedMeetingID: UUID?
+    @Published var availableSources: [AudioCaptureSource] = [.allSystemAudio, .microphoneOnly]
+    @Published var selectedSource: AudioCaptureSource = .allSystemAudio
+    @Published var captureMicrophone: Bool = true
+    @Published var micSpeakerMode: MicSpeakerMode = .recognizeMultiple
+    @Published var playDemoAudioOutLoud: Bool = true
+    @Published var demoSpeed: Double = 1.0
+
+    @Published var phase: RecordingPhase = .idle
+    @Published var isRemoteTapActive: Bool = false
+    @Published var isMicCaptureActive: Bool = false
+
+    /// High-frequency state lives in separate objects so it doesn't re-render the whole window.
+    let meters = LiveMeters()
+    let liveCaptions = LiveCaptions()
+    /// When call/system audio carried voice; used to reject mic pickup of the speakers (echo).
+    private let remoteVoiceActivity = VoiceActivityTimeline()
+    var elapsedSeconds: TimeInterval { meters.elapsedSeconds }
+
+    @Published var searchText: String = ""
+    @Published var filterSpeakerID: UUID? = nil
+    @Published var inspectorTab: InspectorTab = .summary
+    @Published var showInspector: Bool = true
+
+    @Published var statusBanner: String? = nil
+    @Published var errorBanner: String? = nil
+
+    // MARK: - Engines
+
+    private let store = MeetingStore()
+    private let summarizer = MeetingSummarizer()
+    private let diarizer = VoiceDiarizer()
+    private let micDiarizer = VoiceDiarizer()
+    private let diarizationQueue = DispatchQueue(label: "com.meetingpony.diarization", qos: .userInitiated)
+    /// Mic attribution runs separately so waiting on one channel's speaker model never delays the other.
+    private let micDiarizationQueue = DispatchQueue(label: "com.meetingpony.diarization.mic", qos: .userInitiated)
+
+    private let systemTap = CoreAudioProcessTap()
+    private let micCapture = MicrophoneCapture()
+    private let fileStreamer = AudioFileStreamer()
+
+    private var remoteTranscriber: LiveTranscriber?
+    private var localTranscriber: LiveTranscriber?
+
+    private var activeMeetingID: UUID?
+    private var localSpeakerProfile: SpeakerProfile?
+    private var cachedRemoteLiveSpeaker: SpeakerProfile?
+    private var cachedMicLiveSpeaker: SpeakerProfile?
+    private var lastRemoteSpeakerPredictAt: TimeInterval = 0
+    private var lastMicSpeakerPredictAt: TimeInterval = 0
+
+    init() {
+        PerfLog.shared.startMainThreadHeartbeat()
+        // Download (first run only) / compile the neural speaker-recognition model in the background
+        NeuralSpeakerEmbedder.shared.loadIfNeeded()
+        SpeakerActivityModelStore.shared.loadIfNeeded()
+        let storeRef = store
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+            storeRef.flushNow()
+        }
+        meetings = store.loadAll().map { record in
+            var m = record
+            m.coalesceSpeakerTurns()
+            return m
+        }
+        selectedMeetingID = meetings.first?.id
+        refreshSources()
+    }
+
+    var selectedMeeting: MeetingRecord? {
+        guard let id = selectedMeetingID else { return nil }
+        return meetings.first { $0.id == id }
+    }
+
+    var isAppleIntelligenceAvailable: Bool {
+        summarizer.isAppleIntelligenceAvailable
+    }
+
+    // MARK: - Sources & Navigation
+
+    func refreshSources() {
+        let discovered = AudioSourceDiscovery.discoverSources()
+        availableSources = discovered
+        if !discovered.contains(selectedSource) {
+            selectedSource = .allSystemAudio
+        }
+    }
+
+    func createBlankMeeting() {
+        guard !phase.isBusy else { return }
+        let record = MeetingRecord(
+            title: "Meeting — \(Self.shortTimestamp())",
+            sourceName: selectedSource.name
+        )
+        meetings.insert(record, at: 0)
+        selectedMeetingID = record.id
+        store.save(record)
+    }
+
+    func deleteMeeting(id: UUID) {
+        guard activeMeetingID != id else { return }
+        meetings.removeAll { $0.id == id }
+        store.delete(id: id)
+        if selectedMeetingID == id {
+            selectedMeetingID = meetings.first?.id
+        }
+    }
+
+    // MARK: - Live Conference Call Capture
+
+    func startLiveConferenceCall() {
+        guard phase == .idle else { return }
+        errorBanner = nil
+        statusBanner = "Connecting to \(selectedSource.name)…"
+        phase = .starting
+
+        Task {
+            do {
+                let record = MeetingRecord(
+                    title: "Live Call — \(Self.shortTimestamp())",
+                    sourceName: selectedSource.name
+                )
+                meetings.insert(record, at: 0)
+                selectedMeetingID = record.id
+                activeMeetingID = record.id
+                store.save(record)
+
+                await prepareSpeakerModel()
+                diarizer.reset()
+                micDiarizer.reset()
+                // Room / external-speaker mic acoustics are slightly softer than digital loopback
+                micDiarizer.similarityThreshold = 0.855
+                micDiarizer.minVoicedDurationForNewSpeaker = 1.1
+                micDiarizer.labelPrefix = "Speaker"
+                micDiarizer.paletteOffset = 0
+                liveCaptions.items = []
+                meters.demoProgress = nil
+                localSpeakerProfile = nil
+                cachedRemoteLiveSpeaker = nil
+                cachedMicLiveSpeaker = nil
+                lastRemoteSpeakerPredictAt = 0
+                lastMicSpeakerPredictAt = 0
+
+                // Start remote call tap unless user chose Microphone-Only (Room / External Speakers)
+                if !selectedSource.isMicrophoneOnly {
+                    let rTranscriber = LiveTranscriber()
+                    self.remoteTranscriber = rTranscriber
+                    try await rTranscriber.start(
+                        onEvent: { [weak self] event in
+                            Task { @MainActor [weak self] in
+                                self?.handleRemoteTranscriptionEvent(event, source: .remoteCall)
+                            }
+                        },
+                        onError: { [weak self] error in
+                            Task { @MainActor [weak self] in
+                                self?.errorBanner = "Remote transcription error: \(error.localizedDescription)"
+                            }
+                        }
+                    )
+
+                    let activeDiarizer = self.diarizer
+                    let remoteMeter = meters.remoteAccumulator
+                    let remoteActivity = self.remoteVoiceActivity
+                    remoteActivity.reset()
+                    try systemTap.start(source: selectedSource) { buffer, level in
+                        remoteMeter.push(level)
+                        if level > 0.28 { remoteActivity.markActive(at: ProcessInfo.processInfo.systemUptime) }
+                        rTranscriber.appendBuffer(buffer)
+                        activeDiarizer.appendAudio(buffer)
+                    }
+                    isRemoteTapActive = true
+                }
+
+                // Start Microphone capture (always on in Mic-Only mode, or when Mic toggle is enabled)
+                var micActive = false
+                if selectedSource.isMicrophoneOnly || captureMicrophone {
+                    let granted = await MicrophoneCapture.requestPermission()
+                    if granted {
+                        let lTranscriber = LiveTranscriber()
+                        self.localTranscriber = lTranscriber
+                        try await lTranscriber.start(
+                            farField: true,
+                            onEvent: { [weak self] event in
+                                Task { @MainActor [weak self] in
+                                    self?.handleLocalTranscriptionEvent(event)
+                                }
+                            },
+                            onError: { [weak self] error in
+                                Task { @MainActor [weak self] in
+                                    self?.statusBanner = "Mic note: \(error.localizedDescription)"
+                                }
+                            }
+                        )
+                        let activeMicDiarizer = self.micDiarizer
+                        let micMeter = meters.micAccumulator
+                        try micCapture.start { buffer, level in
+                            micMeter.push(level)
+                            lTranscriber.appendBuffer(buffer)
+                            activeMicDiarizer.appendAudio(buffer)
+                        }
+                        micActive = true
+                        isMicCaptureActive = true
+                    } else if selectedSource.isMicrophoneOnly {
+                        throw NSError(
+                            domain: "MicrophoneCapture",
+                            code: -3,
+                            userInfo: [NSLocalizedDescriptionKey: "Microphone permission is required for Room / External Speakers mode. Grant access in System Settings → Privacy & Security → Microphone."]
+                        )
+                    } else {
+                        statusBanner = "Listening to \(selectedSource.name) (Microphone permission not granted)."
+                    }
+                }
+
+                meters.start(wallClock: true)
+                phase = .recording(.liveCall(sourceName: selectedSource.name))
+                if selectedSource.isMicrophoneOnly {
+                    statusBanner = "Listening via Microphone — recognizing multiple speakers automatically"
+                } else if micActive {
+                    let micDesc = micSpeakerMode == .recognizeMultiple ? "Multi-Speaker Mic" : "Mic (You)"
+                    statusBanner = "Listening to \(selectedSource.name) + \(micDesc)"
+                } else if statusBanner == nil || statusBanner?.hasPrefix("Connecting") == true {
+                    statusBanner = "Listening to \(selectedSource.name)"
+                }
+            } catch {
+                await cleanupCaptureHardware()
+                phase = .idle
+                statusBanner = nil
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Live Demo Conference Call (Real Multi-Speaker Audio Pipeline)
+
+    func startLiveDemoCall() {
+        guard phase == .idle else { return }
+        guard let demoURL = AudioFileStreamer.bundledDemoCallURL() else {
+            errorBanner = "Bundled demo_call.wav could not be located."
+            return
+        }
+        startAudioStreamSession(
+            fileURL: demoURL,
+            mode: .liveDemo,
+            title: "Live Demo Call — Q4 Launch Sync",
+            sourceName: "Demo Conference Call (3 Speakers)",
+            playOutLoud: playDemoAudioOutLoud,
+            speedMultiplier: demoSpeed
+        )
+    }
+
+    func importAudioFile() {
+        guard phase == .idle else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import Conference Call Recording"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.audio, .wav, .mp3, .mpeg4Audio, .aiff]
+
+        if panel.runModal() == .OK, let url = panel.url {
+            startAudioStreamSession(
+                fileURL: url,
+                mode: .audioImport(fileName: url.lastPathComponent),
+                title: url.deletingPathExtension().lastPathComponent,
+                sourceName: "Imported: \(url.lastPathComponent)",
+                playOutLoud: false,
+                speedMultiplier: 0 // Process at maximum speed
+            )
+        }
+    }
+
+    private func startAudioStreamSession(
+        fileURL: URL,
+        mode: SessionMode,
+        title: String,
+        sourceName: String,
+        playOutLoud: Bool,
+        speedMultiplier: Double
+    ) {
+        errorBanner = nil
+        statusBanner = mode == .liveDemo
+            ? "Starting live multi-speaker conference call demo…"
+            : "Transcribing & diarizing \(fileURL.lastPathComponent)…"
+        phase = .starting
+
+        Task {
+            do {
+                let record = MeetingRecord(title: title, sourceName: sourceName)
+                meetings.insert(record, at: 0)
+                selectedMeetingID = record.id
+                activeMeetingID = record.id
+                store.save(record)
+
+                await prepareSpeakerModel()
+                diarizer.reset()
+                liveCaptions.items = []
+                meters.demoProgress = 0
+                localSpeakerProfile = nil
+
+                let channelSource: AudioChannelSource = (mode == .liveDemo) ? .liveDemo : .importedAudio
+                let rTranscriber = LiveTranscriber()
+                self.remoteTranscriber = rTranscriber
+                try await rTranscriber.start(
+                    onEvent: { [weak self] event in
+                        Task { @MainActor [weak self] in
+                            self?.handleRemoteTranscriptionEvent(event, source: channelSource)
+                        }
+                    },
+                    onError: { [weak self] error in
+                        Task { @MainActor [weak self] in
+                            self?.errorBanner = "Transcription error: \(error.localizedDescription)"
+                        }
+                    }
+                )
+
+                meters.start(wallClock: speedMultiplier == 1.0)
+                isRemoteTapActive = true
+                isMicCaptureActive = false
+                phase = .recording(mode)
+                statusBanner = mode == .liveDemo
+                    ? "Live Demo Call running — real SpeechAnalyzer + acoustic speaker recognition"
+                    : "Processing audio file…"
+
+                let activeDiarizer = self.diarizer
+                let remoteMeter = meters.remoteAccumulator
+                try fileStreamer.start(
+                    fileURL: fileURL,
+                    playAudioOutLoud: playOutLoud,
+                    speedMultiplier: speedMultiplier,
+                    onBuffer: { buffer, level in
+                        remoteMeter.push(level)
+                        rTranscriber.appendBuffer(buffer)
+                        activeDiarizer.appendAudio(buffer)
+                    },
+                    onProgress: { [weak self] elapsed, total in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.meters.demoProgress = total > 0 ? min(1.0, elapsed / total) : 0
+                            if speedMultiplier != 1.0 {
+                                self.meters.elapsedSeconds = elapsed
+                            }
+                        }
+                    },
+                    onFinished: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            self?.stopAndSummarize()
+                        }
+                    }
+                )
+            } catch {
+                await cleanupCaptureHardware()
+                phase = .idle
+                statusBanner = nil
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Stop & Summarize
+
+    func stopAndSummarize() {
+        guard case .recording = phase else { return }
+        phase = .finalizing
+        statusBanner = "Finalizing transcript…"
+
+        Task {
+            await cleanupCaptureHardware()
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                diarizationQueue.async { cont.resume() }
+            }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                micDiarizationQueue.async { cont.resume() }
+            }
+            await Task.yield()
+            liveCaptions.items = []
+
+            guard let meetingID = activeMeetingID,
+                  let idx = meetings.firstIndex(where: { $0.id == meetingID }) else {
+                phase = .idle
+                statusBanner = nil
+                return
+            }
+
+            meetings[idx].endedAt = Date()
+            if meetings[idx].durationSeconds < elapsedSeconds {
+                meetings[idx].durationSeconds = elapsedSeconds
+            }
+            if let lastEnd = meetings[idx].segments.last?.endTime, lastEnd > meetings[idx].durationSeconds {
+                meetings[idx].durationSeconds = lastEnd
+            }
+            store.save(meetings[idx])
+
+            // Generate post-meeting summary & action items
+            phase = .summarizing
+            statusBanner = isAppleIntelligenceAvailable
+                ? "Summarizing & extracting action items with Apple Intelligence…"
+                : "Generating summary & action items…"
+            showInspector = true
+            inspectorTab = .summary
+
+            let summary = await summarizer.summarize(meeting: meetings[idx])
+            if let freshIdx = meetings.firstIndex(where: { $0.id == meetingID }) {
+                meetings[freshIdx].summary = summary
+                if meetings[freshIdx].title.hasPrefix("Live Call") ||
+                   meetings[freshIdx].title.hasPrefix("Live Demo Call") ||
+                   meetings[freshIdx].title.hasPrefix("Meeting —") {
+                    meetings[freshIdx].title = summary.suggestedTitle
+                }
+                store.save(meetings[freshIdx])
+            }
+
+            activeMeetingID = nil
+            meters.demoProgress = nil
+            phase = .idle
+            statusBanner = "Meeting complete — \(summary.actionItems.count) action items created."
+        }
+    }
+
+    func regenerateSummary(for meetingID: UUID) {
+        guard phase == .idle,
+              let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+
+        phase = .summarizing
+        statusBanner = "Refreshing summary & action items…"
+        showInspector = true
+        inspectorTab = .summary
+
+        Task {
+            let summary = await summarizer.summarize(meeting: meetings[idx])
+            if let freshIdx = meetings.firstIndex(where: { $0.id == meetingID }) {
+                meetings[freshIdx].summary = summary
+                store.save(meetings[freshIdx])
+            }
+            phase = .idle
+            statusBanner = "Summary updated."
+        }
+    }
+
+    // MARK: - Transcription Event Handling
+
+    private func handleRemoteTranscriptionEvent(_ event: LiveTranscriptionEvent, source: AudioChannelSource) {
+        PerfLog.shared.log(String(format: "UI_APPLY remote %@ hop=%.0fms words=%d", event.isFinal ? "FINAL" : "live", (PerfLog.now - event.emittedAt) * 1000, event.text.split(separator: " ").count))
+        guard let meetingID = activeMeetingID,
+              let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+
+        if event.isFinal {
+            let activeDiarizer = self.diarizer
+            diarizationQueue.async { [weak self] in
+                let pieces = activeDiarizer.assignSpeakers(for: event)
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.activeMeetingID == meetingID,
+                          let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+                    for piece in pieces {
+                        self.upsertSpeaker(piece.speaker, inMeetingAt: curIdx)
+                        self.appendOrMergeSegment(
+                            speakerId: piece.speaker.id,
+                            text: piece.text,
+                            startTime: piece.startTime,
+                            endTime: piece.endTime,
+                            source: source,
+                            confidence: event.confidence,
+                            inMeetingAt: curIdx
+                        )
+                    }
+                    if let last = pieces.last { self.cachedRemoteLiveSpeaker = last.speaker }
+                    self.liveCaptions.remove(id: "remote")
+                    self.store.save(self.meetings[curIdx])
+                }
+            }
+        } else {
+            // Update live text IMMEDIATELY on @MainActor (<0.1ms), refresh voiceprint off-main-thread every ~0.9s
+            let displaySpeaker = cachedRemoteLiveSpeaker
+                ?? meetings[idx].speakers.first(where: { !$0.isLocalUser })
+                ?? SpeakerProfile(label: "Speaker 1", colorHex: SpeakerProfile.palette[0])
+
+            let caption = VolatileCaption(
+                id: "remote",
+                speakerId: displaySpeaker.id,
+                speakerLabel: meetings[idx].speaker(for: displaySpeaker.id)?.label ?? displaySpeaker.label,
+                colorHex: displaySpeaker.colorHex,
+                text: event.text,
+                startTime: event.startTime,
+                source: source
+            )
+            liveCaptions.upsert(caption)
+
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastRemoteSpeakerPredictAt >= 0.9 {
+                lastRemoteSpeakerPredictAt = now
+                let activeDiarizer = self.diarizer
+                diarizationQueue.async { [weak self] in
+                    let predicted = activeDiarizer.predictLiveSpeaker(startTime: event.startTime, endTime: event.endTime)
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.activeMeetingID == meetingID,
+                              let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+                        self.cachedRemoteLiveSpeaker = predicted
+                        self.upsertSpeaker(predicted, inMeetingAt: curIdx)
+                        let predictedLabel = self.meetings[curIdx].speaker(for: predicted.id)?.label ?? predicted.label
+                        self.liveCaptions.update(id: "remote") {
+                            $0.speakerId = predicted.id
+                            $0.speakerLabel = predictedLabel
+                            $0.colorHex = predicted.colorHex
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleLocalTranscriptionEvent(_ event: LiveTranscriptionEvent) {
+        PerfLog.shared.log(String(format: "UI_APPLY mic %@ hop=%.0fms words=%d", event.isFinal ? "FINAL" : "live", (PerfLog.now - event.emittedAt) * 1000, event.text.split(separator: " ").count))
+        guard let meetingID = activeMeetingID,
+              let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+
+        // Reject the mic hearing the call / video through the Mac's speakers: if system audio was
+        // carrying voice during most of this mic speech, it's echo, not another person.
+        if isMicEcho(event) || (event.isFinal && isEchoOfRecentRemoteSegment(text: event.text, in: meetings[idx])) {
+            liveCaptions.remove(id: "local")
+            PerfLog.shared.log("MIC_ECHO_DROPPED \(event.isFinal ? "FINAL" : "live"): \(event.text.prefix(60))")
+            return
+        }
+
+        let shouldDiarizeMic = selectedSource.isMicrophoneOnly || micSpeakerMode == .recognizeMultiple
+        let hasRemoteSpeech = meetings[idx].segments.contains { $0.source == .remoteCall }
+
+        if shouldDiarizeMic {
+            if event.isFinal {
+                let activeMicDiarizer = self.micDiarizer
+                micDiarizationQueue.async { [weak self] in
+                    let pieces = activeMicDiarizer.assignSpeakers(for: event)
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.activeMeetingID == meetingID,
+                              let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+                        let hasRemote = self.meetings[curIdx].segments.contains { $0.source == .remoteCall }
+                        for piece in pieces {
+                            let speaker = self.resolveMicSpeakerLabel(piece.speaker, hasRemoteSpeech: hasRemote, meeting: self.meetings[curIdx])
+                            self.cachedMicLiveSpeaker = speaker
+                            self.upsertSpeaker(speaker, inMeetingAt: curIdx)
+                            self.appendOrMergeSegment(
+                                speakerId: speaker.id,
+                                text: piece.text,
+                                startTime: piece.startTime,
+                                endTime: piece.endTime,
+                                source: .localMicrophone,
+                                confidence: event.confidence,
+                                inMeetingAt: curIdx
+                            )
+                        }
+                        self.liveCaptions.remove(id: "local")
+                        self.store.save(self.meetings[curIdx])
+                    }
+                }
+            } else {
+                // Render live words IMMEDIATELY (<0.1ms) without waiting on FFT/pitch DSP
+                let displaySpeaker = cachedMicLiveSpeaker
+                    ?? meetings[idx].speakers.last
+                    ?? SpeakerProfile(label: hasRemoteSpeech ? "You (Mic)" : "Speaker 1", colorHex: SpeakerProfile.palette[0])
+
+                let caption = VolatileCaption(
+                    id: "local",
+                    speakerId: displaySpeaker.id,
+                    speakerLabel: meetings[idx].speaker(for: displaySpeaker.id)?.label ?? displaySpeaker.label,
+                    colorHex: displaySpeaker.colorHex,
+                    text: event.text,
+                    startTime: event.startTime,
+                    source: .localMicrophone
+                )
+                liveCaptions.upsert(caption)
+
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastMicSpeakerPredictAt >= 0.9 {
+                    lastMicSpeakerPredictAt = now
+                    let activeMicDiarizer = self.micDiarizer
+                    micDiarizationQueue.async { [weak self] in
+                        let rawPredicted = activeMicDiarizer.predictLiveSpeaker(startTime: event.startTime, endTime: event.endTime)
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  self.activeMeetingID == meetingID,
+                                  let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+                            let hasRemote = self.meetings[curIdx].segments.contains { $0.source == .remoteCall }
+                            let predicted = self.resolveMicSpeakerLabel(rawPredicted, hasRemoteSpeech: hasRemote, meeting: self.meetings[curIdx])
+                            self.cachedMicLiveSpeaker = predicted
+                            self.upsertSpeaker(predicted, inMeetingAt: curIdx)
+                            let predictedLabel = self.meetings[curIdx].speaker(for: predicted.id)?.label ?? predicted.label
+                            self.liveCaptions.update(id: "local") {
+                                $0.speakerId = predicted.id
+                                $0.speakerLabel = predictedLabel
+                                $0.colorHex = predicted.colorHex
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Single-speaker headset mode ("Mic = Only You")
+        let youProfile: SpeakerProfile
+        if let existing = localSpeakerProfile {
+            youProfile = existing
+        } else {
+            let created = SpeakerProfile(
+                label: "You",
+                colorHex: SpeakerProfile.localUserColorHex,
+                isLocalUser: true
+            )
+            localSpeakerProfile = created
+            youProfile = created
+        }
+
+        upsertSpeaker(youProfile, inMeetingAt: idx)
+
+        if event.isFinal {
+            appendOrMergeSegment(
+                speakerId: youProfile.id,
+                text: event.text,
+                startTime: event.startTime,
+                endTime: event.endTime,
+                source: .localMicrophone,
+                confidence: event.confidence,
+                inMeetingAt: idx
+            )
+            if let spIdx = meetings[idx].speakers.firstIndex(where: { $0.id == youProfile.id }) {
+                meetings[idx].speakers[spIdx].segmentCount += 1
+                meetings[idx].speakers[spIdx].totalSpeakingSeconds += max(0.3, event.endTime - event.startTime)
+            }
+            liveCaptions.remove(id: "local")
+            store.save(meetings[idx])
+        } else {
+            let caption = VolatileCaption(
+                id: "local",
+                speakerId: youProfile.id,
+                speakerLabel: meetings[idx].speaker(for: youProfile.id)?.label ?? "You",
+                colorHex: youProfile.colorHex,
+                text: event.text,
+                startTime: event.startTime,
+                source: .localMicrophone
+            )
+            liveCaptions.upsert(caption)
+        }
+    }
+
+    /// Gives the neural speaker model a moment to finish loading (first run downloads ~30 MB).
+    private func prepareSpeakerModel() async {
+        guard !SpeakerActivityModelStore.shared.isReady || !NeuralSpeakerEmbedder.shared.isReady else { return }
+        let previous = statusBanner
+        statusBanner = "Loading speaker-recognition models…"
+        async let activityModel = SpeakerActivityModelStore.shared.waitUntilReady(timeout: 25)
+        async let embedder = NeuralSpeakerEmbedder.shared.waitUntilReady(timeout: 25)
+        let (sfReady, embReady) = await (activityModel, embedder)
+        statusBanner = sfReady ? previous
+            : embReady ? "Speaker model still loading — using voiceprint matching for this session."
+            : "Speaker models still loading — using basic voice matching for this session."
+    }
+
+    private func isMicEcho(_ event: LiveTranscriptionEvent) -> Bool {
+        guard isRemoteTapActive, let mic = localTranscriber,
+              let end = mic.uptime(forAudioTime: event.endTime),
+              let start = mic.uptime(forAudioTime: event.isFinal ? event.startTime : max(event.startTime, event.endTime - 1.5))
+        else { return false }
+        // Small margin for acoustic + buffering delay between the speaker output and the mic
+        return remoteVoiceActivity.activeFraction(from: start - 0.15, to: end) >= 0.4
+    }
+
+    /// Avoids label collision with remote speakers when both System Audio and Mic have speech.
+    private func resolveMicSpeakerLabel(
+        _ speaker: SpeakerProfile,
+        hasRemoteSpeech: Bool,
+        meeting: MeetingRecord
+    ) -> SpeakerProfile {
+        if let existing = meeting.speaker(for: speaker.id) {
+            var copy = speaker
+            copy.label = existing.label
+            copy.colorHex = existing.colorHex
+            copy.isLocalUser = existing.isLocalUser
+            return copy
+        }
+        guard hasRemoteSpeech else { return speaker }
+        var copy = speaker
+        let existingLabels = Set(meeting.speakers.map(\.label))
+        if !existingLabels.contains("You (Mic)") {
+            copy.label = "You (Mic)"
+            copy.colorHex = SpeakerProfile.localUserColorHex
+            copy.isLocalUser = true
+        } else {
+            var n = 2
+            while existingLabels.contains("Room Speaker \(n)") { n += 1 }
+            copy.label = "Room Speaker \(n)"
+        }
+        return copy
+    }
+
+    /// Returns true if a mic-captured sentence closely duplicates a remote System Audio segment just received.
+    private func isEchoOfRecentRemoteSegment(text: String, in meeting: MeetingRecord) -> Bool {
+        let now = Date()
+        let micWords = Set(
+            text.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count > 2 }
+        )
+        guard micWords.count >= 3 else { return false }
+
+        for seg in meeting.segments.suffix(6).reversed() where seg.source == .remoteCall {
+            guard abs(now.timeIntervalSince(seg.timestamp)) <= 5.0 else { continue }
+            let remoteWords = Set(
+                seg.text.lowercased()
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { $0.count > 2 }
+            )
+            guard !remoteWords.isEmpty else { continue }
+            let overlap = Double(micWords.intersection(remoteWords).count) / Double(min(micWords.count, remoteWords.count))
+            if overlap >= 0.65 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func upsertSpeaker(_ speaker: SpeakerProfile, inMeetingAt idx: Int) {
+        if let existingIdx = meetings[idx].speakers.firstIndex(where: { $0.id == speaker.id }) {
+            // Preserve any custom label the user assigned
+            let existingLabel = meetings[idx].speakers[existingIdx].label
+            var updated = speaker
+            updated.label = existingLabel
+            if meetings[idx].speakers[existingIdx] != updated {
+                meetings[idx].speakers[existingIdx] = updated
+            }
+        } else {
+            meetings[idx].speakers.append(speaker)
+        }
+    }
+
+    private func appendOrMergeSegment(
+        speakerId: UUID,
+        text: String,
+        startTime: TimeInterval,
+        endTime: TimeInterval,
+        source: AudioChannelSource,
+        confidence: Double?,
+        inMeetingAt idx: Int
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        // One bubble per speaker turn: keep appending while the same person (on the same channel) talks
+        if var last = meetings[idx].segments.last,
+           last.speakerId == speakerId,
+           last.source == source {
+            let joiner = last.text.hasSuffix(" ") ? "" : " "
+            last.text += joiner + trimmed
+            last.endTime = max(last.endTime, endTime)
+            meetings[idx].segments[meetings[idx].segments.count - 1] = last
+        } else {
+            let seg = TranscriptSegment(
+                speakerId: speakerId,
+                text: trimmed,
+                startTime: startTime,
+                endTime: endTime,
+                timestamp: Date(),
+                source: source,
+                confidence: confidence
+            )
+            meetings[idx].segments.append(seg)
+        }
+
+        meetings[idx].durationSeconds = max(meetings[idx].durationSeconds, endTime)
+    }
+
+    // MARK: - Speaker & Action Item Editing
+
+    func renameSpeaker(meetingID: UUID, speakerID: UUID, newLabel: String) {
+        let cleaned = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
+              let sIdx = meetings[mIdx].speakers.firstIndex(where: { $0.id == speakerID }) else { return }
+
+        let oldLabel = meetings[mIdx].speakers[sIdx].label
+        meetings[mIdx].speakers[sIdx].label = cleaned
+
+        // Also update action item assignees matching the old speaker name
+        if var summary = meetings[mIdx].summary {
+            for i in summary.actionItems.indices {
+                if summary.actionItems[i].assignee.caseInsensitiveCompare(oldLabel) == .orderedSame {
+                    summary.actionItems[i].assignee = cleaned
+                }
+            }
+            meetings[mIdx].summary = summary
+        }
+
+        if activeMeetingID == meetingID {
+            diarizer.renameSpeaker(id: speakerID, newLabel: cleaned)
+            micDiarizer.renameSpeaker(id: speakerID, newLabel: cleaned)
+            for c in liveCaptions.items where c.speakerId == speakerID {
+                liveCaptions.update(id: c.id) { $0.speakerLabel = cleaned }
+            }
+        }
+
+        store.save(meetings[mIdx])
+    }
+
+    func reassignSegment(meetingID: UUID, segmentID: UUID, newSpeakerID: UUID) {
+        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
+              let segIdx = meetings[mIdx].segments.firstIndex(where: { $0.id == segmentID }) else { return }
+
+        meetings[mIdx].segments[segIdx].speakerId = newSpeakerID
+        meetings[mIdx].coalesceSpeakerTurns()
+        recomputeSpeakerStats(inMeetingAt: mIdx)
+        store.save(meetings[mIdx])
+    }
+
+    func toggleActionItem(meetingID: UUID, itemID: UUID) {
+        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
+              var summary = meetings[mIdx].summary,
+              let iIdx = summary.actionItems.firstIndex(where: { $0.id == itemID }) else { return }
+
+        summary.actionItems[iIdx].isCompleted.toggle()
+        meetings[mIdx].summary = summary
+        store.save(meetings[mIdx])
+    }
+
+    func addActionItem(meetingID: UUID, title: String, assignee: String, dueDate: String?) {
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+
+        var summary = meetings[mIdx].summary ?? MeetingSummary(
+            suggestedTitle: meetings[mIdx].title,
+            overview: "Manual notes.",
+            keyDecisions: [],
+            keyTopics: [],
+            actionItems: [],
+            engineName: "Manual"
+        )
+        let due = dueDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        summary.actionItems.append(
+            ActionItem(
+                title: cleaned,
+                assignee: assignee.isEmpty ? "Unassigned" : assignee,
+                dueDate: (due?.isEmpty == true) ? nil : due,
+                priority: .medium
+            )
+        )
+        meetings[mIdx].summary = summary
+        store.save(meetings[mIdx])
+    }
+
+    func deleteActionItem(meetingID: UUID, itemID: UUID) {
+        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
+              var summary = meetings[mIdx].summary else { return }
+        summary.actionItems.removeAll { $0.id == itemID }
+        meetings[mIdx].summary = summary
+        store.save(meetings[mIdx])
+    }
+
+    func updateMeetingTitle(meetingID: UUID, newTitle: String) {
+        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        meetings[mIdx].title = newTitle
+        store.save(meetings[mIdx])
+    }
+
+    // MARK: - Export
+
+    func copyMarkdownToClipboard(meeting: MeetingRecord) {
+        let md = meeting.exportMarkdown()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
+        statusBanner = "Copied meeting summary & transcript as Markdown."
+    }
+
+    func exportMarkdownFile(meeting: MeetingRecord) {
+        let panel = NSSavePanel()
+        panel.title = "Export Meeting Notes"
+        let safeName = meeting.title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        panel.nameFieldStringValue = "\(safeName).md"
+        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+
+        if panel.runModal() == .OK, let url = panel.url {
+            try? meeting.exportMarkdown().write(to: url, atomically: true, encoding: .utf8)
+            statusBanner = "Exported to \(url.lastPathComponent)."
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func recomputeSpeakerStats(inMeetingAt idx: Int) {
+        for sIdx in meetings[idx].speakers.indices {
+            let sid = meetings[idx].speakers[sIdx].id
+            let segs = meetings[idx].segments.filter { $0.speakerId == sid }
+            meetings[idx].speakers[sIdx].segmentCount = segs.count
+            meetings[idx].speakers[sIdx].totalSpeakingSeconds = segs.reduce(0) { $0 + $1.duration }
+        }
+    }
+
+    private func cleanupCaptureHardware() async {
+        meters.stop()
+        isRemoteTapActive = false
+        isMicCaptureActive = false
+        systemTap.stop()
+        micCapture.stop()
+        fileStreamer.stop()
+        // Let the speaker model commit the last second of audio before the final sentences arrive
+        diarizer.finishInput()
+        micDiarizer.finishInput()
+
+        if let r = remoteTranscriber {
+            await r.stopAndFinalize()
+            remoteTranscriber = nil
+        }
+        if let l = localTranscriber {
+            await l.stopAndFinalize()
+            localTranscriber = nil
+        }
+    }
+
+    private static func shortTimestamp() -> String {
+        let df = DateFormatter()
+        df.dateFormat = "MMM d, h:mm a"
+        return df.string(from: Date())
+    }
+}

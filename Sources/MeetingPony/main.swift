@@ -1,0 +1,257 @@
+import AVFoundation
+import AppKit
+import Foundation
+import SwiftUI
+
+struct MeetingPonyApp: App {
+    @StateObject private var controller = MeetingController()
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Scene {
+        WindowGroup("Meeting Pony", id: "main") {
+            MainWindowView(controller: controller)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                    if CommandLine.arguments.contains("--auto-demo") {
+                        controller.playDemoAudioOutLoud = false
+                        controller.demoSpeed = Double(ProcessInfo.processInfo.environment["MEETINGPONY_DEMO_SPEED"] ?? "") ?? 2.0
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            controller.startLiveDemoCall()
+                        }
+                        if ProcessInfo.processInfo.environment["MEETINGPONY_HIDE"] == "1" {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.hide(nil) }
+                        }
+                    }
+                }
+        }
+        .windowStyle(.titleBar)
+        .defaultSize(width: 1180, height: 740)
+
+        MenuBarExtra {
+            VStack(alignment: .leading, spacing: 8) {
+                if controller.phase.isRecording {
+                    Text("Recording in progress")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                    Button("Stop & Summarize") {
+                        controller.stopAndSummarize()
+                    }
+                } else {
+                    Button("Listen to Conference Call") {
+                        NSApp.activate(ignoringOtherApps: true)
+                        controller.startLiveConferenceCall()
+                    }
+                    Button("Run Live Demo Call") {
+                        NSApp.activate(ignoringOtherApps: true)
+                        controller.startLiveDemoCall()
+                    }
+                }
+
+                Divider()
+
+                Button("Show Meeting Pony Window") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                        win.makeKeyAndOrderFront(nil)
+                    } else {
+                        openWindow(id: "main")
+                    }
+                }
+
+                Button("Quit Meeting Pony") {
+                    NSApp.terminate(nil)
+                }
+            }
+            .padding(6)
+        } label: {
+            Image(systemName: controller.phase.isRecording ? "record.circle.fill" : "waveform.and.mic")
+        }
+    }
+}
+
+// MARK: - Headless End-to-End Pipeline Verification CLI
+
+enum PipelineVerifier {
+    static func runAndExit() -> Never {
+        let sem = DispatchSemaphore(value: 0)
+        var exitCode: Int32 = 0
+
+        Task {
+            do {
+                guard let demoURL = AudioFileStreamer.bundledDemoCallURL() else {
+                    fputs("ERROR: demo_call.wav not found in bundle.\n", stderr)
+                    exitCode = 1
+                    sem.signal()
+                    return
+                }
+
+                print("=== Meeting Pony End-to-End Pipeline Verification ===")
+                print("Audio file: \(demoURL.path)")
+
+                let diarizer = VoiceDiarizer()
+                _ = await NeuralSpeakerEmbedder.shared.waitUntilReady(timeout: 300)
+                _ = await SpeakerActivityModelStore.shared.waitUntilReady(timeout: 300)
+                diarizer.reset()
+                let transcriber = LiveTranscriber()
+                let summarizer = MeetingSummarizer()
+
+                var meeting = MeetingRecord(
+                    title: "Pipeline Verification Call",
+                    sourceName: "demo_call.wav (3 Speakers)"
+                )
+
+                let lock = NSLock()
+                var volatileCount = 0
+
+                try await transcriber.start(
+                    onEvent: { event in
+                        lock.lock()
+                        defer { lock.unlock() }
+                        if event.isFinal {
+                            for piece in diarizer.assignSpeakers(for: event) {
+                                let sp = piece.speaker
+                                if let sIdx = meeting.speakers.firstIndex(where: { $0.id == sp.id }) {
+                                    meeting.speakers[sIdx] = sp
+                                } else {
+                                    meeting.speakers.append(sp)
+                                }
+                                if var last = meeting.segments.last, last.speakerId == sp.id {
+                                    last.text += " " + piece.text
+                                    last.endTime = max(last.endTime, piece.endTime)
+                                    meeting.segments[meeting.segments.count - 1] = last
+                                } else {
+                                    meeting.segments.append(
+                                        TranscriptSegment(
+                                            speakerId: sp.id,
+                                            text: piece.text,
+                                            startTime: piece.startTime,
+                                            endTime: piece.endTime,
+                                            source: .liveDemo,
+                                            confidence: event.confidence
+                                        )
+                                    )
+                                }
+                                meeting.durationSeconds = max(meeting.durationSeconds, piece.endTime)
+                            }
+                        } else {
+                            volatileCount += 1
+                        }
+                    },
+                    onError: { err in
+                        fputs("Transcription error: \(err)\n", stderr)
+                    }
+                )
+
+                // Stream demo_call.wav through the exact same AudioFileStreamer (fast mode)
+                let streamDone = DispatchSemaphore(value: 0)
+                let streamer = AudioFileStreamer()
+                try streamer.start(
+                    fileURL: demoURL,
+                    playAudioOutLoud: false,
+                    speedMultiplier: 0,
+                    onBuffer: { buf, _ in
+                        diarizer.appendAudio(buf)
+                        transcriber.appendBuffer(buf)
+                    },
+                    onProgress: { _, _ in },
+                    onFinished: {
+                        streamDone.signal()
+                    }
+                )
+
+                streamDone.wait()
+                diarizer.finishInput()
+                await transcriber.stopAndFinalize()
+
+                print("\n--- Live Events ---")
+                print("Volatile live updates emitted: \(volatileCount)")
+                print("Finalized transcript turns:    \(meeting.segments.count)")
+                print("Distinct speakers recognized:  \(meeting.speakers.count)")
+                for sp in meeting.speakers {
+                    print("  • \(sp.label): \(sp.segmentCount) turns, \(String(format: "%.1fs", sp.totalSpeakingSeconds))")
+                }
+
+                print("\n--- Transcript ---")
+                print(meeting.formattedTranscriptText())
+
+                print("\n--- Summarizing with \(summarizer.isAppleIntelligenceAvailable ? "Apple Intelligence (FoundationModels)" : "Local NLP") ---")
+                let summary = await summarizer.summarize(meeting: meeting)
+                meeting.summary = summary
+                meeting.title = summary.suggestedTitle
+
+                print("Engine:   \(summary.engineName)")
+                print("Title:    \(summary.suggestedTitle)")
+                print("Overview: \(summary.overview)")
+                print("Decisions (\(summary.keyDecisions.count)):")
+                for d in summary.keyDecisions { print("  - \(d)") }
+                print("Action Items (\(summary.actionItems.count)):")
+                for a in summary.actionItems {
+                    let due = a.dueDate.map { " [Due: \($0)]" } ?? ""
+                    print("  [ ] (\(a.assignee)) \(a.title)\(due) {\(a.priority.rawValue)}")
+                }
+
+                // Sanity assertions
+                if meeting.segments.count < 3 {
+                    fputs("FAIL: Expected at least 3 finalized transcript turns.\n", stderr)
+                    exitCode = 2
+                } else if meeting.speakers.count < 2 {
+                    fputs("FAIL: Expected at least 2 distinct speakers recognized.\n", stderr)
+                    exitCode = 3
+                } else if summary.actionItems.isEmpty {
+                    fputs("FAIL: Expected action items to be generated.\n", stderr)
+                    exitCode = 4
+                } else {
+                    print("\nPASS: End-to-end transcription, speaker recognition, and post-meeting summarization verified!")
+                }
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                exitCode = 1
+            }
+            sem.signal()
+        }
+
+        sem.wait()
+        exit(exitCode)
+    }
+}
+
+// Entry point
+if let i = CommandLine.arguments.firstIndex(of: "--embed-matrix") {
+    // Pairwise neural speaker-embedding cosine similarity between 16 kHz mono WAV files (diagnostic)
+    let files = Array(CommandLine.arguments[(i + 1)...])
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        _ = await NeuralSpeakerEmbedder.shared.waitUntilReady(timeout: 300)
+        var embs: [[Float]] = []
+        for f in files {
+            let file = try! AVAudioFile(forReading: URL(fileURLWithPath: f))
+            let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+            try! file.read(into: buf)
+            let audio = Array(UnsafeBufferPointer(start: buf.floatChannelData![0], count: Int(buf.frameLength)))
+            embs.append(NeuralSpeakerEmbedder.shared.embed(VoiceDiarizer.voicedAudio(audio)) ?? [])
+        }
+        let names = files.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
+        print("".padding(toLength: 12, withPad: " ", startingAt: 0) + names.map { $0.padding(toLength: 10, withPad: " ", startingAt: 0) }.joined())
+        for (a, ea) in embs.enumerated() {
+            var row = names[a].padding(toLength: 12, withPad: " ", startingAt: 0)
+            for eb in embs {
+                let d = zip(ea, eb).reduce(Float(0)) { $0 + $1.0 * $1.1 }
+                row += String(format: "%-10.2f", d)
+            }
+            print(row)
+        }
+        sem.signal()
+    }
+    sem.wait()
+    exit(0)
+} else if let i = CommandLine.arguments.firstIndex(of: "--diarize-eval"), CommandLine.arguments.count > i + 2 {
+    DiarizationEval.runAndExit(path: CommandLine.arguments[i + 1], engine: CommandLine.arguments[i + 2])
+} else if let i = CommandLine.arguments.firstIndex(of: "--latency-probe"), CommandLine.arguments.count > i + 1 {
+    let mode = CommandLine.arguments.count > i + 2 ? CommandLine.arguments[i + 2] : "app"
+    LatencyProbe.runAndExit(path: CommandLine.arguments[i + 1], mode: mode)
+} else if CommandLine.arguments.contains("--verify-pipeline") {
+    PipelineVerifier.runAndExit()
+} else {
+    MeetingPonyApp.main()
+}
