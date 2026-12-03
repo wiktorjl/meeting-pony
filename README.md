@@ -2,7 +2,7 @@
 
 # Meeting Pony
 
-A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference calls (**Zoom, Google Meet, Microsoft Teams, Slack Huddles, FaceTime, Webex, Discord, or All System Audio**), transcribes conversations live on-device, recognizes speakers acoustically, and automatically generates a structured post-meeting summary with actionable items.
+A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference calls (**Zoom, Google Meet, Microsoft Teams, Slack Huddles, FaceTime, Webex, Discord, or All System Audio**), transcribes conversations live on-device, recognizes speakers acoustically, and summarizes recordings on demand with a template or your own prompt.
 
 ## Key Capabilities
 
@@ -18,13 +18,18 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
   - Falls back to per-sentence WeSpeaker embeddings, then MFCC/pitch voiceprints, if the model can't be loaded.
   - One bubble per speaker turn: consecutive sentences from the same person merge, and their live words continue inside that bubble.
   - Mic echo gating: mic speech that overlaps voice on the system-audio channel is treated as your speakers being picked up, not a new person.
-  - Click any speaker badge to rename them (retroactively updating the transcript and matching action items) or reassign any individual turn.
-- **Post-Meeting Summary & Action Items (`MeetingSummarizer`)**:
-  - Powered by macOS 26 on-device **Apple Intelligence (`FoundationModels` / `SystemLanguageModel`)** with grammar-constrained `DynamicGenerationSchema`, producing an executive summary, key decisions, discussion topics, open questions, and an interactive action-item checklist with assignees, due dates, and priorities.
-  - Includes a deterministic on-device `NaturalLanguage` fallback when Apple Intelligence is unavailable.
-- **Built-In Live 3-Speaker Demo & Audio Import**:
-  - Click **Run Live Demo Call** to stream a bundled 3-speaker conference call (`demo_call.wav`) live through the full transcription, speaker diarization, and summarization pipeline.
-  - Import any `.wav`, `.m4a`, `.mp3`, or `.aiff` call recording, or export any meeting to Markdown.
+  - Click a speaker's name in the transcript to rename them or reassign that line.
+- **Summaries on demand (`MeetingSummarizer`)**:
+  - After recording, open the Summary panel, pick a template (Meeting notes, Action items only, Executive brief, Detailed minutes, Follow-up email) or choose **Custom Prompt…** and type your own system prompt, then press **Summarize** (⌘↩).
+  - Runs on-device with Apple Intelligence (`FoundationModels`) and streams the result. Long transcripts are condensed chunk by chunk to fit the model's context window.
+
+## Using It
+
+1. Pick what to listen to from the toolbar menu (an app, all system audio, or the microphone; optionally include your mic).
+2. Press **Record** (⌘R). Speakers and their words appear live. Press **Stop** when done.
+3. Summarize from the Summary panel.
+
+**File** menu: *Transcribe Audio File…* (⌘O) and *Run Demo Call*. Right-click a recording to rename it, copy/export Markdown, or delete it.
 
 ## Build & Run
 

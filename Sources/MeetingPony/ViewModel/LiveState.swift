@@ -152,3 +152,30 @@ final class VoiceActivityTimeline: @unchecked Sendable {
         return Double(active) / Double(b1 - b0)
     }
 }
+
+/// State of the (single) in-flight summary generation. Isolated so streamed tokens only re-render
+/// the summary panel.
+@MainActor
+final class SummaryJob: ObservableObject {
+    @Published private(set) var meetingID: UUID?
+    @Published private(set) var isRunning = false
+    @Published var text = ""
+    @Published private(set) var error: String?
+
+    func begin(meetingID: UUID) {
+        self.meetingID = meetingID
+        isRunning = true
+        text = ""
+        error = nil
+    }
+
+    func finish(error: String?) {
+        isRunning = false
+        self.error = error
+        if error == nil { text = "" }
+    }
+
+    func dismissError() {
+        error = nil
+    }
+}

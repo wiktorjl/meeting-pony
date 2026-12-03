@@ -116,75 +116,74 @@ struct VolatileCaption: Identifiable, Equatable {
     var source: AudioChannelSource
 }
 
-// MARK: - Action Items & Summary
-
-enum ActionItemPriority: String, Codable, CaseIterable, Hashable {
-    case high = "High"
-    case medium = "Medium"
-    case low = "Low"
-
-    var color: Color {
-        switch self {
-        case .high: return .red
-        case .medium: return .orange
-        case .low: return .blue
-        }
-    }
-}
-
-struct ActionItem: Identifiable, Codable, Hashable {
-    let id: UUID
-    var title: String
-    var assignee: String
-    var dueDate: String?
-    var priority: ActionItemPriority
-    var isCompleted: Bool
-
-    init(
-        id: UUID = UUID(),
-        title: String,
-        assignee: String = "Unassigned",
-        dueDate: String? = nil,
-        priority: ActionItemPriority = .medium,
-        isCompleted: Bool = false
-    ) {
-        self.id = id
-        self.title = title
-        self.assignee = assignee
-        self.dueDate = dueDate
-        self.priority = priority
-        self.isCompleted = isCompleted
-    }
-}
+// MARK: - Summary
 
 struct MeetingSummary: Codable, Hashable {
-    var suggestedTitle: String
-    var overview: String
-    var keyDecisions: [String]
-    var keyTopics: [String]
-    var actionItems: [ActionItem]
-    var openQuestions: [String]
+    /// Markdown-ish text produced by the model.
+    var text: String
+    /// Name of the template used, or "Custom prompt".
+    var templateName: String
+    /// The system prompt the summary was generated with.
+    var systemPrompt: String
     var generatedAt: Date
-    var engineName: String
 
-    init(
-        suggestedTitle: String,
-        overview: String,
-        keyDecisions: [String],
-        keyTopics: [String],
-        actionItems: [ActionItem],
-        openQuestions: [String] = [],
-        generatedAt: Date = Date(),
-        engineName: String
-    ) {
-        self.suggestedTitle = suggestedTitle
-        self.overview = overview
-        self.keyDecisions = keyDecisions
-        self.keyTopics = keyTopics
-        self.actionItems = actionItems
-        self.openQuestions = openQuestions
+    init(text: String, templateName: String, systemPrompt: String, generatedAt: Date = Date()) {
+        self.text = text
+        self.templateName = templateName
+        self.systemPrompt = systemPrompt
         self.generatedAt = generatedAt
-        self.engineName = engineName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case text, templateName, systemPrompt, generatedAt
+        // Legacy structured summary fields (pre-template versions)
+        case overview, keyDecisions, actionItems, openQuestions
+    }
+
+    private struct LegacyActionItem: Decodable {
+        var title: String
+        var assignee: String?
+        var dueDate: String?
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = (try? c.decode(Date.self, forKey: .generatedAt)) ?? Date()
+        if let text = try c.decodeIfPresent(String.self, forKey: .text) {
+            self.text = text
+            templateName = try c.decodeIfPresent(String.self, forKey: .templateName) ?? "Summary"
+            systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
+            return
+        }
+        // Convert an old structured summary into plain text so it isn't lost.
+        var lines: [String] = []
+        if let overview = try? c.decode(String.self, forKey: .overview), !overview.isEmpty {
+            lines += [overview, ""]
+        }
+        if let decisions = try? c.decode([String].self, forKey: .keyDecisions), !decisions.isEmpty {
+            lines += ["## Decisions"] + decisions.map { "- \($0)" } + [""]
+        }
+        if let items = try? c.decode([LegacyActionItem].self, forKey: .actionItems), !items.isEmpty {
+            lines += ["## Action items"] + items.map { item in
+                let owner = item.assignee.map { "**\($0)**: " } ?? ""
+                let due = item.dueDate.map { " (due \($0))" } ?? ""
+                return "- \(owner)\(item.title)\(due)"
+            } + [""]
+        }
+        if let questions = try? c.decode([String].self, forKey: .openQuestions), !questions.isEmpty {
+            lines += ["## Open questions"] + questions.map { "- \($0)" }
+        }
+        text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        templateName = "Meeting notes"
+        systemPrompt = ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(text, forKey: .text)
+        try c.encode(templateName, forKey: .templateName)
+        try c.encode(systemPrompt, forKey: .systemPrompt)
+        try c.encode(generatedAt, forKey: .generatedAt)
     }
 }
 
@@ -275,40 +274,11 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         }
         lines.append("")
 
-        if let summary {
+        if let summary, !summary.text.isEmpty {
             lines.append("## Summary")
             lines.append("")
-            lines.append(summary.overview)
+            lines.append(summary.text)
             lines.append("")
-
-            if !summary.keyDecisions.isEmpty {
-                lines.append("## Key Decisions")
-                lines.append("")
-                for decision in summary.keyDecisions {
-                    lines.append("- \(decision)")
-                }
-                lines.append("")
-            }
-
-            if !summary.actionItems.isEmpty {
-                lines.append("## Action Items")
-                lines.append("")
-                for item in summary.actionItems {
-                    let check = item.isCompleted ? "x" : " "
-                    let due = item.dueDate.map { " — *Due: \($0)*" } ?? ""
-                    lines.append("- [\(check)] **\(item.assignee)**: \(item.title)\(due) (`\(item.priority.rawValue)`)")
-                }
-                lines.append("")
-            }
-
-            if !summary.openQuestions.isEmpty {
-                lines.append("## Open Questions & Risks")
-                lines.append("")
-                for q in summary.openQuestions {
-                    lines.append("- \(q)")
-                }
-                lines.append("")
-            }
         }
 
         lines.append("## Transcript")

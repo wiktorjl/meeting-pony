@@ -1,301 +1,174 @@
 import Foundation
 import FoundationModels
-import NaturalLanguage
 
-// MARK: - Decodable Structured Output DTOs
+// MARK: - Templates
 
-private struct GeneratedMeetingDTO: Decodable {
-    var title: String
-    var overview: String
-    var keyDecisions: [String]
-    var keyTopics: [String]
-    var actionItems: [GeneratedActionItemDTO]
-    var openQuestions: [String]
-}
+struct SummaryTemplate: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let systemPrompt: String
 
-private struct GeneratedActionItemDTO: Decodable {
-    var task: String
-    var assignee: String
-    var dueDate: String
-    var priority: String
-}
-
-// MARK: - Meeting Summarizer
-
-/// Generates structured post-meeting summaries and action items using macOS 26 Apple Intelligence
-/// on-device `FoundationModels` (`SystemLanguageModel`) with grammar-constrained `DynamicGenerationSchema`,
-/// plus an automatic local NLP fallback when Apple Intelligence is unavailable.
-final class MeetingSummarizer {
-
-    var isAppleIntelligenceAvailable: Bool {
-        if case .available = SystemLanguageModel.default.availability {
-            return true
-        }
-        return false
-    }
-
-    func summarize(meeting: MeetingRecord) async -> MeetingSummary {
-        let transcriptText = meeting.formattedTranscriptText()
-        guard !transcriptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return MeetingSummary(
-                suggestedTitle: meeting.title,
-                overview: "No speech was captured in this meeting.",
-                keyDecisions: [],
-                keyTopics: [],
-                actionItems: [],
-                openQuestions: [],
-                engineName: "None"
-            )
-        }
-
-        if isAppleIntelligenceAvailable {
-            do {
-                return try await summarizeWithAppleIntelligence(
-                    transcript: transcriptText,
-                    speakers: meeting.speakers.map(\.label)
-                )
-            } catch {
-                return summarizeWithLocalNLP(meeting: meeting, fallbackReason: error.localizedDescription)
-            }
-        }
-
-        return summarizeWithLocalNLP(meeting: meeting, fallbackReason: nil)
-    }
-
-    // MARK: - Apple Intelligence (FoundationModels + DynamicGenerationSchema)
-
-    private func buildGenerationSchema() throws -> GenerationSchema {
-        let stringSchema = DynamicGenerationSchema(type: String.self)
-        let stringArraySchema = DynamicGenerationSchema(arrayOf: stringSchema, maximumElements: 6)
-
-        let actionItemSchema = DynamicGenerationSchema(
-            name: "ActionItem",
-            description: "A single concrete action item assigned during the meeting.",
-            properties: [
-                DynamicGenerationSchema.Property(
-                    name: "task",
-                    description: "Specific actionable task starting with a verb.",
-                    schema: stringSchema
-                ),
-                DynamicGenerationSchema.Property(
-                    name: "assignee",
-                    description: "Speaker label or person responsible for the task.",
-                    schema: stringSchema
-                ),
-                DynamicGenerationSchema.Property(
-                    name: "dueDate",
-                    description: "Deadline or timeframe mentioned (e.g. Wednesday afternoon, Friday 2 PM), or empty string.",
-                    schema: stringSchema
-                ),
-                DynamicGenerationSchema.Property(
-                    name: "priority",
-                    description: "Priority level.",
-                    schema: DynamicGenerationSchema(name: "Priority", anyOf: ["High", "Medium", "Low"])
-                )
-            ]
-        )
-
-        let rootSchema = DynamicGenerationSchema(
-            name: "MeetingSummary",
-            description: "Structured summary of a conference call transcript.",
-            properties: [
-                DynamicGenerationSchema.Property(
-                    name: "title",
-                    description: "Short meeting title in 3 to 7 words.",
-                    schema: stringSchema
-                ),
-                DynamicGenerationSchema.Property(
-                    name: "overview",
-                    description: "Concise 2 to 4 sentence executive summary of the meeting.",
-                    schema: stringSchema
-                ),
-                DynamicGenerationSchema.Property(
-                    name: "keyDecisions",
-                    description: "Key decisions or agreements reached during the call.",
-                    schema: stringArraySchema
-                ),
-                DynamicGenerationSchema.Property(
-                    name: "keyTopics",
-                    description: "Main topics discussed in the meeting.",
-                    schema: stringArraySchema
-                ),
-                DynamicGenerationSchema.Property(
-                    name: "actionItems",
-                    description: "Every concrete commitment, follow-up, or task mentioned.",
-                    schema: DynamicGenerationSchema(arrayOf: actionItemSchema, maximumElements: 10)
-                ),
-                DynamicGenerationSchema.Property(
-                    name: "openQuestions",
-                    description: "Open questions, blockers, or risks remaining.",
-                    schema: stringArraySchema
-                )
-            ]
-        )
-
-        return try GenerationSchema(root: rootSchema, dependencies: [])
-    }
-
-    private func summarizeWithAppleIntelligence(
-        transcript: String,
-        speakers: [String]
-    ) async throws -> MeetingSummary {
-        let clippedTranscript: String
-        if transcript.count > 10_000 {
-            let head = String(transcript.prefix(4_500))
-            let tail = String(transcript.suffix(5_000))
-            clippedTranscript = head + "\n\n[... middle section truncated ...]\n\n" + tail
-        } else {
-            clippedTranscript = transcript
-        }
-
-        let schema = try buildGenerationSchema()
-        let session = LanguageModelSession(
-            instructions: """
-            You are an expert executive meeting assistant. Analyze the speaker-labeled conference call transcript carefully.
-            Extract accurate decisions and every concrete commitment or action item with the exact speaker or person who owns it and any mentioned deadline.
-            Never invent facts that are not in the transcript. Never duplicate or repeat the same action item. Keep descriptions crisp and actionable.
+    static let all: [SummaryTemplate] = [
+        SummaryTemplate(
+            id: "notes",
+            name: "Meeting notes",
+            systemPrompt: """
+            You summarize meeting transcripts. Write:
+            1. A 2–4 sentence overview.
+            2. "## Decisions" — bullet list of decisions that were made.
+            3. "## Action items" — bullet list in the form "Owner: task (deadline if mentioned)".
+            4. "## Open questions" — bullet list, only if there are any.
+            Only use facts stated in the transcript. Be concise.
+            """
+        ),
+        SummaryTemplate(
+            id: "actions",
+            name: "Action items only",
+            systemPrompt: """
+            Extract every concrete action item, commitment, or follow-up from the meeting transcript.
+            Output only a bullet list in the form "Owner: task (deadline if mentioned)".
+            Use the speaker names from the transcript as owners. Do not repeat items. Do not invent anything.
+            """
+        ),
+        SummaryTemplate(
+            id: "brief",
+            name: "Executive brief",
+            systemPrompt: """
+            Write an executive brief of this meeting for someone who did not attend.
+            Output 3 to 5 short bullet points covering what was decided, what matters, and what happens next.
+            Only use facts stated in the transcript.
+            """
+        ),
+        SummaryTemplate(
+            id: "minutes",
+            name: "Detailed minutes",
+            systemPrompt: """
+            Write detailed meeting minutes. Group the discussion by topic, using a "## Topic" heading for each.
+            Under each topic, use bullet points to capture who said what, decisions, and follow-ups, attributing points to speakers by name.
+            Only use facts stated in the transcript.
+            """
+        ),
+        SummaryTemplate(
+            id: "email",
+            name: "Follow-up email",
+            systemPrompt: """
+            Draft a short, friendly follow-up email to the meeting participants.
+            Thank them, recap the key points and decisions in a few bullets, and list next steps with owners.
+            Only use facts stated in the transcript. Output only the email body.
             """
         )
+    ]
 
-        let speakerList = speakers.isEmpty ? "Unknown speakers" : speakers.joined(separator: ", ")
-        let prompt = """
-        Participants: \(speakerList)
+    static let `default` = all[0]
+}
 
-        Transcript:
-        \(clippedTranscript)
+// MARK: - Summarizer
 
-        Produce a structured summary, key decisions, main topics, all action items (with assignee, dueDate, priority), and open questions.
-        """
+enum SummarizerError: LocalizedError {
+    case unavailable(String)
+    case emptyTranscript
+    case emptyPrompt
 
-        let response = try await session.respond(to: prompt, schema: schema)
-        let jsonStr = response.content.jsonString
-        let data = Data(jsonStr.utf8)
-        let analysis = try JSONDecoder().decode(GeneratedMeetingDTO.self, from: data)
-
-        var seenTasks = Set<String>()
-        let items: [ActionItem] = analysis.actionItems.compactMap { raw in
-            let cleanedTitle = raw.task.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanedTitle.isEmpty else { return nil }
-            let dedupKey = cleanedTitle.lowercased()
-                .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            guard seenTasks.insert(dedupKey).inserted else { return nil }
-            let cleanedDue = raw.dueDate.trimmingCharacters(in: .whitespacesAndNewlines)
-            let priority = ActionItemPriority(rawValue: raw.priority.capitalized)
-                ?? (cleanedDue.isEmpty ? .medium : .high)
-            return ActionItem(
-                title: cleanedTitle,
-                assignee: raw.assignee.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "Unassigned"
-                    : raw.assignee.trimmingCharacters(in: .whitespacesAndNewlines),
-                dueDate: cleanedDue.isEmpty ? nil : cleanedDue,
-                priority: priority,
-                isCompleted: false
-            )
+    var errorDescription: String? {
+        switch self {
+        case .unavailable(let reason): return reason
+        case .emptyTranscript: return "There is no transcript to summarize yet."
+        case .emptyPrompt: return "Enter a prompt describing how the transcript should be summarized."
         }
+    }
+}
 
-        let cleanTitle = analysis.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return MeetingSummary(
-            suggestedTitle: cleanTitle.isEmpty ? "Meeting Summary" : cleanTitle,
-            overview: analysis.overview.trimmingCharacters(in: .whitespacesAndNewlines),
-            keyDecisions: analysis.keyDecisions
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty },
-            keyTopics: analysis.keyTopics
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty },
-            actionItems: items,
-            openQuestions: analysis.openQuestions
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty },
-            generatedAt: Date(),
-            engineName: "Apple Intelligence (On-Device)"
-        )
+/// Summarizes a transcript with on-device Apple Intelligence (`FoundationModels`), using a caller-supplied
+/// system prompt. Long transcripts are condensed chunk-by-chunk first so they fit the model's context window.
+final class MeetingSummarizer: Sendable {
+    /// Character budget for transcript text in a single request (~2k tokens of the 4k context window,
+    /// leaving room for instructions and the response).
+    private let chunkCharacterLimit = 7_000
+
+    static var unavailableReason: String? {
+        switch SystemLanguageModel.default.availability {
+        case .available:
+            return nil
+        case .unavailable(.appleIntelligenceNotEnabled):
+            return "Turn on Apple Intelligence in System Settings to generate summaries."
+        case .unavailable(.modelNotReady):
+            return "The Apple Intelligence model is still downloading. Try again in a few minutes."
+        case .unavailable(.deviceNotEligible):
+            return "This Mac doesn't support Apple Intelligence, which is needed for summaries."
+        case .unavailable:
+            return "Apple Intelligence is unavailable, so summaries can't be generated."
+        }
     }
 
-    // MARK: - Local Deterministic NLP Fallback (NaturalLanguage)
-
-    func summarizeWithLocalNLP(meeting: MeetingRecord, fallbackReason: String?) -> MeetingSummary {
-        var actionItems: [ActionItem] = []
-        var decisions: [String] = []
-        var questions: [String] = []
-        var allSentences: [(speaker: String, sentence: String)] = []
-
-        let actionPatterns = [
-            "i will ", "i'll ", "i am going to ", "i'm going to ",
-            "we need to ", "can someone ", "action item", "follow up",
-            "i can take", "let me ", "make sure to ", "please send",
-            "schedule ", "draft ", "deploy ", "finish ", "update "
-        ]
-        let decisionPatterns = [
-            "decided to", "agreed to", "let's go with", "postpone",
-            "we will ship", "ready to ship", "approved", "finalized", "lock in"
-        ]
-        let deadlineRegex = try? NSRegularExpression(
-            pattern: #"\b(by\s+(?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|end of day|eod|next week)(?:\s+(?:morning|afternoon|evening))?|for\s+(?:monday|tuesday|wednesday|thursday|friday)\s+at\s+[0-9a-zA-Z: ]+|today|tomorrow|this week|right after this call)\b"#,
-            options: [.caseInsensitive]
-        )
-
-        for seg in meeting.segments {
-            let speakerName = meeting.speaker(for: seg.speakerId)?.label ?? "Speaker"
-            let tokenizer = NLTokenizer(unit: .sentence)
-            tokenizer.string = seg.text
-            tokenizer.enumerateTokens(in: seg.text.startIndex..<seg.text.endIndex) { range, _ in
-                let sentence = String(seg.text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard sentence.count > 12 else { return true }
-                allSentences.append((speakerName, sentence))
-
-                let lower = sentence.lowercased()
-
-                if lower.hasSuffix("?") {
-                    questions.append("\(speakerName): \(sentence)")
-                }
-
-                if decisionPatterns.contains(where: { lower.contains($0) }) {
-                    decisions.append(sentence)
-                }
-
-                if actionPatterns.contains(where: { lower.contains($0) }) {
-                    var dueDate: String? = nil
-                    if let regex = deadlineRegex {
-                        let nsRange = NSRange(sentence.startIndex..<sentence.endIndex, in: sentence)
-                        if let match = regex.firstMatch(in: sentence, range: nsRange),
-                           let r = Range(match.range, in: sentence) {
-                            dueDate = String(sentence[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        }
-                    }
-                    actionItems.append(
-                        ActionItem(
-                            title: sentence,
-                            assignee: speakerName,
-                            dueDate: dueDate,
-                            priority: dueDate != nil ? .high : .medium
-                        )
-                    )
-                }
-                return true
-            }
+    /// Generates a summary, calling `onPartial` with the text produced so far as it streams in.
+    func summarize(
+        meeting: MeetingRecord,
+        systemPrompt: String,
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        if let reason = Self.unavailableReason { throw SummarizerError.unavailable(reason) }
+        let prompt = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { throw SummarizerError.emptyPrompt }
+        var transcript = meeting.formattedTranscriptText()
+        guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SummarizerError.emptyTranscript
         }
 
-        let overviewSentences = Array(allSentences.prefix(3)).map(\.sentence)
-        let overview = overviewSentences.isEmpty
-            ? "Transcribed \(meeting.segments.count) segments across \(meeting.speakers.count) speakers."
-            : overviewSentences.joined(separator: " ")
+        // Condense long transcripts into notes until they fit in one request.
+        var isCondensed = false
+        while transcript.count > chunkCharacterLimit {
+            await onPartial("Condensing a long transcript…")
+            let condensed = try await condense(transcript)
+            isCondensed = true
+            guard condensed.count < transcript.count else {
+                transcript = String(condensed.prefix(chunkCharacterLimit))
+                break
+            }
+            transcript = condensed
+        }
 
-        let engineLabel = fallbackReason == nil
-            ? "Local NLP Summarizer"
-            : "Local NLP Summarizer (Fallback)"
+        let participants = meeting.speakers.map(\.label).joined(separator: ", ")
+        let session = LanguageModelSession(instructions: prompt)
+        let request = """
+        Participants: \(participants.isEmpty ? "Unknown" : participants)
 
-        return MeetingSummary(
-            suggestedTitle: meeting.title == "New Meeting" ? "Team Sync Summary" : meeting.title,
-            overview: overview,
-            keyDecisions: Array(decisions.prefix(5)),
-            keyTopics: ["Meeting Discussion"],
-            actionItems: actionItems,
-            openQuestions: Array(questions.prefix(4)),
-            generatedAt: Date(),
-            engineName: engineLabel
-        )
+        \(isCondensed ? "Condensed notes of the meeting transcript" : "Transcript"):
+        \(transcript)
+        """
+
+        var latest = ""
+        for try await snapshot in session.streamResponse(to: request) {
+            latest = snapshot.content
+            await onPartial(latest)
+        }
+        return latest.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Splits text into line-aligned chunks and rewrites each as dense notes.
+    private func condense(_ text: String) async throws -> String {
+        var chunks: [String] = []
+        var current = ""
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if current.count + line.count + 1 > chunkCharacterLimit, !current.isEmpty {
+                chunks.append(current)
+                current = ""
+            }
+            current += String(line.prefix(chunkCharacterLimit)) + "\n"
+        }
+        if !current.isEmpty { chunks.append(current) }
+
+        var notes: [String] = []
+        for chunk in chunks {
+            let session = LanguageModelSession(instructions: """
+            Condense this part of a meeting transcript into dense notes. Keep every fact, decision, commitment, \
+            deadline, number, and question, and keep who said what using the speaker names. Use short bullet points.
+            """)
+            let response = try await session.respond(
+                to: chunk,
+                options: GenerationOptions(maximumResponseTokens: 600)
+            )
+            notes.append(response.content.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return notes.joined(separator: "\n")
     }
 }

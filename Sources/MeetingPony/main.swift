@@ -26,46 +26,48 @@ struct MeetingPonyApp: App {
                 }
         }
         .windowStyle(.titleBar)
-        .defaultSize(width: 1180, height: 740)
+        .defaultSize(width: 1100, height: 720)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                if controller.phase.isRecording {
+                    Button("Stop Recording") { controller.stopRecording() }
+                        .keyboardShortcut("r", modifiers: .command)
+                } else {
+                    Button("Start Recording") { controller.startLiveConferenceCall() }
+                        .keyboardShortcut("r", modifiers: .command)
+                        .disabled(controller.phase.isBusy)
+                }
+                Divider()
+                Button("Transcribe Audio File…") { controller.importAudioFile() }
+                    .keyboardShortcut("o", modifiers: .command)
+                    .disabled(controller.phase.isBusy)
+                Button("Run Demo Call") { controller.startLiveDemoCall() }
+                    .disabled(controller.phase.isBusy)
+            }
+        }
 
         MenuBarExtra {
-            VStack(alignment: .leading, spacing: 8) {
-                if controller.phase.isRecording {
-                    Text("Recording in progress")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.red)
-                    Button("Stop & Summarize") {
-                        controller.stopAndSummarize()
-                    }
-                } else {
-                    Button("Listen to Conference Call") {
-                        NSApp.activate(ignoringOtherApps: true)
-                        controller.startLiveConferenceCall()
-                    }
-                    Button("Run Live Demo Call") {
-                        NSApp.activate(ignoringOtherApps: true)
-                        controller.startLiveDemoCall()
-                    }
-                }
-
-                Divider()
-
-                Button("Show Meeting Pony Window") {
+            if controller.phase.isRecording {
+                Button("Stop Recording") { controller.stopRecording() }
+            } else {
+                Button("Start Recording") {
                     NSApp.activate(ignoringOtherApps: true)
-                    if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
-                        win.makeKeyAndOrderFront(nil)
-                    } else {
-                        openWindow(id: "main")
-                    }
+                    controller.startLiveConferenceCall()
                 }
-
-                Button("Quit Meeting Pony") {
-                    NSApp.terminate(nil)
+                .disabled(controller.phase.isBusy)
+            }
+            Divider()
+            Button("Show Meeting Pony") {
+                NSApp.activate(ignoringOtherApps: true)
+                if let win = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                    win.makeKeyAndOrderFront(nil)
+                } else {
+                    openWindow(id: "main")
                 }
             }
-            .padding(6)
+            Button("Quit Meeting Pony") { NSApp.terminate(nil) }
         } label: {
-            Image(systemName: controller.phase.isRecording ? "record.circle.fill" : "waveform.and.mic")
+            Image(systemName: controller.phase.isRecording ? "record.circle.fill" : "waveform")
         }
     }
 }
@@ -175,20 +177,17 @@ enum PipelineVerifier {
                 print("\n--- Transcript ---")
                 print(meeting.formattedTranscriptText())
 
-                print("\n--- Summarizing with \(summarizer.isAppleIntelligenceAvailable ? "Apple Intelligence (FoundationModels)" : "Local NLP") ---")
-                let summary = await summarizer.summarize(meeting: meeting)
-                meeting.summary = summary
-                meeting.title = summary.suggestedTitle
-
-                print("Engine:   \(summary.engineName)")
-                print("Title:    \(summary.suggestedTitle)")
-                print("Overview: \(summary.overview)")
-                print("Decisions (\(summary.keyDecisions.count)):")
-                for d in summary.keyDecisions { print("  - \(d)") }
-                print("Action Items (\(summary.actionItems.count)):")
-                for a in summary.actionItems {
-                    let due = a.dueDate.map { " [Due: \($0)]" } ?? ""
-                    print("  [ ] (\(a.assignee)) \(a.title)\(due) {\(a.priority.rawValue)}")
+                print("\n--- Summarizing (\(SummaryTemplate.default.name)) ---")
+                var summaryText = ""
+                if let reason = MeetingSummarizer.unavailableReason {
+                    print("Skipped: \(reason)")
+                } else {
+                    summaryText = try await summarizer.summarize(
+                        meeting: meeting,
+                        systemPrompt: SummaryTemplate.default.systemPrompt,
+                        onPartial: { _ in }
+                    )
+                    print(summaryText)
                 }
 
                 // Sanity assertions
@@ -198,11 +197,11 @@ enum PipelineVerifier {
                 } else if meeting.speakers.count < 2 {
                     fputs("FAIL: Expected at least 2 distinct speakers recognized.\n", stderr)
                     exitCode = 3
-                } else if summary.actionItems.isEmpty {
-                    fputs("FAIL: Expected action items to be generated.\n", stderr)
+                } else if MeetingSummarizer.unavailableReason == nil && summaryText.isEmpty {
+                    fputs("FAIL: Expected a non-empty summary.\n", stderr)
                     exitCode = 4
                 } else {
-                    print("\nPASS: End-to-end transcription, speaker recognition, and post-meeting summarization verified!")
+                    print("\nPASS: End-to-end transcription, speaker recognition, and summarization verified!")
                 }
             } catch {
                 fputs("FAIL: \(error)\n", stderr)

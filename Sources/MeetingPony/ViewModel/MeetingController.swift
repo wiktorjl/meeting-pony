@@ -16,7 +16,6 @@ enum RecordingPhase: Equatable {
     case starting
     case recording(SessionMode)
     case finalizing
-    case summarizing
 
     var isRecording: Bool {
         if case .recording = self { return true }
@@ -26,11 +25,6 @@ enum RecordingPhase: Equatable {
     var isBusy: Bool {
         self != .idle
     }
-}
-
-enum InspectorTab: String, CaseIterable {
-    case summary = "Summary"
-    case speakers = "Speakers"
 }
 
 enum MicSpeakerMode: String, CaseIterable, Identifiable {
@@ -64,13 +58,9 @@ final class MeetingController: ObservableObject {
     private let remoteVoiceActivity = VoiceActivityTimeline()
     var elapsedSeconds: TimeInterval { meters.elapsedSeconds }
 
-    @Published var searchText: String = ""
-    @Published var filterSpeakerID: UUID? = nil
-    @Published var inspectorTab: InspectorTab = .summary
-    @Published var showInspector: Bool = true
-
-    @Published var statusBanner: String? = nil
     @Published var errorBanner: String? = nil
+    /// Streaming summary state, isolated so token updates don't re-render the transcript.
+    let summaryJob = SummaryJob()
 
     // MARK: - Engines
 
@@ -89,7 +79,7 @@ final class MeetingController: ObservableObject {
     private var remoteTranscriber: LiveTranscriber?
     private var localTranscriber: LiveTranscriber?
 
-    private var activeMeetingID: UUID?
+    @Published private(set) var activeMeetingID: UUID?
     private var localSpeakerProfile: SpeakerProfile?
     private var cachedRemoteLiveSpeaker: SpeakerProfile?
     private var cachedMicLiveSpeaker: SpeakerProfile?
@@ -119,10 +109,6 @@ final class MeetingController: ObservableObject {
         return meetings.first { $0.id == id }
     }
 
-    var isAppleIntelligenceAvailable: Bool {
-        summarizer.isAppleIntelligenceAvailable
-    }
-
     // MARK: - Sources & Navigation
 
     func refreshSources() {
@@ -131,17 +117,6 @@ final class MeetingController: ObservableObject {
         if !discovered.contains(selectedSource) {
             selectedSource = .allSystemAudio
         }
-    }
-
-    func createBlankMeeting() {
-        guard !phase.isBusy else { return }
-        let record = MeetingRecord(
-            title: "Meeting — \(Self.shortTimestamp())",
-            sourceName: selectedSource.name
-        )
-        meetings.insert(record, at: 0)
-        selectedMeetingID = record.id
-        store.save(record)
     }
 
     func deleteMeeting(id: UUID) {
@@ -158,13 +133,12 @@ final class MeetingController: ObservableObject {
     func startLiveConferenceCall() {
         guard phase == .idle else { return }
         errorBanner = nil
-        statusBanner = "Connecting to \(selectedSource.name)…"
         phase = .starting
 
         Task {
             do {
                 let record = MeetingRecord(
-                    title: "Live Call — \(Self.shortTimestamp())",
+                    title: Self.shortTimestamp(),
                     sourceName: selectedSource.name
                 )
                 meetings.insert(record, at: 0)
@@ -219,7 +193,6 @@ final class MeetingController: ObservableObject {
                 }
 
                 // Start Microphone capture (always on in Mic-Only mode, or when Mic toggle is enabled)
-                var micActive = false
                 if selectedSource.isMicrophoneOnly || captureMicrophone {
                     let granted = await MicrophoneCapture.requestPermission()
                     if granted {
@@ -234,7 +207,7 @@ final class MeetingController: ObservableObject {
                             },
                             onError: { [weak self] error in
                                 Task { @MainActor [weak self] in
-                                    self?.statusBanner = "Mic note: \(error.localizedDescription)"
+                                    self?.errorBanner = "Microphone transcription error: \(error.localizedDescription)"
                                 }
                             }
                         )
@@ -245,7 +218,6 @@ final class MeetingController: ObservableObject {
                             lTranscriber.appendBuffer(buffer)
                             activeMicDiarizer.appendAudio(buffer)
                         }
-                        micActive = true
                         isMicCaptureActive = true
                     } else if selectedSource.isMicrophoneOnly {
                         throw NSError(
@@ -254,24 +226,15 @@ final class MeetingController: ObservableObject {
                             userInfo: [NSLocalizedDescriptionKey: "Microphone permission is required for Room / External Speakers mode. Grant access in System Settings → Privacy & Security → Microphone."]
                         )
                     } else {
-                        statusBanner = "Listening to \(selectedSource.name) (Microphone permission not granted)."
+                        errorBanner = "Microphone access wasn't granted, so only \(selectedSource.name) is being transcribed."
                     }
                 }
 
                 meters.start(wallClock: true)
                 phase = .recording(.liveCall(sourceName: selectedSource.name))
-                if selectedSource.isMicrophoneOnly {
-                    statusBanner = "Listening via Microphone — recognizing multiple speakers automatically"
-                } else if micActive {
-                    let micDesc = micSpeakerMode == .recognizeMultiple ? "Multi-Speaker Mic" : "Mic (You)"
-                    statusBanner = "Listening to \(selectedSource.name) + \(micDesc)"
-                } else if statusBanner == nil || statusBanner?.hasPrefix("Connecting") == true {
-                    statusBanner = "Listening to \(selectedSource.name)"
-                }
             } catch {
                 await cleanupCaptureHardware()
                 phase = .idle
-                statusBanner = nil
                 errorBanner = error.localizedDescription
             }
         }
@@ -288,7 +251,7 @@ final class MeetingController: ObservableObject {
         startAudioStreamSession(
             fileURL: demoURL,
             mode: .liveDemo,
-            title: "Live Demo Call — Q4 Launch Sync",
+            title: "Demo call",
             sourceName: "Demo Conference Call (3 Speakers)",
             playOutLoud: playDemoAudioOutLoud,
             speedMultiplier: demoSpeed
@@ -324,9 +287,6 @@ final class MeetingController: ObservableObject {
         speedMultiplier: Double
     ) {
         errorBanner = nil
-        statusBanner = mode == .liveDemo
-            ? "Starting live multi-speaker conference call demo…"
-            : "Transcribing & diarizing \(fileURL.lastPathComponent)…"
         phase = .starting
 
         Task {
@@ -363,9 +323,6 @@ final class MeetingController: ObservableObject {
                 isRemoteTapActive = true
                 isMicCaptureActive = false
                 phase = .recording(mode)
-                statusBanner = mode == .liveDemo
-                    ? "Live Demo Call running — real SpeechAnalyzer + acoustic speaker recognition"
-                    : "Processing audio file…"
 
                 let activeDiarizer = self.diarizer
                 let remoteMeter = meters.remoteAccumulator
@@ -389,25 +346,23 @@ final class MeetingController: ObservableObject {
                     },
                     onFinished: { [weak self] in
                         Task { @MainActor [weak self] in
-                            self?.stopAndSummarize()
+                            self?.stopRecording()
                         }
                     }
                 )
             } catch {
                 await cleanupCaptureHardware()
                 phase = .idle
-                statusBanner = nil
                 errorBanner = error.localizedDescription
             }
         }
     }
 
-    // MARK: - Stop & Summarize
+    // MARK: - Stop
 
-    func stopAndSummarize() {
+    func stopRecording() {
         guard case .recording = phase else { return }
         phase = .finalizing
-        statusBanner = "Finalizing transcript…"
 
         Task {
             await cleanupCaptureHardware()
@@ -420,65 +375,51 @@ final class MeetingController: ObservableObject {
             await Task.yield()
             liveCaptions.items = []
 
-            guard let meetingID = activeMeetingID,
-                  let idx = meetings.firstIndex(where: { $0.id == meetingID }) else {
-                phase = .idle
-                statusBanner = nil
-                return
-            }
-
-            meetings[idx].endedAt = Date()
-            if meetings[idx].durationSeconds < elapsedSeconds {
-                meetings[idx].durationSeconds = elapsedSeconds
-            }
-            if let lastEnd = meetings[idx].segments.last?.endTime, lastEnd > meetings[idx].durationSeconds {
-                meetings[idx].durationSeconds = lastEnd
-            }
-            store.save(meetings[idx])
-
-            // Generate post-meeting summary & action items
-            phase = .summarizing
-            statusBanner = isAppleIntelligenceAvailable
-                ? "Summarizing & extracting action items with Apple Intelligence…"
-                : "Generating summary & action items…"
-            showInspector = true
-            inspectorTab = .summary
-
-            let summary = await summarizer.summarize(meeting: meetings[idx])
-            if let freshIdx = meetings.firstIndex(where: { $0.id == meetingID }) {
-                meetings[freshIdx].summary = summary
-                if meetings[freshIdx].title.hasPrefix("Live Call") ||
-                   meetings[freshIdx].title.hasPrefix("Live Demo Call") ||
-                   meetings[freshIdx].title.hasPrefix("Meeting —") {
-                    meetings[freshIdx].title = summary.suggestedTitle
+            if let meetingID = activeMeetingID,
+               let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
+                meetings[idx].endedAt = Date()
+                if meetings[idx].durationSeconds < elapsedSeconds {
+                    meetings[idx].durationSeconds = elapsedSeconds
                 }
-                store.save(meetings[freshIdx])
+                if let lastEnd = meetings[idx].segments.last?.endTime, lastEnd > meetings[idx].durationSeconds {
+                    meetings[idx].durationSeconds = lastEnd
+                }
+                store.save(meetings[idx])
             }
 
             activeMeetingID = nil
             meters.demoProgress = nil
             phase = .idle
-            statusBanner = "Meeting complete — \(summary.actionItems.count) action items created."
         }
     }
 
-    func regenerateSummary(for meetingID: UUID) {
-        guard phase == .idle,
-              let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+    // MARK: - Summary
 
-        phase = .summarizing
-        statusBanner = "Refreshing summary & action items…"
-        showInspector = true
-        inspectorTab = .summary
+    func summarize(meetingID: UUID, templateName: String, systemPrompt: String) {
+        guard !summaryJob.isRunning,
+              let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+
+        summaryJob.begin(meetingID: meetingID)
+        let job = summaryJob
+        let summarizer = self.summarizer
 
         Task {
-            let summary = await summarizer.summarize(meeting: meetings[idx])
-            if let freshIdx = meetings.firstIndex(where: { $0.id == meetingID }) {
-                meetings[freshIdx].summary = summary
-                store.save(meetings[freshIdx])
+            do {
+                let text = try await summarizer.summarize(meeting: meeting, systemPrompt: systemPrompt) { partial in
+                    await MainActor.run { job.text = partial }
+                }
+                if let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
+                    meetings[idx].summary = MeetingSummary(
+                        text: text,
+                        templateName: templateName,
+                        systemPrompt: systemPrompt
+                    )
+                    store.save(meetings[idx])
+                }
+                job.finish(error: nil)
+            } catch {
+                job.finish(error: error.localizedDescription)
             }
-            phase = .idle
-            statusBanner = "Summary updated."
         }
     }
 
@@ -692,14 +633,10 @@ final class MeetingController: ObservableObject {
     /// Gives the neural speaker model a moment to finish loading (first run downloads ~30 MB).
     private func prepareSpeakerModel() async {
         guard !SpeakerActivityModelStore.shared.isReady || !NeuralSpeakerEmbedder.shared.isReady else { return }
-        let previous = statusBanner
-        statusBanner = "Loading speaker-recognition models…"
+        // Falls back to voiceprint matching automatically if the models aren't ready in time.
         async let activityModel = SpeakerActivityModelStore.shared.waitUntilReady(timeout: 25)
         async let embedder = NeuralSpeakerEmbedder.shared.waitUntilReady(timeout: 25)
-        let (sfReady, embReady) = await (activityModel, embedder)
-        statusBanner = sfReady ? previous
-            : embReady ? "Speaker model still loading — using voiceprint matching for this session."
-            : "Speaker models still loading — using basic voice matching for this session."
+        _ = await (activityModel, embedder)
     }
 
     private func isMicEcho(_ event: LiveTranscriptionEvent) -> Bool {
@@ -823,18 +760,7 @@ final class MeetingController: ObservableObject {
               let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
               let sIdx = meetings[mIdx].speakers.firstIndex(where: { $0.id == speakerID }) else { return }
 
-        let oldLabel = meetings[mIdx].speakers[sIdx].label
         meetings[mIdx].speakers[sIdx].label = cleaned
-
-        // Also update action item assignees matching the old speaker name
-        if var summary = meetings[mIdx].summary {
-            for i in summary.actionItems.indices {
-                if summary.actionItems[i].assignee.caseInsensitiveCompare(oldLabel) == .orderedSame {
-                    summary.actionItems[i].assignee = cleaned
-                }
-            }
-            meetings[mIdx].summary = summary
-        }
 
         if activeMeetingID == meetingID {
             diarizer.renameSpeaker(id: speakerID, newLabel: cleaned)
@@ -857,53 +783,11 @@ final class MeetingController: ObservableObject {
         store.save(meetings[mIdx])
     }
 
-    func toggleActionItem(meetingID: UUID, itemID: UUID) {
-        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
-              var summary = meetings[mIdx].summary,
-              let iIdx = summary.actionItems.firstIndex(where: { $0.id == itemID }) else { return }
-
-        summary.actionItems[iIdx].isCompleted.toggle()
-        meetings[mIdx].summary = summary
-        store.save(meetings[mIdx])
-    }
-
-    func addActionItem(meetingID: UUID, title: String, assignee: String, dueDate: String?) {
-        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty,
-              let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-
-        var summary = meetings[mIdx].summary ?? MeetingSummary(
-            suggestedTitle: meetings[mIdx].title,
-            overview: "Manual notes.",
-            keyDecisions: [],
-            keyTopics: [],
-            actionItems: [],
-            engineName: "Manual"
-        )
-        let due = dueDate?.trimmingCharacters(in: .whitespacesAndNewlines)
-        summary.actionItems.append(
-            ActionItem(
-                title: cleaned,
-                assignee: assignee.isEmpty ? "Unassigned" : assignee,
-                dueDate: (due?.isEmpty == true) ? nil : due,
-                priority: .medium
-            )
-        )
-        meetings[mIdx].summary = summary
-        store.save(meetings[mIdx])
-    }
-
-    func deleteActionItem(meetingID: UUID, itemID: UUID) {
-        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
-              var summary = meetings[mIdx].summary else { return }
-        summary.actionItems.removeAll { $0.id == itemID }
-        meetings[mIdx].summary = summary
-        store.save(meetings[mIdx])
-    }
-
     func updateMeetingTitle(meetingID: UUID, newTitle: String) {
         guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-        meetings[mIdx].title = newTitle
+        let cleaned = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        meetings[mIdx].title = cleaned
         store.save(meetings[mIdx])
     }
 
@@ -913,7 +797,6 @@ final class MeetingController: ObservableObject {
         let md = meeting.exportMarkdown()
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(md, forType: .string)
-        statusBanner = "Copied meeting summary & transcript as Markdown."
     }
 
     func exportMarkdownFile(meeting: MeetingRecord) {
@@ -926,8 +809,11 @@ final class MeetingController: ObservableObject {
         panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
 
         if panel.runModal() == .OK, let url = panel.url {
-            try? meeting.exportMarkdown().write(to: url, atomically: true, encoding: .utf8)
-            statusBanner = "Exported to \(url.lastPathComponent)."
+            do {
+                try meeting.exportMarkdown().write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                errorBanner = "Couldn't export: \(error.localizedDescription)"
+            }
         }
     }
 
