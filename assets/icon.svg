@@ -1,4 +1,136 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#db2777"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">MP</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="46%" r="65%">
+      <stop offset="0%" stop-color="#a82a63"/>
+      <stop offset="52%" stop-color="#5d1f44"/>
+      <stop offset="100%" stop-color="#241224"/>
+    </radialGradient>
+    <linearGradient id="horn" x1="25%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#fff2a8"/>
+      <stop offset="45%" stop-color="#f5c042"/>
+      <stop offset="100%" stop-color="#b87616"/>
+    </linearGradient>
+    <linearGradient id="manePink" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffb8d9"/>
+      <stop offset="100%" stop-color="#e56aa8"/>
+    </linearGradient>
+    <linearGradient id="maneLav" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e2c6ff"/>
+      <stop offset="100%" stop-color="#a77bd9"/>
+    </linearGradient>
+    <linearGradient id="fur" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="78%" stop-color="#f3eef5"/>
+      <stop offset="100%" stop-color="#dfd5e4"/>
+    </linearGradient>
+    <linearGradient id="tie" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f43f8e"/>
+      <stop offset="100%" stop-color="#be185d"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect width="256" height="256" rx="57" ry="57"/>
+    </clipPath>
+    <clipPath id="squintEye">
+      <rect x="136" y="121" width="40" height="17" rx="8"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <!-- Background -->
+    <rect width="256" height="256" fill="url(#bg)"/>
+
+    <!-- Back mane hair -->
+    <path d="M62 128 C44 148 48 182 58 206 C64 218 76 226 88 220 L86 150 Z" fill="url(#manePink)"/>
+    <path d="M194 128 C212 148 208 184 196 208 C190 218 178 226 168 220 L170 150 Z" fill="url(#maneLav)"/>
+    <path d="M56 156 C44 166 44 182 56 190 C50 176 58 168 68 166 Z" fill="#f79bc7"/>
+    <path d="M200 158 C212 168 212 184 198 192 C205 178 197 170 188 168 Z" fill="#c79cf0"/>
+
+    <!-- Ears -->
+    <path d="M74 96 L58 52 C56 46 62 42 68 46 L100 72 Z" fill="url(#fur)" stroke="#d9cedf" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M74 88 L64 58 L91 74 Z" fill="#f5a6c7"/>
+    <path d="M182 96 L198 52 C200 46 194 42 188 46 L156 72 Z" fill="url(#fur)" stroke="#d9cedf" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M182 88 L192 58 L165 74 Z" fill="#f5a6c7"/>
+
+    <!-- Shoulders & Neck -->
+    <path d="M96 184 L160 184 L176 256 L80 256 Z" fill="url(#fur)"/>
+    <!-- Crisp white shirt collar -->
+    <path d="M92 194 L128 224 L98 238 L82 206 Z" fill="#ffffff" stroke="#d8cedd" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M164 194 L128 224 L158 238 L174 206 Z" fill="#ffffff" stroke="#d8cedd" stroke-width="2" stroke-linejoin="round"/>
+    <!-- Rose-pink business necktie -->
+    <path d="M117 219 L139 219 L135 234 L121 234 Z" fill="url(#tie)"/>
+    <path d="M121 233 L135 233 L140 256 L116 256 Z" fill="url(#tie)"/>
+
+    <!-- Head -->
+    <ellipse cx="128" cy="134" rx="60" ry="62" fill="url(#fur)"/>
+    <!-- Chubby muzzle -->
+    <ellipse cx="128" cy="158" rx="46" ry="34" fill="#ffffff"/>
+    <!-- Rosy cheeks -->
+    <ellipse cx="86" cy="154" rx="13" ry="8" fill="#f79bb9" opacity="0.52"/>
+    <ellipse cx="170" cy="154" rx="13" ry="8" fill="#f79bb9" opacity="0.52"/>
+
+    <!-- Headset band (pushed crookedly askew by the horn!) -->
+    <path d="M62 110 C70 54 114 40 162 56 C188 65 202 92 202 128" fill="none" stroke="#2c2d34" stroke-width="11" stroke-linecap="round"/>
+    <path d="M65 106 C74 56 115 44 160 58 C184 66 197 92 199 124" fill="none" stroke="#4f525e" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
+
+    <!-- Fluffy front bangs around horn -->
+    <path d="M84 88 C94 64 122 58 136 74 C124 72 114 82 112 94 C106 86 96 86 84 88 Z" fill="url(#manePink)"/>
+    <path d="M128 70 C148 58 174 70 174 94 C162 84 150 86 140 100 C142 86 136 78 128 70 Z" fill="url(#maneLav)"/>
+
+    <!-- Golden spiral unicorn horn -->
+    <path d="M113 84 L128 22 C128 19 131 19 131 22 L143 84 C135 90 121 90 113 84 Z" fill="url(#horn)" stroke="#a36410" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M122 44 C126 42 132 42 135 45" fill="none" stroke="#8f530b" stroke-width="2.2" stroke-linecap="round" opacity="0.65"/>
+    <path d="M118 59 C125 55 133 56 138 60" fill="none" stroke="#8f530b" stroke-width="2.4" stroke-linecap="round" opacity="0.65"/>
+    <path d="M115 74 C124 69 135 70 141 75" fill="none" stroke="#8f530b" stroke-width="2.6" stroke-linecap="round" opacity="0.65"/>
+
+    <!-- Left headset earcup (tilted high!) -->
+    <g transform="translate(62 110) rotate(22)">
+      <rect x="-11" y="-22" width="22" height="44" rx="11" fill="#23242a"/>
+      <rect x="-16" y="-17" width="12" height="34" rx="6" fill="#3a3c46"/>
+      <rect x="-4" y="-19" width="11" height="38" rx="5.5" fill="#18191e"/>
+    </g>
+
+    <!-- Right headset earcup (tilted low + glowing red REC dot!) -->
+    <g transform="translate(196 134) rotate(-8)">
+      <rect x="-11" y="-22" width="22" height="44" rx="11" fill="#23242a"/>
+      <rect x="4" y="-17" width="12" height="34" rx="6" fill="#3a3c46"/>
+      <rect x="-7" y="-19" width="11" height="38" rx="5.5" fill="#18191e"/>
+      <circle cx="10" cy="8" r="3.4" fill="#ef4444"/>
+      <circle cx="10" cy="8" r="1.4" fill="#fecaca"/>
+    </g>
+
+    <!-- Left eye: BIG caffeinated wide-open eye -->
+    <path d="M84 102 C95 94 108 96 116 104" fill="none" stroke="#4f3548" stroke-width="4.5" stroke-linecap="round"/>
+    <ellipse cx="102" cy="127" rx="18" ry="19" fill="#ffffff" stroke="#5b4054" stroke-width="2.6"/>
+    <circle cx="105" cy="127" r="7.5" fill="#2e2130"/>
+    <circle cx="105" cy="127" r="3.8" fill="#120c14"/>
+    <circle cx="102" cy="124" r="2.3" fill="#ffffff"/>
+
+    <!-- Right eye: twitchy half-squinted eye -->
+    <path d="M139 112 C151 114 163 112 172 110" fill="none" stroke="#4f3548" stroke-width="4.5" stroke-linecap="round"/>
+    <g clip-path="url(#squintEye)">
+      <ellipse cx="155" cy="129" rx="16" ry="13" fill="#ffffff"/>
+      <circle cx="149" cy="129" r="6.2" fill="#2e2130"/>
+      <circle cx="149" cy="129" r="3.2" fill="#120c14"/>
+      <circle cx="147" cy="126.5" r="1.8" fill="#ffffff"/>
+    </g>
+    <path d="M139 122 C148 121 163 121 171 122" fill="none" stroke="#5b4054" stroke-width="3" stroke-linecap="round"/>
+    <path d="M139 135 C147 139 163 139 171 135" fill="none" stroke="#5b4054" stroke-width="2.4" stroke-linecap="round"/>
+
+    <!-- Cute nostrils -->
+    <ellipse cx="116" cy="151" rx="4.2" ry="3" transform="rotate(-18 116 151)" fill="#d6a0b6"/>
+    <ellipse cx="140" cy="151" rx="4.2" ry="3" transform="rotate(18 140 151)" fill="#d6a0b6"/>
+
+    <!-- Single goofy buck tooth tucked cleanly under the smile line -->
+    <path d="M134 174 L145 172 L147 181 C147 183 145 184 143 184 L137 185 C135 185 134 184 134 182 Z" fill="#ffffff" stroke="#c3b3ca" stroke-width="1.4" stroke-linejoin="round"/>
+    <!-- Goofy awkward corporate smile -->
+    <path d="M97 166 C112 180 144 180 160 164" fill="none" stroke="#6f485e" stroke-width="3.8" stroke-linecap="round"/>
+
+    <!-- Boom microphone arm + foam windscreen -->
+    <path d="M200 146 C198 172 182 182 162 184" fill="none" stroke="#2a2b32" stroke-width="4.5" stroke-linecap="round"/>
+    <ellipse cx="159" cy="184" rx="11.5" ry="7.5" transform="rotate(-10 159 184)" fill="#222328"/>
+    <ellipse cx="157" cy="182" rx="5.5" ry="2.6" transform="rotate(-10 157 182)" fill="#464852" opacity="0.6"/>
+
+    <!-- Subtle glass rim highlight -->
+    <rect x="1.5" y="1.5" width="253" height="253" rx="56" ry="56" fill="none" stroke="#ffdbf0" stroke-opacity="0.22" stroke-width="3"/>
+  </g>
 </svg>

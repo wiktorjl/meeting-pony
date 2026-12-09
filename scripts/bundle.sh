@@ -43,14 +43,48 @@ if [ -f "$ROOT_DIR/Sources/MeetingPony/Resources/demo_call.wav" ]; then
     cp "$ROOT_DIR/Sources/MeetingPony/Resources/demo_call.wav" "$RESOURCES_DIR/demo_call.wav"
 fi
 
-# Generate macOS .icns icon from assets/icon.svg if possible
-if [ -f "$ROOT_DIR/assets/icon.svg" ] && command -v qlmanage >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+# Generate macOS .icns icon from assets/icon.png (preferred) or assets/icon.svg
+if command -v iconutil >/dev/null 2>&1; then
     TMP_ICON_DIR="$(mktemp -d)"
     ICONSET_DIR="$TMP_ICON_DIR/AppIcon.iconset"
     mkdir -p "$ICONSET_DIR"
-    qlmanage -t -s 1024 -o "$TMP_ICON_DIR" "$ROOT_DIR/assets/icon.svg" >/dev/null 2>&1 || true
-    BASE_PNG="$TMP_ICON_DIR/icon.svg.png"
-    if [ -f "$BASE_PNG" ]; then
+    BASE_PNG=""
+    if [ -f "$ROOT_DIR/assets/icon.png" ]; then
+        # Place the full-bleed squircle on Apple's standard 824x824-in-1024x1024 Dock grid with subtle shadow
+        PADDED_PNG="$TMP_ICON_DIR/icon_padded.png"
+        swift - "$ROOT_DIR/assets/icon.png" "$PADDED_PNG" <<'SWIFT' >/dev/null 2>&1 || true
+import AppKit
+import CoreGraphics
+
+let args = CommandLine.arguments
+guard args.count >= 3,
+      let img = NSImage(contentsOfFile: args[1]),
+      let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(1) }
+
+let canvas = 1024
+let inset: CGFloat = 100
+let target = CGRect(x: inset, y: inset, width: CGFloat(canvas) - inset * 2, height: CGFloat(canvas) - inset * 2)
+let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+guard let ctx = CGContext(data: nil, width: canvas, height: canvas, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(1) }
+ctx.interpolationQuality = .high
+ctx.setShadow(offset: CGSize(width: 0, height: -12), blur: 24,
+              color: CGColor(colorSpace: cs, components: [0, 0, 0, 0.38])!)
+ctx.draw(cg, in: target)
+guard let out = ctx.makeImage(),
+      let data = NSBitmapImageRep(cgImage: out).representation(using: .png, properties: [:]) else { exit(1) }
+try data.write(to: URL(fileURLWithPath: args[2]))
+SWIFT
+        if [ -f "$PADDED_PNG" ]; then
+            BASE_PNG="$PADDED_PNG"
+        else
+            BASE_PNG="$ROOT_DIR/assets/icon.png"
+        fi
+    elif [ -f "$ROOT_DIR/assets/icon.svg" ] && command -v qlmanage >/dev/null 2>&1; then
+        qlmanage -t -s 1024 -o "$TMP_ICON_DIR" "$ROOT_DIR/assets/icon.svg" >/dev/null 2>&1 || true
+        BASE_PNG="$TMP_ICON_DIR/icon.svg.png"
+    fi
+    if [ -n "$BASE_PNG" ] && [ -f "$BASE_PNG" ]; then
         for sz in 16 32 128 256 512; do
             sips -z $sz $sz "$BASE_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null 2>&1 || true
             sz2=$((sz * 2))
