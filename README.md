@@ -47,6 +47,19 @@ open build/MeetingPony.app --args --auto-demo
 build/MeetingPony.app/Contents/MacOS/MeetingPony --verify-pipeline
 ```
 
+### Packaging for Distribution
+
+```bash
+# dist/MeetingPony-<version>-macos-arm64.{dmg,zip,sha256}  (drag-to-Applications DMG)
+./scripts/package.sh
+
+# Signed with Developer ID + hardened runtime, notarized and stapled
+SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE=meetingpony VERSION=1.2.0 ./scripts/package.sh
+```
+
+`VERSION` defaults to the latest `v*` git tag (else `1.0.0`); the build number is the commit count. `NOTARY_PROFILE` is a keychain profile created once with `xcrun notarytool store-credentials`. Without `SIGN_IDENTITY` the app is ad-hoc signed: Gatekeeper blocks it on other Macs until the user clicks **Open Anyway** in System Settings → Privacy & Security.
+
 ### Diagnostics
 
 ```bash

@@ -26,7 +26,8 @@ struct MeetingPonyApp: App {
                 }
         }
         .windowStyle(.titleBar)
-        .defaultSize(width: 1100, height: 720)
+        .windowToolbarStyle(.unified)
+        .defaultSize(width: 1180, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
                 if controller.phase.isRecording {

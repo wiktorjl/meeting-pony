@@ -27,7 +27,9 @@ struct SpeakerProfile: Identifiable, Codable, Hashable {
         self.totalSpeakingSeconds = totalSpeakingSeconds
     }
 
-    var initials: String {
+    var initials: String { Self.initials(for: label) }
+
+    static func initials(for label: String) -> String {
         let parts = label.split(separator: " ")
         if parts.count >= 2 {
             return String(parts[0].prefix(1) + parts[1].prefix(1)).uppercased()

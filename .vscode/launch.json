@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:meeting-pony}",
+            "name": "Debug MeetingPony",
+            "target": "MeetingPony",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug MeetingPony"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:meeting-pony}",
+            "name": "Release MeetingPony",
+            "target": "MeetingPony",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release MeetingPony"
+        }
+    ]
+}

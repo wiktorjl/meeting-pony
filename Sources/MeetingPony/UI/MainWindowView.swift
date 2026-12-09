@@ -3,10 +3,15 @@ import SwiftUI
 
 struct MainWindowView: View {
     @ObservedObject var controller: MeetingController
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showSummary = true
+    @State private var showCompactSummary = false
+    @State private var searchText = ""
     @State private var renamingMeetingID: UUID?
     @State private var titleDraft = ""
+    @State private var toast: ToastMessage?
+    @State private var toastDismissTask: Task<Void, Never>?
 
     private var selectedMeeting: MeetingRecord? { controller.selectedMeeting }
 
@@ -14,21 +19,40 @@ struct MainWindowView: View {
         selectedMeeting != nil && selectedMeeting?.id == controller.activeMeetingID
     }
 
-    var body: some View {
-        NavigationSplitView {
-            List(selection: $controller.selectedMeetingID) {
-                ForEach(controller.meetings) { meeting in
-                    MeetingRow(meeting: meeting, isLive: meeting.id == controller.activeMeetingID)
-                        .tag(meeting.id)
-                        .contextMenu { contextMenu(for: meeting) }
-                }
-            }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
-        } detail: {
-            detail
+    private var filteredMeetings: [MeetingRecord] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return controller.meetings }
+        return controller.meetings.filter { meeting in
+            if meeting.title.localizedCaseInsensitiveContains(query) { return true }
+            if meeting.sourceName.localizedCaseInsensitiveContains(query) { return true }
+            if meeting.speakers.contains(where: { $0.label.localizedCaseInsensitiveContains(query) }) { return true }
+            if meeting.segments.contains(where: { $0.text.localizedCaseInsensitiveContains(query) }) { return true }
+            if let summary = meeting.summary?.text, summary.localizedCaseInsensitiveContains(query) { return true }
+            return false
         }
-        .toolbar { toolbar }
-        .frame(minWidth: 760, minHeight: 480)
+    }
+
+    private var groupedSections: [MeetingDateSection] {
+        MeetingDateSection.group(filteredMeetings, activeID: controller.activeMeetingID)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let compact = geometry.size.width < 1000
+            NavigationSplitView {
+                sidebar
+                    .navigationSplitViewColumnWidth(min: 228, ideal: 256, max: 340)
+            } detail: {
+                detail(compact: compact)
+            }
+            .toolbar { toolbar(compact: compact) }
+            .onChange(of: compact) { _, _ in showCompactSummary = false }
+            .onChange(of: selectedMeeting?.id) { _, _ in showCompactSummary = false }
+            .onChange(of: selectedIsLive) { _, live in
+                if live { showCompactSummary = false }
+            }
+        }
+        .frame(minWidth: 820, minHeight: 520)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !controller.phase.isBusy { controller.refreshSources() }
         }
@@ -38,86 +62,307 @@ struct MainWindowView: View {
         )) {
             TextField("Title", text: $titleDraft)
             Button("Rename") {
-                if let id = renamingMeetingID { controller.updateMeetingTitle(meetingID: id, newTitle: titleDraft) }
+                if let id = renamingMeetingID {
+                    controller.updateMeetingTitle(meetingID: id, newTitle: titleDraft)
+                }
             }
             Button("Cancel", role: .cancel) {}
         }
     }
 
+    // MARK: - Sidebar
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            Text("Recordings")
+                .font(.system(size: 23, weight: .semibold, design: .serif))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+
+            if !controller.meetings.isEmpty {
+                SidebarSearchField(text: $searchText)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+            }
+
+            if controller.meetings.isEmpty {
+                sidebarEmptyState
+            } else if filteredMeetings.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.title3)
+                        .foregroundStyle(.tertiary)
+                    Text("No matching recordings")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Button("Clear Search") { searchText = "" }
+                        .buttonStyle(.link)
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding()
+            } else {
+                List(selection: $controller.selectedMeetingID) {
+                    ForEach(groupedSections) { section in
+                        Section {
+                            ForEach(section.meetings) { meeting in
+                                MeetingRow(
+                                    meeting: meeting,
+                                    isLive: meeting.id == controller.activeMeetingID,
+                                    isSelected: meeting.id == controller.selectedMeetingID
+                                )
+                                .tag(meeting.id)
+                                .contextMenu { contextMenu(for: meeting) }
+                            }
+                        } header: {
+                            Text(section.title)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .textCase(.uppercase)
+                                .tracking(0.5)
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+            }
+
+            sidebarFooter
+        }
+    }
+
+    private var sidebarEmptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.system(size: 24, weight: .light))
+                .foregroundStyle(.tertiary)
+            Text("No recordings yet")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text("Press Record to capture a call, or import an audio file.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 20)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var sidebarFooter: some View {
+        HStack(spacing: 8) {
+            Text(recordingCountLabel)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+
+            Spacer()
+
+            Menu {
+                Button {
+                    controller.importAudioFile()
+                } label: {
+                    Label("Transcribe Audio File…", systemImage: "doc.badge.plus")
+                }
+                .disabled(controller.phase.isBusy)
+
+                Button {
+                    controller.startLiveDemoCall()
+                } label: {
+                    Label("Run 3-Speaker Demo", systemImage: "play.circle")
+                }
+                .disabled(controller.phase.isBusy)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Import audio or run demo call")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(AppTheme.hairline(colorScheme))
+                .frame(height: 1)
+        }
+    }
+
+    private var recordingCountLabel: String {
+        let count = controller.meetings.count
+        if count == 0 { return "Ready" }
+        return count == 1 ? "1 recording" : "\(count) recordings"
+    }
+
     // MARK: - Detail
 
     @ViewBuilder
-    private var detail: some View {
-        VStack(spacing: 0) {
-            if let error = controller.errorBanner {
-                ErrorStrip(message: error) { controller.errorBanner = nil }
-            }
-
-            if let meeting = selectedMeeting {
-                TranscriptView(controller: controller, meeting: meeting, isLive: selectedIsLive)
-                    .inspector(isPresented: Binding(
-                        get: { showSummary && !selectedIsLive },
-                        set: { showSummary = $0 }
-                    )) {
-                        SummaryPanelView(controller: controller, job: controller.summaryJob, meeting: meeting)
-                            .inspectorColumnWidth(min: 280, ideal: 340, max: 520)
+    private func detail(compact: Bool) -> some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                if let error = controller.errorBanner {
+                    ErrorStrip(message: error) {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            controller.errorBanner = nil
+                        }
                     }
-            } else {
-                ContentUnavailableView {
-                    Label("No Recordings", systemImage: "waveform")
-                } description: {
-                    Text("Pick what to listen to, then press Record. Speakers are transcribed live as they talk.")
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if let meeting = selectedMeeting {
+                    TranscriptView(
+                        controller: controller,
+                        meeting: meeting,
+                        isLive: selectedIsLive,
+                        searchQuery: searchText,
+                        onToast: showToast
+                    )
+                    .inspector(isPresented: Binding(
+                        get: { !compact && showSummary && !selectedIsLive },
+                        set: { if !compact && !selectedIsLive { showSummary = $0 } }
+                    )) {
+                        summaryPanel(for: meeting)
+                            .inspectorColumnWidth(min: 300, ideal: 360, max: 520)
+                    }
+                } else {
+                    StudioEmptyView(
+                        selectedSource: controller.selectedSource,
+                        isBusy: controller.phase.isBusy,
+                        onRecord: { controller.startLiveConferenceCall() },
+                        onImport: { controller.importAudioFile() },
+                        onDemo: { controller.startLiveDemoCall() }
+                    )
                 }
             }
+
+            if let toast {
+                ToastPill(toast: toast)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(10)
+            }
         }
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: toast)
+        .animation(.easeOut(duration: 0.2), value: controller.errorBanner != nil)
         .navigationTitle(selectedMeeting?.title ?? "Meeting Pony")
-        .navigationSubtitle(selectedMeeting.map(subtitle) ?? "")
     }
 
-    private func subtitle(_ meeting: MeetingRecord) -> String {
-        var parts = [meeting.createdAt.formatted(date: .abbreviated, time: .shortened)]
-        if meeting.durationSeconds > 0 { parts.append(meeting.formattedDuration) }
-        if !meeting.speakers.isEmpty {
-            parts.append("\(meeting.speakers.count) \(meeting.speakers.count == 1 ? "speaker" : "speakers")")
-        }
-        return parts.joined(separator: " · ")
+    private func summaryPanel(for meeting: MeetingRecord) -> some View {
+        SummaryPanelView(controller: controller, job: controller.summaryJob, meeting: meeting, onToast: showToast)
     }
 
     // MARK: - Toolbar
 
     @ToolbarContentBuilder
-    private var toolbar: some ToolbarContent {
+    private func toolbar(compact: Bool) -> some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             switch controller.phase {
             case .recording:
-                RecordingClock(meters: controller.meters)
+                RecordingStatusPill(meters: controller.meters)
                 Button {
                     controller.stopRecording()
                 } label: {
-                    Label("Stop", systemImage: "stop.fill")
+                    HStack(spacing: 5) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Stop")
+                            .font(.callout.weight(.semibold))
+                    }
                 }
-                .help("Stop recording")
-            case .starting, .finalizing:
-                ProgressView().controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.recordingRed)
+                .help("Stop recording (⌘R)")
+
+            case .starting:
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Starting…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+
+            case .finalizing:
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Finalizing…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+
             case .idle:
                 sourceMenu
                 Button {
                     controller.startLiveConferenceCall()
                 } label: {
-                    Label("Record", systemImage: "record.circle")
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(.white)
+                            .frame(width: 7, height: 7)
+                        Text("Record")
+                            .font(.callout.weight(.semibold))
+                    }
                 }
-                .tint(.red)
-                .help("Start transcribing \(controller.selectedSource.name)")
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.recordingRed)
+                .help("Start transcribing \(controller.selectedSource.name) (⌘R)")
             }
 
-            if selectedMeeting != nil {
-                Button {
-                    showSummary.toggle()
+            if let meeting = selectedMeeting {
+                Menu {
+                    Button {
+                        controller.copyMarkdownToClipboard(meeting: meeting)
+                        showToast(icon: "doc.on.doc", text: "Copied Markdown")
+                    } label: {
+                        Label("Copy as Markdown", systemImage: "doc.on.doc")
+                    }
+
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(meeting.formattedTranscriptText(), forType: .string)
+                        showToast(icon: "text.alignleft", text: "Copied Transcript")
+                    } label: {
+                        Label("Copy Plain Transcript", systemImage: "text.alignleft")
+                    }
+                    .disabled(meeting.segments.isEmpty)
+
+                    Divider()
+
+                    Button {
+                        controller.exportMarkdownFile(meeting: meeting)
+                    } label: {
+                        Label("Export Markdown…", systemImage: "square.and.arrow.up")
+                    }
                 } label: {
-                    Label("Summary", systemImage: "text.append")
+                    Label("Export", systemImage: "square.and.arrow.up")
                 }
+                .help("Copy or export recording")
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if compact { showCompactSummary.toggle() } else { showSummary.toggle() }
+                    }
+                } label: {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle((compact ? showCompactSummary : showSummary) && !selectedIsLive ? AppTheme.brandAccent : .primary)
+                }
+                .popover(isPresented: $showCompactSummary) {
+                    summaryPanel(for: meeting)
+                        .frame(width: 340, height: 440)
+                }
+                .accessibilityLabel("Summary")
                 .disabled(selectedIsLive)
-                .help("Show or hide the summary panel")
+                .help(selectedIsLive ? "Summary becomes available after recording stops" : "Show or hide the Summary panel")
             }
         }
     }
@@ -142,71 +387,202 @@ struct MainWindowView: View {
                 }
             }
         } label: {
-            Label(controller.selectedSource.name, systemImage: controller.selectedSource.iconName)
-                .labelStyle(.titleAndIcon)
+            HStack(spacing: 5) {
+                Image(systemName: controller.selectedSource.iconName)
+                Text(compactSourceName(controller.selectedSource))
+                    .lineLimit(1)
+                if !controller.selectedSource.isMicrophoneOnly && controller.captureMicrophone {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
-        .help("Choose what to transcribe")
+        .help("Choose audio source and microphone options")
     }
 
-    // MARK: - Sidebar context menu
+    private func compactSourceName(_ source: AudioCaptureSource) -> String {
+        if source.isMicrophoneOnly { return "Microphone (Room)" }
+        return source.name
+    }
+
+    // MARK: - Sidebar Context Menu
 
     @ViewBuilder
     private func contextMenu(for meeting: MeetingRecord) -> some View {
-        Button("Rename…") {
+        Button {
             titleDraft = meeting.title
             renamingMeetingID = meeting.id
+        } label: {
+            Label("Rename…", systemImage: "pencil")
         }
-        Button("Copy as Markdown") { controller.copyMarkdownToClipboard(meeting: meeting) }
-        Button("Export Markdown…") { controller.exportMarkdownFile(meeting: meeting) }
+
+        Button {
+            controller.copyMarkdownToClipboard(meeting: meeting)
+            showToast(icon: "doc.on.doc", text: "Copied Markdown")
+        } label: {
+            Label("Copy as Markdown", systemImage: "doc.on.doc")
+        }
+
+        Button {
+            controller.exportMarkdownFile(meeting: meeting)
+        } label: {
+            Label("Export Markdown…", systemImage: "square.and.arrow.up")
+        }
+
         Divider()
-        Button("Delete", role: .destructive) { controller.deleteMeeting(id: meeting.id) }
-            .disabled(meeting.id == controller.activeMeetingID)
+
+        Button(role: .destructive) {
+            controller.deleteMeeting(id: meeting.id)
+        } label: {
+            Label("Delete", systemImage: "trash")
+        }
+        .disabled(meeting.id == controller.activeMeetingID)
+    }
+
+    // MARK: - Toast Helper
+
+    private func showToast(icon: String, text: String) {
+        toastDismissTask?.cancel()
+        toast = ToastMessage(icon: icon, text: text)
+        toastDismissTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            await MainActor.run { toast = nil }
+        }
     }
 }
 
-// MARK: - Helper Views
+// MARK: - Sidebar Search Field
+
+private struct SidebarSearchField: View {
+    @Binding var text: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.tertiary)
+
+            TextField("Search recordings", text: $text)
+                .textFieldStyle(.plain)
+                .font(.callout)
+
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Sidebar Meeting Row
 
 private struct MeetingRow: View {
     let meeting: MeetingRecord
     let isLive: Bool
+    let isSelected: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                if isLive {
-                    Circle().fill(.red).frame(width: 7, height: 7)
+        HStack(spacing: 9) {
+            Image(systemName: meeting.sourceSymbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isSelected ? Color.primary : .secondary)
+                .frame(width: 30, height: 32)
+                .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    if isLive { PulsingRecordingDot(size: 5) }
+                    Text(meeting.title)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if meeting.summary != nil {
+                        Image(systemName: "sparkles")
+                            .font(.caption2)
+                            .help("Has summary")
+                    }
                 }
-                Text(meeting.title).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(metaText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    SpeakerDotCluster(speakers: meeting.speakers)
+                }
             }
-            Text(detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 5)
+        .help(meeting.title)
     }
 
-    private var detail: String {
-        let date = meeting.createdAt.formatted(date: .abbreviated, time: .shortened)
-        return isLive || meeting.durationSeconds == 0 ? date : "\(date) · \(meeting.formattedDuration)"
+    private var metaText: String {
+        let timeStr: String
+        if Calendar.current.isDateInToday(meeting.createdAt) {
+            timeStr = meeting.createdAt.formatted(date: .omitted, time: .shortened)
+        } else {
+            timeStr = meeting.createdAt.formatted(.dateTime.month(.abbreviated).day())
+        }
+        if isLive {
+            return "Transcribing…"
+        }
+        if meeting.durationSeconds > 0 {
+            return "\(timeStr) · \(meeting.formattedDuration)"
+        }
+        return timeStr
     }
 }
 
-/// Observes only `LiveMeters`, so 20 Hz updates re-render just this view.
-private struct RecordingClock: View {
+// MARK: - Live Toolbar Recording Pill (20 Hz Isolated)
+
+/// Observes only `LiveMeters`, so 20 Hz updates re-render just this compact pill.
+private struct RecordingStatusPill: View {
     @ObservedObject var meters: LiveMeters
 
     var body: some View {
-        HStack(spacing: 6) {
-            // The dot brightens with the incoming audio level so you can tell audio is arriving.
-            Circle()
-                .fill(.red)
-                .opacity(0.35 + 0.65 * Double(min(1, max(meters.remoteLevel, meters.micLevel) * 2)))
-                .frame(width: 8, height: 8)
+        HStack(spacing: 7) {
+            PulsingRecordingDot(size: 6.5)
+
+            LiveWaveformBars(
+                meters: meters,
+                barCount: 5,
+                maxHeight: 13,
+                barWidth: 2,
+                spacing: 1.8,
+                tint: AppTheme.recordingRed
+            )
+
             Text(Self.format(meters.elapsedSeconds))
-                .font(.body.monospacedDigit())
+                .font(.callout.weight(.medium).monospacedDigit())
+                .foregroundStyle(.primary)
+                .contentTransition(.numericText())
         }
-        .padding(.horizontal, 6)
-        .help("Recording")
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .background(AppTheme.recordingRed.opacity(0.10), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(AppTheme.recordingRed.opacity(0.24), lineWidth: 1)
+        )
+        .help("Live recording in progress")
     }
 
     static func format(_ seconds: TimeInterval) -> String {
@@ -216,27 +592,106 @@ private struct RecordingClock: View {
     }
 }
 
+// MARK: - Studio Ready Empty State
+
+private struct StudioEmptyView: View {
+    let selectedSource: AudioCaptureSource
+    let isBusy: Bool
+    let onRecord: () -> Void
+    let onImport: () -> Void
+    let onDemo: () -> Void
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 24, weight: .medium))
+                        .accessibilityHidden(true)
+
+                    Text("Start a recording")
+                        .font(.system(size: 36, weight: .medium, design: .serif))
+
+                    Label(selectedSource.name, systemImage: selectedSource.iconName)
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.84))
+
+                    Button(action: onRecord) {
+                        Label("Record", systemImage: "record.circle")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(Color(hex: "#412035"))
+                            .padding(.horizontal, 17)
+                            .padding(.vertical, 8)
+                            .background(.white, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .foregroundStyle(.white)
+                .padding(28)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background { RecordingCover() }
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) { secondaryActions }
+                    VStack(alignment: .leading, spacing: 10) { secondaryActions }
+                }
+                .padding(.horizontal, 4)
+            }
+            .frame(maxWidth: 620)
+            .padding(24)
+            .frame(maxWidth: .infinity)
+            .disabled(isBusy)
+        }
+        .defaultScrollAnchor(.center, for: .alignment)
+    }
+
+    @ViewBuilder
+    private var secondaryActions: some View {
+        Button(action: onImport) {
+            Label("Import audio…", systemImage: "square.and.arrow.down")
+        }
+        Button(action: onDemo) {
+            Label("Try 3-speaker demo", systemImage: "play.circle")
+        }
+    }
+}
+
+// MARK: - Error Banner
+
 private struct ErrorStrip: View {
     let message: String
     let onDismiss: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
+                .font(.callout)
                 .foregroundStyle(.orange)
             Text(message)
                 .font(.callout)
+                .foregroundStyle(.primary)
                 .lineLimit(3)
                 .textSelection(.enabled)
             Spacer()
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
             .help("Dismiss")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.1))
+        .padding(.vertical, 10)
+        .background(
+            Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+        )
     }
 }

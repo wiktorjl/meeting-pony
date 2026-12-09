@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct TranscriptView: View {
@@ -5,24 +6,156 @@ struct TranscriptView: View {
     let meeting: MeetingRecord
     /// True while this meeting is the one being recorded.
     let isLive: Bool
+    var searchQuery: String = ""
+    var onToast: (String, String) -> Void = { _, _ in }
 
     @State private var renamingSpeaker: SpeakerProfile?
     @State private var renameDraft = ""
+    @State private var filteredSpeakerID: UUID?
     /// Auto-follow the live edge unless the user scrolls up to review earlier text.
     @State private var followLive = true
     @State private var userIsScrolling = false
 
+    private var displayedSegments: [TranscriptSegment] {
+        guard let filteredSpeakerID else { return meeting.segments }
+        return meeting.segments.filter { $0.speakerId == filteredSpeakerID }
+    }
+
     var body: some View {
-        Group {
-            if meeting.segments.isEmpty && !isLive {
-                ContentUnavailableView(
-                    "No Speech Transcribed",
-                    systemImage: "waveform",
-                    description: Text("Nothing was picked up in this recording.")
-                )
-            } else {
-                transcript
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    MeetingDocumentHeader(
+                        meeting: meeting,
+                        isLive: isLive,
+                        meters: controller.meters,
+                        filteredSpeakerID: $filteredSpeakerID,
+                        onRenameMeeting: { newTitle in
+                            controller.updateMeetingTitle(meetingID: meeting.id, newTitle: newTitle)
+                        },
+                        onRenameSpeaker: { speakerID, newName in
+                            controller.renameSpeaker(meetingID: meeting.id, speakerID: speakerID, newLabel: newName)
+                        }
+                    )
+                    .padding(.bottom, 10)
+
+                    if let filteredID = filteredSpeakerID,
+                       let filteredSpeaker = meeting.speaker(for: filteredID) {
+                        SpeakerFilterNotice(speaker: filteredSpeaker) {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                filteredSpeakerID = nil
+                            }
+                        }
+                        .padding(.bottom, 16)
+                    }
+
+                    if meeting.segments.isEmpty && !isLive {
+                        EmptyTranscriptCard()
+                            .padding(.top, 4)
+                    } else {
+                        let liveTail = (isLive && filteredSpeakerID == nil) ? meeting.segments.last : nil
+                        ForEach(displayedSegments) { segment in
+                            TranscriptRow(
+                                segment: segment,
+                                speaker: meeting.speaker(for: segment.speakerId),
+                                allSpeakers: meeting.speakers,
+                                liveTail: segment.id == liveTail?.id ? controller.liveCaptions : nil,
+                                searchQuery: searchQuery,
+                                onRename: { sp in
+                                    renameDraft = sp.label
+                                    renamingSpeaker = sp
+                                },
+                                onReassign: { newID in
+                                    controller.reassignSegment(
+                                        meetingID: meeting.id,
+                                        segmentID: segment.id,
+                                        newSpeakerID: newID
+                                    )
+                                },
+                                onCopy: {
+                                    let name = meeting.speaker(for: segment.speakerId)?.label ?? "Speaker"
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString("[\(segment.formattedTime)] \(name): \(segment.text)", forType: .string)
+                                    onToast("doc.on.doc", "Copied line")
+                                }
+                            )
+                            .id(segment.id)
+                            .padding(.bottom, 6)
+                        }
+
+                        if isLive && filteredSpeakerID == nil {
+                            LiveCaptionsSection(
+                                captions: controller.liveCaptions,
+                                meters: controller.meters,
+                                sourceName: meeting.sourceName,
+                                showPlaceholder: meeting.segments.isEmpty,
+                                continuesLineOf: meeting.segments.last.map { ($0.speakerId, $0.source) },
+                                onChange: {
+                                    if followLive {
+                                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    Color.clear.frame(height: 24).id(Self.bottomID)
+                }
+                .frame(maxWidth: 740, alignment: .leading)
+                .padding(.horizontal, 22)
+                .padding(.top, 24)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity)
             }
+            .onScrollPhaseChange { _, phase in
+                userIsScrolling = phase == .interacting || phase == .tracking
+            }
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 60
+            } action: { _, nearBottom in
+                // Only user-driven scrolling changes follow mode; content growth never does.
+                if userIsScrolling { followLive = nearBottom }
+            }
+            .onChange(of: meeting.id) { _, _ in
+                filteredSpeakerID = nil
+                followLive = true
+            }
+            .onChange(of: meeting.segments.count) { _, _ in
+                if isLive && followLive {
+                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                }
+            }
+            .onChange(of: meeting.segments.last?.text) { _, _ in
+                if isLive && followLive {
+                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if isLive && !followLive {
+                    Button {
+                        followLive = true
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                        }
+                    } label: {
+                        HStack(spacing: 7) {
+                            PulsingRecordingDot(size: 5.5)
+                            Text("Jump to Live")
+                                .font(.callout.weight(.medium))
+                            Image(systemName: "arrow.down")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular, in: Capsule())
+                        .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: followLive)
         }
         .alert("Rename Speaker", isPresented: Binding(
             get: { renamingSpeaker != nil },
@@ -40,95 +173,362 @@ struct TranscriptView: View {
         }
     }
 
-    private var transcript: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    // While recording, the current speaker's in-progress words continue their latest line.
-                    let liveTail = isLive ? meeting.segments.last : nil
-                    ForEach(meeting.segments) { segment in
-                        TranscriptRow(
-                            segment: segment,
-                            speaker: meeting.speaker(for: segment.speakerId),
-                            allSpeakers: meeting.speakers,
-                            liveTail: segment.id == liveTail?.id ? controller.liveCaptions : nil,
-                            onRename: { sp in
-                                renameDraft = sp.label
-                                renamingSpeaker = sp
-                            },
-                            onReassign: { newID in
-                                controller.reassignSegment(meetingID: meeting.id, segmentID: segment.id, newSpeakerID: newID)
-                            }
-                        )
-                        .id(segment.id)
-                    }
-
-                    if isLive {
-                        LiveCaptionsSection(
-                            captions: controller.liveCaptions,
-                            showPlaceholder: meeting.segments.isEmpty,
-                            continuesLineOf: meeting.segments.last.map { ($0.speakerId, $0.source) },
-                            onChange: { if followLive { proxy.scrollTo(Self.bottomID, anchor: .bottom) } }
-                        )
-                    }
-
-                    Color.clear.frame(height: 1).id(Self.bottomID)
-                }
-                .frame(maxWidth: 760, alignment: .leading)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 20)
-                .frame(maxWidth: .infinity)
-            }
-            .onScrollPhaseChange { _, phase in
-                userIsScrolling = phase == .interacting || phase == .tracking
-            }
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 60
-            } action: { _, nearBottom in
-                // Only user-driven scrolling changes follow mode; content growth never does.
-                if userIsScrolling { followLive = nearBottom }
-            }
-            .onChange(of: meeting.segments.count) { _, _ in
-                if isLive && followLive { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
-            }
-            .onChange(of: meeting.segments.last?.text) { _, _ in
-                if isLive && followLive { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
-            }
-            .overlay(alignment: .bottom) {
-                if isLive && !followLive {
-                    Button {
-                        followLive = true
-                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
-                    } label: {
-                        Label("Jump to Live", systemImage: "arrow.down")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .padding(14)
-                }
-            }
-        }
-    }
-
     private static let bottomID = "transcript-bottom"
 }
 
-// MARK: - Rows
+// MARK: - Meeting Document Header
 
-private struct SpeakerHeader: View {
-    let name: String
-    let color: Color
-    let time: String?
+private struct MeetingDocumentHeader: View {
+    let meeting: MeetingRecord
+    let isLive: Bool
+    let meters: LiveMeters
+    @Binding var filteredSpeakerID: UUID?
+    let onRenameMeeting: (String) -> Void
+    let onRenameSpeaker: (UUID, String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isEditingTitle = false
+    @State private var titleDraft = ""
+    @FocusState private var titleFieldFocused: Bool
+
+    private var totalTalkTime: TimeInterval {
+        meeting.speakers.reduce(0) { $0 + $1.totalSpeakingSeconds }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                Label(meeting.sourceName, systemImage: meeting.sourceSymbol)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(1)
+                    .help(meeting.sourceName)
+
+                if isEditingTitle {
+                    TextField("Meeting title", text: $titleDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 31, weight: .medium, design: .serif))
+                        .focused($titleFieldFocused)
+                        .onSubmit(commitTitle)
+                        .onExitCommand { isEditingTitle = false }
+                        .onChange(of: titleFieldFocused) { _, focused in
+                            if !focused && isEditingTitle { commitTitle() }
+                        }
+                } else {
+                    Button {
+                        titleDraft = meeting.title
+                        isEditingTitle = true
+                        DispatchQueue.main.async { titleFieldFocused = true }
+                    } label: {
+                        Text(meeting.title)
+                            .font(.system(size: 31, weight: .medium, design: .serif))
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Rename recording")
+                    .help("Rename recording")
+                }
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { recordingDetails }
+                    VStack(alignment: .leading, spacing: 5) { recordingDetails }
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.84))
+            }
+            .foregroundStyle(.white)
+            .padding(20)
+            .frame(maxWidth: .infinity, minHeight: 138, alignment: .leading)
+            .background { RecordingCover() }
+            .onChange(of: meeting.id) { _, _ in isEditingTitle = false }
+
+            // Isolated live file/demo progress bar
+            if isLive {
+                LiveProgressStrip(meters: meters)
+            }
+
+            // Interactive Speaker Pills
+            if !meeting.speakers.isEmpty {
+                SpeakerWrapLayout(spacing: 7) {
+                    ForEach(meeting.speakers) { speaker in
+                        SpeakerPill(
+                            speaker: speaker,
+                            totalTalkTime: totalTalkTime,
+                            isFiltered: filteredSpeakerID == speaker.id,
+                            onRename: { newName in
+                                onRenameSpeaker(speaker.id, newName)
+                            },
+                            onToggleFilter: {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
+                                }
+                            }
+                        )
+                    }
+                }
+                .padding(.top, 2)
+            }
+
+            HStack(spacing: 10) {
+                Text("Transcript")
+                    .font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Rectangle().fill(AppTheme.hairline(colorScheme)).frame(height: 1)
+            }
+            .padding(.top, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var recordingDetails: some View {
+        Text(meeting.createdAt.formatted(date: .abbreviated, time: .shortened))
+        if isLive {
+            Label("Recording live", systemImage: "record.circle")
+        } else if meeting.durationSeconds > 0 {
+            Label(meeting.formattedDuration, systemImage: "clock")
+        }
+    }
+
+    private func commitTitle() {
+        let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && trimmed != meeting.title {
+            onRenameMeeting(trimmed)
+        }
+        isEditingTitle = false
+    }
+}
+
+/// Observes only `LiveMeters` to show file/demo import progress without re-rendering the transcript.
+private struct LiveProgressStrip: View {
+    @ObservedObject var meters: LiveMeters
+
+    var body: some View {
+        if let progress = meters.demoProgress {
+            VStack(alignment: .leading, spacing: 4) {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(0.08))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [AppTheme.brandAccent, Color(hex: "#8B5CF6")],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(6, geo.size.width * CGFloat(min(1, max(0, progress)))))
+                    }
+                }
+                .frame(height: 3.5)
+            }
+            .padding(.top, 2)
+        }
+    }
+}
+
+// MARK: - Interactive Speaker Pill + Popover
+
+private struct SpeakerPill: View {
+    let speaker: SpeakerProfile
+    let totalTalkTime: TimeInterval
+    let isFiltered: Bool
+    let onRename: (String) -> Void
+    let onToggleFilter: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showPopover = false
+    @State private var isHovered = false
+    @State private var draft = ""
+
+    private var shareRatio: Double {
+        guard totalTalkTime > 0 else { return 0 }
+        return min(1.0, max(0.0, speaker.totalSpeakingSeconds / totalTalkTime))
+    }
+
+    var body: some View {
+        Button {
+            draft = speaker.label
+            showPopover = true
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(speaker.color)
+                    .frame(width: 7, height: 7)
+
+                Text(speaker.label)
+                    .lineLimit(1)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+
+                if totalTalkTime > 1 && speaker.totalSpeakingSeconds > 0 {
+                    Text("\(Int((shareRatio * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                isFiltered
+                    ? speaker.color.opacity(colorScheme == .dark ? 0.26 : 0.16)
+                    : (isHovered ? AppTheme.hoverFill(colorScheme) : AppTheme.cardFill(colorScheme)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isFiltered ? speaker.color.opacity(0.55) : AppTheme.hairline(colorScheme),
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("Click to rename or filter by \(speaker.label)")
+        .popover(isPresented: $showPopover, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(speaker.color)
+                        .frame(width: 10, height: 10)
+                    Text("Speaker Details")
+                        .font(.callout.weight(.semibold))
+                }
+
+                HStack(spacing: 6) {
+                    TextField("Speaker name", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 170)
+                        .onSubmit(saveName)
+
+                    Button("Save", action: saveName)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if speaker.totalSpeakingSeconds > 0 || speaker.segmentCount > 0 {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text("\(speaker.segmentCount) \(speaker.segmentCount == 1 ? "turn" : "turns") · \(speaker.totalSpeakingSeconds.conciseSpeakingDuration)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if totalTalkTime > 0 {
+                                Text("\(Int((shareRatio * 100).rounded()))%")
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(speaker.color)
+                            }
+                        }
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.primary.opacity(0.08))
+                                Capsule()
+                                    .fill(speaker.color)
+                                    .frame(width: max(4, geo.size.width * CGFloat(shareRatio)))
+                            }
+                        }
+                        .frame(height: 4)
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    showPopover = false
+                    onToggleFilter()
+                } label: {
+                    Label(
+                        isFiltered ? "Show All Speakers" : "Filter Transcript to \(speaker.label)",
+                        systemImage: isFiltered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
+                    )
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(14)
+            .frame(width: 256)
+        }
+    }
+
+    private func saveName() {
+        let cleaned = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        onRename(cleaned)
+        showPopover = false
+    }
+}
+
+private struct SpeakerFilterNotice: View {
+    let speaker: SpeakerProfile
+    let onClear: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(spacing: 8) {
+            Circle().fill(speaker.color).frame(width: 7, height: 7)
+            Text("Showing only **\(speaker.label)**")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Show All", action: onClear)
+                .font(.caption.weight(.medium))
+                .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Editorial Transcript Row
+
+private struct SpeakerAvatar: View {
+    let initials: String
+    let color: Color
+
+    var body: some View {
+        Text(initials)
+            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .foregroundStyle(.primary)
+            .frame(width: 30, height: 30)
+            .background(color.opacity(0.20), in: Circle())
+            .overlay { Circle().strokeBorder(color.opacity(0.34)) }
+            .accessibilityHidden(true)
+    }
+}
+
+private struct SpeakerHeader: View {
+    let name: String
+    let time: String?
+    var showChevron: Bool = false
+
+    var body: some View {
+        HStack(spacing: 6) {
             Text(name)
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(color)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            if showChevron {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+
             if let time {
                 Text(time)
-                    .font(.caption.monospacedDigit())
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .padding(.leading, 2)
             }
         }
     }
@@ -140,63 +540,135 @@ private struct TranscriptRow: View {
     let allSpeakers: [SpeakerProfile]
     /// Set on the newest line while recording, so the same speaker's live words show inline.
     var liveTail: LiveCaptions? = nil
+    var searchQuery: String = ""
     let onRename: (SpeakerProfile) -> Void
     let onReassign: (UUID) -> Void
+    let onCopy: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    private var speakerColor: Color { speaker?.color ?? .accentColor }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Menu {
-                if let speaker {
-                    Button("Rename \u{201C}\(speaker.label)\u{201D}…") { onRename(speaker) }
-                }
-                if allSpeakers.count > 1 {
-                    Menu("This Line Was Said By") {
-                        ForEach(allSpeakers.filter { $0.id != speaker?.id }) { sp in
-                            Button(sp.label) { onReassign(sp.id) }
+        HStack(alignment: .top, spacing: 12) {
+            SpeakerAvatar(initials: speaker?.initials ?? "?", color: speakerColor)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Menu {
+                        if let speaker {
+                            Button {
+                                onRename(speaker)
+                            } label: {
+                                Label("Rename \u{201C}\(speaker.label)\u{201D}…", systemImage: "pencil")
+                            }
                         }
+                        if allSpeakers.count > 1 {
+                            Menu {
+                                ForEach(allSpeakers.filter { $0.id != speaker?.id }) { sp in
+                                    Button(sp.label) { onReassign(sp.id) }
+                                }
+                            } label: {
+                                Label("This Line Was Said By", systemImage: "person.2")
+                            }
+                        }
+                    } label: {
+                        SpeakerHeader(
+                            name: speaker?.label ?? "Speaker",
+                            time: segment.formattedTime,
+                            showChevron: isHovered
+                        )
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .help("Rename or reassign speaker")
+
+                    Spacer()
+
+                    if isHovered {
+                        Button(action: onCopy) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .padding(4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Copy this line")
+                        .transition(.opacity)
                     }
                 }
-            } label: {
-                SpeakerHeader(
-                    name: speaker?.label ?? "Speaker",
-                    color: speaker?.color ?? .accentColor,
-                    time: segment.formattedTime
-                )
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("Rename or reassign speaker")
 
-            Group {
-                if let liveTail {
-                    LiveTailText(committed: segment.text, captions: liveTail, speakerId: segment.speakerId, source: segment.source)
-                } else {
-                    Text(segment.text)
+                Group {
+                    if let liveTail {
+                        LiveTailText(
+                            committed: segment.text,
+                            captions: liveTail,
+                            speakerId: segment.speakerId,
+                            source: segment.source,
+                            accentColor: speakerColor
+                        )
+                    } else {
+                        Text(highlightedText(segment.text, query: searchQuery))
+                    }
                 }
+                .font(.system(size: 14.5))
+                .lineSpacing(4.5)
+                .foregroundStyle(.primary.opacity(0.92))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.body)
-            .lineSpacing(3)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHovered ? AppTheme.hoverFill(colorScheme) : .clear)
+        )
+        .padding(.horizontal, -12)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+    }
+
+    private func highlightedText(_ source: String, query: String) -> AttributedString {
+        var attributed = AttributedString(source)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return attributed }
+
+        var searchStart = attributed.startIndex
+        while searchStart < attributed.endIndex,
+              let range = attributed[searchStart...].range(of: trimmed, options: .caseInsensitive) {
+            attributed[range].backgroundColor = Color.yellow.opacity(colorScheme == .dark ? 0.30 : 0.38)
+            attributed[range].foregroundColor = .primary
+            searchStart = range.upperBound
+        }
+        return attributed
     }
 }
 
-/// The newest line's committed text plus, while the same person keeps talking, their live words in grey.
+// MARK: - Live Tail & Captions
+
+/// The newest line's committed text plus, while the same person keeps talking, their live words in soft gray.
 private struct LiveTailText: View {
     let committed: String
     @ObservedObject var captions: LiveCaptions
     let speakerId: UUID
     let source: AudioChannelSource
+    let accentColor: Color
 
     var body: some View {
         let live = captions.items.first { $0.speakerId == speakerId && $0.source == source }?.text ?? ""
         if live.isEmpty {
             Text(committed)
         } else {
-            Text(committed) + Text(" " + live).foregroundStyle(.secondary)
+            let liveSegment = Text(" " + live).foregroundStyle(.secondary)
+            let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(accentColor.opacity(0.6))
+            Text("\(committed)\(liveSegment)\(dotSegment)")
         }
     }
 }
@@ -204,6 +676,8 @@ private struct LiveTailText: View {
 /// Observes only `LiveCaptions`, so per-word updates re-render just the in-progress lines.
 private struct LiveCaptionsSection: View {
     @ObservedObject var captions: LiveCaptions
+    let meters: LiveMeters
+    let sourceName: String
     let showPlaceholder: Bool
     /// Speaker/channel of the newest line; their live words render inside it instead of on a new line.
     let continuesLineOf: (speakerId: UUID, source: AudioChannelSource)?
@@ -212,23 +686,143 @@ private struct LiveCaptionsSection: View {
     var body: some View {
         Group {
             if captions.items.isEmpty && showPlaceholder {
-                Text("Listening…")
-                    .foregroundStyle(.secondary)
+                LiveListeningCard(meters: meters, sourceName: sourceName)
+                    .padding(.top, 8)
             }
             ForEach(captions.items.filter { c in
                 !(c.speakerId == continuesLineOf?.speakerId && c.source == continuesLineOf?.source)
             }) { caption in
-                VStack(alignment: .leading, spacing: 3) {
-                    SpeakerHeader(name: caption.speakerLabel, color: Color(hex: caption.colorHex), time: nil)
-                    Text(caption.text)
-                        .font(.body)
-                        .lineSpacing(3)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                let color = Color(hex: caption.colorHex)
+                HStack(alignment: .top, spacing: 12) {
+                    SpeakerAvatar(initials: SpeakerProfile.initials(for: caption.speakerLabel), color: color)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            SpeakerHeader(name: caption.speakerLabel, time: nil)
+                            Text("live")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .textCase(.uppercase)
+                                .foregroundStyle(.tertiary)
+                        }
+                        let liveSegment = Text(caption.text).foregroundStyle(.secondary)
+                        let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(color.opacity(0.6))
+                        Text("\(liveSegment)\(dotSegment)")
+                            .font(.system(size: 14.5))
+                            .lineSpacing(4.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .padding(.vertical, 10)
                 .id("live-\(caption.id)")
             }
         }
         .onChange(of: captions.items) { _, _ in onChange() }
+    }
+}
+
+private struct LiveListeningCard: View {
+    let meters: LiveMeters
+    let sourceName: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 14) {
+            LiveWaveformBars(
+                meters: meters,
+                barCount: 7,
+                maxHeight: 22,
+                barWidth: 2.6,
+                spacing: 2.5,
+                tint: AppTheme.brandAccent
+            )
+            .frame(width: 36)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Listening to \(sourceName)…")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text("Speakers and live words will appear here as soon as someone talks.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+        )
+    }
+}
+
+private struct EmptyTranscriptCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "waveform.slash")
+                .font(.title2)
+                .foregroundStyle(.tertiary)
+            Text("No speech transcribed")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text("Nothing was picked up in this recording.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 36)
+        .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Wrapping Layout for Speaker Pills
+
+private struct SpeakerWrapLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var widestRow: CGFloat = 0
+
+        for view in subviews {
+            let size = view.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+            if x + size.width > maxWidth, x > 0 {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            widestRow = max(widestRow, x - spacing)
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: min(maxWidth, widestRow), height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for view in subviews {
+            let size = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            if x + size.width > bounds.maxX, x > bounds.minX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

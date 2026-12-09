@@ -8,7 +8,16 @@ CONTENTS_DIR="$BUNDLE_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "Building ${APP_NAME} (release)..."
+# Version metadata (override with VERSION=1.2.3 BUILD_NUMBER=42 ./scripts/bundle.sh)
+VERSION="${VERSION:-$(git -C "$ROOT_DIR" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)}"
+VERSION="${VERSION:-1.0.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 1)}"
+
+# Signing identity: "-" = ad-hoc (local use). Set SIGN_IDENTITY="Developer ID Application: Name (TEAMID)"
+# to sign with hardened runtime for distribution and notarization.
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+
+echo "Building ${APP_NAME} ${VERSION} (${BUILD_NUMBER}) (release)..."
 cd "$ROOT_DIR"
 SDK_ARGS=()
 if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
@@ -52,7 +61,7 @@ if [ -f "$ROOT_DIR/assets/icon.svg" ] && command -v qlmanage >/dev/null 2>&1 && 
     rm -rf "$TMP_ICON_DIR"
 fi
 
-cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
+cat > "$CONTENTS_DIR/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -74,9 +83,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>
@@ -91,7 +100,20 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 </plist>
 EOF
 
-# Ad-hoc codesign so macOS permissions (Microphone & System Audio Capture) bind cleanly
-codesign --force --deep --sign - "$BUNDLE_DIR"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    # Ad-hoc codesign so macOS permissions (Microphone & System Audio Capture) bind cleanly
+    echo "Signing ad-hoc (not notarizable; set SIGN_IDENTITY for distribution)"
+    codesign --force --deep --sign - "$BUNDLE_DIR"
+else
+    # Developer ID: sign nested bundles first, then the app, with hardened runtime + secure timestamp
+    echo "Signing with: $SIGN_IDENTITY"
+    ENTITLEMENTS="$ROOT_DIR/scripts/MeetingPony.entitlements"
+    find "$RESOURCES_DIR" -name "*.bundle" -maxdepth 1 -print0 | while IFS= read -r -d '' b; do
+        codesign --force --timestamp --sign "$SIGN_IDENTITY" "$b"
+    done
+    codesign --force --timestamp --options runtime \
+        --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$BUNDLE_DIR"
+fi
+codesign --verify --strict --verbose=1 "$BUNDLE_DIR"
 
 echo "Bundled successfully at: $BUNDLE_DIR"
