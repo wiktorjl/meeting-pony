@@ -4,6 +4,14 @@
 
 A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference calls (**Zoom, Google Meet, Microsoft Teams, Slack Huddles, FaceTime, Webex, Discord, or All System Audio**), transcribes conversations live on-device, recognizes speakers acoustically, and summarizes recordings on demand with a template or your own prompt.
 
+![Meeting Pony workspace showing speaker-diarized transcript and on-device AI summary](assets/screenshot-workspace.png)
+
+## Screenshots
+
+### Live Transcription & Speaker Diarization
+
+![Live conference call transcription with real-time speaker recognition and streaming captions](assets/screenshot-live.png)
+
 ## Key Capabilities
 
 - **Conference Call Audio Capture (`CoreAudioProcessTap` + `MicrophoneCapture`)**:
