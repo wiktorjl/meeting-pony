@@ -1,4 +1,4 @@
-<img src="assets/icon.png" width="64" height="64" alt="Meeting Pony">
+<img src="assets/icon.png" width="128" height="128" alt="Meeting Pony">
 
 # Meeting Pony
 
