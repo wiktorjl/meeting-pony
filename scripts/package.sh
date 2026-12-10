@@ -54,8 +54,18 @@ STAGING="$(mktemp -d)"
 trap 'rm -rf "$STAGING"' EXIT
 ditto "$APP_PATH" "$STAGING/${DISPLAY_NAME}.app"
 ln -s /Applications "$STAGING/Applications"
-hdiutil create -volname "$DISPLAY_NAME" -srcfolder "$STAGING" \
-    -fs HFS+ -format ULFO -ov "$DMG_PATH" >/dev/null
+for attempt in 1 2 3; do
+    if hdiutil create -volname "$DISPLAY_NAME" -srcfolder "$STAGING" \
+        -fs HFS+ -format ULFO -ov "$DMG_PATH" >/dev/null; then
+        break
+    fi
+    if [ "$attempt" -eq 3 ]; then
+        echo "error: hdiutil create failed after 3 attempts" >&2
+        exit 1
+    fi
+    echo "hdiutil create failed (attempt $attempt/3), retrying..." >&2
+    sleep 3
+done
 
 if [ "$SIGN_IDENTITY" != "-" ]; then
     codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
