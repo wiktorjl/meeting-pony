@@ -582,6 +582,7 @@ private struct RecordingStatusPill: View {
             Capsule()
                 .strokeBorder(AppTheme.recordingRed.opacity(0.24), lineWidth: 1)
         )
+        .fixedSize()
         .help("Live recording in progress")
     }
 

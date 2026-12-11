@@ -88,7 +88,10 @@ struct LiveWaveformBars: View {
                     .frame(width: barWidth, height: height)
             }
         }
-        .frame(height: maxHeight)
+        .frame(
+            width: CGFloat(max(1, barCount)) * barWidth + CGFloat(max(0, barCount - 1)) * spacing,
+            height: maxHeight
+        )
         .animation(.easeOut(duration: 0.08), value: samples)
     }
 
@@ -114,28 +117,37 @@ struct LiveWaveformBars: View {
 }
 
 /// Subtle breathing crimson dot for active recording states.
+/// Driven by `TimelineView` instead of `withAnimation(.repeatForever)` so parent layout
+/// transitions (toolbar insertion, sidebar row insertion, window resize) never inherit
+/// a repeating position animation and make the dot float.
 struct PulsingRecordingDot: View {
     var size: CGFloat = 7
-    @State private var pulse = false
+    private let cycleDuration: TimeInterval = 1.35
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(AppTheme.recordingRed.opacity(0.32))
-                .frame(width: size * 2.1, height: size * 2.1)
-                .scaleEffect(pulse ? 1.15 : 0.7)
-                .opacity(pulse ? 0.0 : 0.85)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            let raw = context.date.timeIntervalSinceReferenceDate
+                .truncatingRemainder(dividingBy: cycleDuration) / cycleDuration
+            let t = raw < 0 ? raw + 1 : raw
+            let eased = t * t * (3 - 2 * t)
+            let scale = 0.7 + (1.15 - 0.7) * eased
+            let opacity = 0.85 * (1.0 - eased)
 
-            Circle()
-                .fill(AppTheme.recordingRed)
-                .frame(width: size, height: size)
+            ZStack {
+                Circle()
+                    .fill(AppTheme.recordingRed.opacity(0.32))
+                    .frame(width: size * 2.1, height: size * 2.1)
+                    .scaleEffect(scale)
+                    .opacity(opacity)
+
+                Circle()
+                    .fill(AppTheme.recordingRed)
+                    .frame(width: size, height: size)
+            }
+            .frame(width: size * 2, height: size * 2)
+            .transaction { $0.animation = nil }
         }
         .frame(width: size * 2, height: size * 2)
-        .onAppear {
-            withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: false)) {
-                pulse = true
-            }
-        }
     }
 }
 
