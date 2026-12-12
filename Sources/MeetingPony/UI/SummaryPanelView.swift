@@ -1,16 +1,39 @@
 import AppKit
 import SwiftUI
 
-/// Pick a template (or write a custom system prompt), generate, and read the on-device summary.
+/// Right-hand AI inspector: live & recorded Q&A ("Ask") plus templated/custom summaries ("Summary").
 struct SummaryPanelView: View {
     @ObservedObject var controller: MeetingController
     @ObservedObject var job: SummaryJob
+    @ObservedObject var qaJob: QAJob
+    let liveCaptions: LiveCaptions
     let meeting: MeetingRecord
+    let isLive: Bool
     var onToast: (String, String) -> Void = { _, _ in }
+
+    enum InspectorTab: String, CaseIterable {
+        case ask
+        case summary
+
+        var label: String {
+            switch self {
+            case .ask: return "Ask"
+            case .summary: return "Summary"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .ask: return "bubble.left.and.text.bubble.right"
+            case .summary: return "sparkles"
+            }
+        }
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("summaryTemplateID") private var templateID = SummaryTemplate.default.id
     @AppStorage("customSummaryPrompt") private var customPrompt = ""
+    @State private var selectedTab: InspectorTab = .summary
     @State private var copiedRecently = false
 
     private static let customID = "custom"
@@ -21,6 +44,7 @@ struct SummaryPanelView: View {
     }
     private var systemPrompt: String { isCustom ? customPrompt : template.systemPrompt }
     private var isRunningHere: Bool { job.isRunning && job.meetingID == meeting.id }
+    private var isAskingHere: Bool { qaJob.isRunning && qaJob.meetingID == meeting.id }
     private var unavailableReason: String? { MeetingSummarizer.unavailableReason }
 
     private var canGenerate: Bool {
@@ -34,7 +58,7 @@ struct SummaryPanelView: View {
         VStack(alignment: .leading, spacing: 14) {
             // Inspector Header
             HStack(spacing: 8) {
-                Image(systemName: "sparkles")
+                Image(systemName: selectedTab == .ask ? "bubble.left.and.text.bubble.right.fill" : "sparkles")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(
                         LinearGradient(
@@ -43,13 +67,29 @@ struct SummaryPanelView: View {
                             endPoint: .bottomTrailing
                         )
                     )
-                Text("Summary")
+                Text(selectedTab == .ask ? "Ask" : "Summary")
                     .font(.system(size: 23, weight: .semibold, design: .serif))
                     .accessibilityAddTraits(.isHeader)
 
+                if isLive {
+                    HStack(spacing: 4) {
+                        PulsingRecordingDot(size: 4.5)
+                        Text("Live")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AppTheme.recordingRed)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(AppTheme.recordingRed.opacity(0.11), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(AppTheme.recordingRed.opacity(0.24), lineWidth: 1)
+                    )
+                }
+
                 Spacer()
 
-                if let summary = meeting.summary, !isRunningHere {
+                if selectedTab == .summary, let summary = meeting.summary, !isRunningHere {
                     Button {
                         copySummary(summary.text)
                     } label: {
@@ -66,99 +106,158 @@ struct SummaryPanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Copy summary text")
+                } else if selectedTab == .ask, !meeting.qaHistory.isEmpty, !isAskingHere {
+                    Button {
+                        controller.clearQAHistory(meetingID: meeting.id)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text("Clear")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(AppTheme.cardFill(colorScheme), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear Q&A history for this meeting")
                 }
             }
 
-            // Compact 2-column Template Selector
-            TemplateSelectorGrid(selectedID: $templateID, customID: Self.customID)
+            // Mode Switcher (Ask | Summary)
+            InspectorModePicker(selectedTab: $selectedTab, qaCount: meeting.qaHistory.count)
 
-            // Custom Prompt Input
-            if isCustom {
-                TextEditor(text: $customPrompt)
-                    .font(.callout)
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .frame(minHeight: 84, maxHeight: 150)
-                    .background(
-                        Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 1),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                    .overlay(alignment: .topLeading) {
-                        if customPrompt.isEmpty {
-                            Text("Describe how the transcript should be summarized, e.g. \u{201C}List every customer objection and how it was answered.\u{201D}")
-                                .font(.callout)
-                                .foregroundStyle(.tertiary)
-                                .padding(13)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-                    )
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            // Primary Generate Action
-            Button {
-                controller.summarize(
-                    meetingID: meeting.id,
-                    templateName: isCustom ? "Custom prompt" : template.name,
-                    systemPrompt: systemPrompt
+            if selectedTab == .ask {
+                LiveMeetingQAView(
+                    controller: controller,
+                    qaJob: qaJob,
+                    liveCaptions: liveCaptions,
+                    meeting: meeting,
+                    isLive: isLive,
+                    unavailableReason: unavailableReason,
+                    onToast: onToast
                 )
-            } label: {
-                ZStack {
-                    HStack(spacing: 7) {
-                        if isRunningHere {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                            Text("Summarizing…")
-                                .font(.callout.weight(.semibold))
-                        } else {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(meeting.summary == nil ? "Generate Summary" : "Regenerate")
-                                .font(.callout.weight(.semibold))
-                        }
-                    }
-
-                    if !isRunningHere {
-                        HStack {
-                            Spacer()
-                            Text("⌘↩")
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 3)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(AppTheme.brandAccent)
-            .controlSize(.large)
-            .keyboardShortcut(.return, modifiers: .command)
-            .disabled(!canGenerate)
-
-            Rectangle()
-                .fill(AppTheme.hairline(colorScheme))
-                .frame(height: 1)
-
-            // Summary Output Area
-            ScrollView {
-                result
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 16)
+            } else {
+                summaryTabContent
             }
         }
         .padding(16)
         .animation(.easeOut(duration: 0.18), value: isCustom)
+        .onAppear {
+            if isLive {
+                selectedTab = .ask
+            }
+        }
+        .onChange(of: isLive) { _, live in
+            if live {
+                selectedTab = .ask
+            }
+        }
         .onChange(of: meeting.id) { _, _ in
             copiedRecently = false
+            if isLive {
+                selectedTab = .ask
+            } else if meeting.summary != nil {
+                selectedTab = .summary
+            }
         }
+    }
+
+    @ViewBuilder
+    private var summaryTabContent: some View {
+        // Compact 2-column Template Selector
+        TemplateSelectorGrid(selectedID: $templateID, customID: Self.customID)
+
+        // Custom Prompt Input
+        if isCustom {
+            TextEditor(text: $customPrompt)
+                .font(.callout)
+                .scrollContentBackground(.hidden)
+                .padding(8)
+                .frame(minHeight: 84, maxHeight: 150)
+                .background(
+                    Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 1),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(alignment: .topLeading) {
+                    if customPrompt.isEmpty {
+                        Text("Describe how the transcript should be summarized, e.g. \u{201C}List every customer objection and how it was answered.\u{201D}")
+                            .font(.callout)
+                            .foregroundStyle(.tertiary)
+                            .padding(13)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+        }
+
+        // Primary Generate Action
+        Button {
+            controller.summarize(
+                meetingID: meeting.id,
+                templateName: isCustom ? "Custom prompt" : template.name,
+                systemPrompt: systemPrompt
+            )
+        } label: {
+            ZStack {
+                HStack(spacing: 7) {
+                    if isRunningHere {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("Summarizing…")
+                            .font(.callout.weight(.semibold))
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(generateButtonTitle)
+                            .font(.callout.weight(.semibold))
+                    }
+                }
+
+                if !isRunningHere {
+                    HStack {
+                        Spacer()
+                        Text("⌘↩")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(AppTheme.brandAccent)
+        .controlSize(.large)
+        .keyboardShortcut(.return, modifiers: .command)
+        .disabled(!canGenerate)
+
+        Rectangle()
+            .fill(AppTheme.hairline(colorScheme))
+            .frame(height: 1)
+
+        // Summary Output Area
+        ScrollView {
+            result
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 16)
+        }
+    }
+
+    private var generateButtonTitle: String {
+        if isLive {
+            return meeting.summary == nil ? "Summarize So Far" : "Update Summary"
+        }
+        return meeting.summary == nil ? "Generate Summary" : "Regenerate"
     }
 
     @ViewBuilder
@@ -280,6 +379,467 @@ struct SummaryPanelView: View {
             await MainActor.run {
                 withAnimation(.easeOut(duration: 0.15)) {
                     copiedRecently = false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Inspector Mode Picker
+
+private struct InspectorModePicker: View {
+    @Binding var selectedTab: SummaryPanelView.InspectorTab
+    let qaCount: Int
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(SummaryPanelView.InspectorTab.allCases, id: \.self) { tab in
+                let active = (selectedTab == tab)
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        selectedTab = tab
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 11, weight: active ? .semibold : .medium))
+                        Text(tab.label)
+                            .font(.callout.weight(active ? .semibold : .medium))
+                        if tab == .ask && qaCount > 0 {
+                            Text("\(qaCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    active ? AppTheme.brandAccent.opacity(0.18) : Color.primary.opacity(0.08),
+                                    in: Capsule()
+                                )
+                        }
+                    }
+                    .foregroundStyle(active ? .primary : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(
+                        active
+                            ? Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.85 : 1)
+                            : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(active ? AppTheme.hairline(colorScheme) : Color.clear, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Live & Recorded Meeting Q&A View
+
+private struct LiveMeetingQAView: View {
+    @ObservedObject var controller: MeetingController
+    @ObservedObject var qaJob: QAJob
+    @ObservedObject var liveCaptions: LiveCaptions
+    let meeting: MeetingRecord
+    let isLive: Bool
+    let unavailableReason: String?
+    var onToast: (String, String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var questionDraft = ""
+    @State private var lastSubmittedQuestion = ""
+    @State private var copiedEntryID: UUID?
+
+    private static let bottomAnchor = "qa-bottom-anchor"
+
+    private var isAskingHere: Bool { qaJob.isRunning && qaJob.meetingID == meeting.id }
+    private var hasTranscriptContent: Bool {
+        !meeting.segments.isEmpty || (isLive && !liveCaptions.items.isEmpty)
+    }
+    private var canAsk: Bool {
+        !qaJob.isRunning && hasTranscriptContent && unavailableReason == nil
+    }
+
+    private var quickPrompts: [(title: String, icon: String, question: String)] {
+        if isLive {
+            return [
+                ("Catch me up", "clock.arrow.circlepath", "Catch me up on what has been discussed so far, especially the last few minutes."),
+                ("Action items so far", "checklist", "What action items, owners, or deadlines have come up so far?"),
+                ("Decisions so far", "checkmark.seal", "What decisions have been made so far?"),
+                ("Open questions", "questionmark.circle", "What open questions or unresolved points have come up so far?")
+            ]
+        } else {
+            return [
+                ("Key decisions", "checkmark.seal", "What were the key decisions made in this meeting?"),
+                ("Action items & owners", "checklist", "List every action item, who owns it, and any deadline mentioned."),
+                ("Open questions", "questionmark.circle", "What questions or issues were left unresolved?"),
+                ("Main takeaways", "sparkles", "What are the top 3 takeaways from this meeting?")
+            ]
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let reason = unavailableReason {
+                            unavailableCard(reason)
+                        } else if meeting.qaHistory.isEmpty && !isAskingHere && !(qaJob.error != nil && qaJob.meetingID == meeting.id) {
+                            emptyState
+                        } else {
+                            ForEach(meeting.qaHistory) { entry in
+                                qaEntryCard(entry)
+                            }
+
+                            if isAskingHere {
+                                streamingCard
+                            }
+
+                            if let error = qaJob.error, qaJob.meetingID == meeting.id, !isAskingHere {
+                                errorCard(error)
+                            }
+                        }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id(Self.bottomAnchor)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 8)
+                }
+                .onChange(of: meeting.qaHistory.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                    }
+                }
+                .onChange(of: qaJob.answerText) { _, _ in
+                    if isAskingHere {
+                        proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                    }
+                }
+                .onChange(of: qaJob.isRunning) { _, running in
+                    if running && qaJob.meetingID == meeting.id {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(AppTheme.hairline(colorScheme))
+                .frame(height: 1)
+
+            composerBar
+        }
+        .onChange(of: meeting.id) { _, _ in
+            copiedEntryID = nil
+        }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if !hasTranscriptContent {
+            VStack(spacing: 8) {
+                Image(systemName: isLive ? "waveform" : "bubble.left.and.text.bubble.right")
+                    .font(.title3)
+                    .foregroundStyle(.tertiary)
+                Text(isLive ? "Listening for speech…" : "Nothing to ask yet")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text(isLive
+                     ? "As soon as someone starts talking, ask questions about the live call right here."
+                     : "Record or import a meeting to ask questions about its transcript.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 32)
+            .padding(.horizontal, 12)
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(isLive ? "Ask about the live call" : "Ask about this meeting")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(isLive
+                         ? "Query the transcript as it's being captured — answers run locally on your Mac."
+                         : "Ask anything about what was said, who committed to what, or specific details.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(2)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+                )
+
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("TRY ASKING")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .tracking(0.5)
+
+                    ForEach(quickPrompts, id: \.title) { prompt in
+                        Button {
+                            submit(prompt.question)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: prompt.icon)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(AppTheme.brandAccent)
+                                    .frame(width: 16)
+                                Text(prompt.title)
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canAsk)
+                    }
+                }
+            }
+        }
+    }
+
+    private func qaEntryCard(_ entry: MeetingQAEntry) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 6) {
+                Text(entry.question)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let timeLabel = entry.formattedTranscriptTime {
+                    Text("@ \(timeLabel)")
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(
+                AppTheme.brandAccent.opacity(colorScheme == .dark ? 0.16 : 0.09),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(AppTheme.brandAccent.opacity(0.22), lineWidth: 1)
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                MarkdownText(text: entry.answer)
+
+                HStack {
+                    Spacer()
+                    Button {
+                        copyAnswer(entry)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedEntryID == entry.id ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 10, weight: .medium))
+                            Text(copiedEntryID == entry.id ? "Copied" : "Copy")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundStyle(copiedEntryID == entry.id ? .green : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(AppTheme.cardFill(colorScheme), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy answer")
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    private var streamingCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(qaJob.question)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    AppTheme.brandAccent.opacity(colorScheme == .dark ? 0.16 : 0.09),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(AppTheme.brandAccent.opacity(0.22), lineWidth: 1)
+                )
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.small)
+                    Text(qaJob.answerText.isEmpty
+                         ? (isLive ? "Checking live transcript…" : "Checking transcript…")
+                         : "Answering…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                if !qaJob.answerText.isEmpty {
+                    MarkdownText(text: qaJob.answerText)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    private func errorCard(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Couldn't answer question", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            HStack(spacing: 8) {
+                if !lastSubmittedQuestion.isEmpty {
+                    Button("Retry") {
+                        submit(lastSubmittedQuestion)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!canAsk)
+                }
+                Button("Dismiss") {
+                    qaJob.dismissError()
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(colorScheme == .dark ? 0.12 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+        )
+    }
+
+    private func unavailableCard(_ reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Apple Intelligence Required", systemImage: "apple.intelligence")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.primary)
+            Text(reason)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineSpacing(2)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+        )
+    }
+
+    private var composerBar: some View {
+        let trimmed = questionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sendDisabled = trimmed.isEmpty || !canAsk
+
+        return HStack(spacing: 8) {
+            TextField(
+                isLive ? "Ask about the live call…" : "Ask about this meeting…",
+                text: $questionDraft,
+                axis: .vertical
+            )
+            .textFieldStyle(.plain)
+            .font(.callout)
+            .lineLimit(1...4)
+            .disabled(!canAsk)
+            .onSubmit {
+                submit(questionDraft)
+            }
+
+            Button {
+                submit(questionDraft)
+            } label: {
+                Image(systemName: isAskingHere ? "ellipsis" : "arrow.up")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        sendDisabled ? Color.secondary.opacity(0.35) : AppTheme.brandAccent,
+                        in: Circle()
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(sendDisabled)
+            .help("Ask question (Return)")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(
+            Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 1),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+        )
+    }
+
+    private func submit(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, canAsk else { return }
+        lastSubmittedQuestion = trimmed
+        questionDraft = ""
+        controller.askQuestion(meetingID: meeting.id, question: trimmed)
+    }
+
+    private func copyAnswer(_ entry: MeetingQAEntry) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(entry.answer, forType: .string)
+        onToast("doc.on.doc", "Copied answer")
+        copiedEntryID = entry.id
+        let entryID = entry.id
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            await MainActor.run {
+                if copiedEntryID == entryID {
+                    copiedEntryID = nil
                 }
             }
         }

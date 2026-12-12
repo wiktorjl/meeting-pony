@@ -61,6 +61,8 @@ final class MeetingController: ObservableObject {
     @Published var errorBanner: String? = nil
     /// Streaming summary state, isolated so token updates don't re-render the transcript.
     let summaryJob = SummaryJob()
+    /// Streaming live/recorded Q&A state, isolated so token updates only re-render the Q&A view.
+    let qaJob = QAJob()
 
     // MARK: - Engines
 
@@ -213,12 +215,22 @@ final class MeetingController: ObservableObject {
                         )
                         let activeMicDiarizer = self.micDiarizer
                         let micMeter = meters.micAccumulator
-                        try micCapture.start { buffer, level in
-                            micMeter.push(level)
-                            lTranscriber.appendBuffer(buffer)
-                            activeMicDiarizer.appendAudio(buffer)
+                        do {
+                            try micCapture.start { buffer, level in
+                                micMeter.push(level)
+                                lTranscriber.appendBuffer(buffer)
+                                activeMicDiarizer.appendAudio(buffer)
+                            }
+                            isMicCaptureActive = true
+                        } catch {
+                            await lTranscriber.stopAndFinalize()
+                            self.localTranscriber = nil
+                            if selectedSource.isMicrophoneOnly {
+                                throw error
+                            } else {
+                                errorBanner = "Microphone couldn't start (\(error.localizedDescription)); transcribing \(selectedSource.name) only."
+                            }
                         }
-                        isMicCaptureActive = true
                     } else if selectedSource.isMicrophoneOnly {
                         throw NSError(
                             domain: "MicrophoneCapture",
@@ -234,6 +246,14 @@ final class MeetingController: ObservableObject {
                 phase = .recording(.liveCall(sourceName: selectedSource.name))
             } catch {
                 await cleanupCaptureHardware()
+                if let failedID = activeMeetingID,
+                   let idx = meetings.firstIndex(where: { $0.id == failedID }),
+                   meetings[idx].segments.isEmpty {
+                    meetings.remove(at: idx)
+                    store.delete(id: failedID)
+                    selectedMeetingID = meetings.first?.id
+                }
+                activeMeetingID = nil
                 phase = .idle
                 errorBanner = error.localizedDescription
             }
@@ -421,6 +441,60 @@ final class MeetingController: ObservableObject {
                 job.finish(error: error.localizedDescription)
             }
         }
+    }
+
+    // MARK: - Live & Recorded Q&A
+
+    func askQuestion(meetingID: UUID, question: String) {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !qaJob.isRunning,
+              let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+
+        let isLive = (activeMeetingID == meetingID)
+        let currentCaptions = isLive ? liveCaptions.items : []
+        let transcriptTime: TimeInterval? = isLive ? meters.elapsedSeconds : nil
+        let recentQA = Array(meeting.qaHistory.suffix(2))
+
+        qaJob.begin(meetingID: meetingID, question: trimmed)
+        let job = qaJob
+        let summarizer = self.summarizer
+
+        Task {
+            do {
+                let answer = try await summarizer.answerQuestion(
+                    meeting: meeting,
+                    liveCaptions: currentCaptions,
+                    isLive: isLive,
+                    question: trimmed,
+                    recentQA: recentQA
+                ) { partial in
+                    await MainActor.run { job.answerText = partial }
+                }
+                if let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
+                    meetings[idx].qaHistory.append(
+                        MeetingQAEntry(
+                            question: trimmed,
+                            answer: answer,
+                            transcriptTime: transcriptTime
+                        )
+                    )
+                    store.save(meetings[idx])
+                }
+                job.finish(error: nil)
+            } catch {
+                job.finish(error: error.localizedDescription)
+            }
+        }
+    }
+
+    func clearQAHistory(meetingID: UUID) {
+        guard let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        meetings[idx].qaHistory.removeAll()
+        if qaJob.meetingID == meetingID && !qaJob.isRunning {
+            qaJob.dismissError()
+        }
+        store.save(meetings[idx])
     }
 
     // MARK: - Transcription Event Handling

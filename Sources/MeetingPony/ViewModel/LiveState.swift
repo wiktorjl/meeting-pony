@@ -179,3 +179,34 @@ final class SummaryJob: ObservableObject {
         error = nil
     }
 }
+
+/// State of the (single) in-flight Q&A query. Isolated so streamed tokens only re-render the Q&A view.
+@MainActor
+final class QAJob: ObservableObject {
+    @Published private(set) var meetingID: UUID?
+    @Published private(set) var question = ""
+    @Published private(set) var isRunning = false
+    @Published var answerText = ""
+    @Published private(set) var error: String?
+
+    func begin(meetingID: UUID, question: String) {
+        self.meetingID = meetingID
+        self.question = question
+        isRunning = true
+        answerText = ""
+        error = nil
+    }
+
+    func finish(error: String?) {
+        isRunning = false
+        self.error = error
+        if error == nil {
+            question = ""
+            answerText = ""
+        }
+    }
+
+    func dismissError() {
+        error = nil
+    }
+}

@@ -48,9 +48,6 @@ struct MainWindowView: View {
             .toolbar { toolbar(compact: compact) }
             .onChange(of: compact) { _, _ in showCompactSummary = false }
             .onChange(of: selectedMeeting?.id) { _, _ in showCompactSummary = false }
-            .onChange(of: selectedIsLive) { _, live in
-                if live { showCompactSummary = false }
-            }
         }
         .frame(minWidth: 820, minHeight: 520)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -227,8 +224,8 @@ struct MainWindowView: View {
                         onToast: showToast
                     )
                     .inspector(isPresented: Binding(
-                        get: { !compact && showSummary && !selectedIsLive },
-                        set: { if !compact && !selectedIsLive { showSummary = $0 } }
+                        get: { !compact && showSummary },
+                        set: { if !compact { showSummary = $0 } }
                     )) {
                         summaryPanel(for: meeting)
                             .inspectorColumnWidth(min: 300, ideal: 360, max: 520)
@@ -257,7 +254,15 @@ struct MainWindowView: View {
     }
 
     private func summaryPanel(for meeting: MeetingRecord) -> some View {
-        SummaryPanelView(controller: controller, job: controller.summaryJob, meeting: meeting, onToast: showToast)
+        SummaryPanelView(
+            controller: controller,
+            job: controller.summaryJob,
+            qaJob: controller.qaJob,
+            liveCaptions: controller.liveCaptions,
+            meeting: meeting,
+            isLive: selectedIsLive,
+            onToast: showToast
+        )
     }
 
     // MARK: - Toolbar
@@ -354,15 +359,14 @@ struct MainWindowView: View {
                     }
                 } label: {
                     Image(systemName: "sparkles")
-                        .foregroundStyle((compact ? showCompactSummary : showSummary) && !selectedIsLive ? AppTheme.brandAccent : .primary)
+                        .foregroundStyle((compact ? showCompactSummary : showSummary) ? AppTheme.brandAccent : .primary)
                 }
                 .popover(isPresented: $showCompactSummary) {
                     summaryPanel(for: meeting)
-                        .frame(width: 340, height: 440)
+                        .frame(width: 360, height: 500)
                 }
-                .accessibilityLabel("Summary")
-                .disabled(selectedIsLive)
-                .help(selectedIsLive ? "Summary becomes available after recording stops" : "Show or hide the Summary panel")
+                .accessibilityLabel("Ask & Summary")
+                .help("Show or hide Ask & Summary panel")
             }
         }
     }

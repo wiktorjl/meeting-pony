@@ -160,6 +160,8 @@ final class MeetingSummarizer: Sendable {
     /// Character budget for transcript text in a single request (~2k tokens of the 4k context window,
     /// leaving room for instructions and the response).
     private let chunkCharacterLimit = 7_000
+    /// Character budget for Q&A transcript context (leaves extra room for question + recent Q&A + answer).
+    private let qaCharacterLimit = 6_200
 
     private var model: SystemLanguageModel {
         SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
@@ -420,6 +422,323 @@ final class MeetingSummarizer: Sendable {
         return chunks
     }
 
+    // MARK: - Live & Recorded Q&A
+
+    /// Answers a question about a live or recorded meeting transcript, streaming partial tokens.
+    /// For long meetings, retrieves the most relevant passages plus the latest turns in milliseconds
+    /// so live Q&A stays responsive without re-condensing the entire transcript.
+    func answerQuestion(
+        meeting: MeetingRecord,
+        liveCaptions: [VolatileCaption] = [],
+        isLive: Bool = false,
+        question: String,
+        recentQA: [MeetingQAEntry] = [],
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        if let reason = Self.unavailableReason { throw SummarizerError.unavailable(reason) }
+        let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQuestion.isEmpty else { throw SummarizerError.emptyPrompt }
+
+        let initialBudget = qaCharacterLimit
+        let (contextText, isExcerpt) = Self.selectQAContext(
+            meeting: meeting,
+            liveCaptions: liveCaptions,
+            question: cleanQuestion,
+            budget: initialBudget
+        )
+        guard !contextText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SummarizerError.emptyTranscript
+        }
+
+        do {
+            return try await runQA(
+                meeting: meeting,
+                contextText: contextText,
+                isExcerpt: isExcerpt,
+                isLive: isLive,
+                question: cleanQuestion,
+                recentQA: recentQA,
+                onPartial: onPartial
+            )
+        } catch where Self.isContextWindowError(error) {
+            // Retry with a tighter character budget (e.g. dense token scripts or technical text).
+            let (shorterText, shorterExcerpt) = Self.selectQAContext(
+                meeting: meeting,
+                liveCaptions: liveCaptions,
+                question: cleanQuestion,
+                budget: Int(Double(initialBudget) * 0.58)
+            )
+            return try await runQA(
+                meeting: meeting,
+                contextText: shorterText,
+                isExcerpt: shorterExcerpt,
+                isLive: isLive,
+                question: cleanQuestion,
+                recentQA: Array(recentQA.suffix(1)),
+                onPartial: onPartial
+            )
+        }
+    }
+
+    private func runQA(
+        meeting: MeetingRecord,
+        contextText: String,
+        isExcerpt: Bool,
+        isLive: Bool,
+        question: String,
+        recentQA: [MeetingQAEntry],
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        let instructions = """
+        You answer questions about a meeting transcript\(isLive ? " that is still being recorded live" : "").
+        Rules:
+        - Answer directly and concisely using ONLY facts stated in the transcript below.
+        - Mention speaker names and timestamps like [04:12] when helpful.
+        - If the transcript does not contain the answer yet, say so clearly — never guess or invent details.
+        - Use brief Markdown bullets when listing multiple points.
+        """
+
+        let aliases = SpeakerAliasMap(speakers: meeting.speakers)
+        let participants = meeting.speakers.map(\.label).joined(separator: ", ")
+        let sectionHeader = isExcerpt
+            ? "Relevant transcript excerpts and latest discussion"
+            : (isLive ? "Live transcript so far" : "Transcript")
+
+        let historyBlock: String = {
+            let tail = Array(recentQA.suffix(2))
+            guard !tail.isEmpty else { return "" }
+            let rendered = tail.map { entry in
+                let clippedAnswer = entry.answer.count > 320
+                    ? String(entry.answer.prefix(320)) + "…"
+                    : entry.answer
+                return "Q: \(entry.question)\nA: \(clippedAnswer)"
+            }.joined(separator: "\n\n")
+            return "\nRecent Q&A:\n\(rendered)\n"
+        }()
+
+        func buildPrompt(transcriptBody: String, useAliases: Bool) -> String {
+            let names = participants.isEmpty ? "Unknown" : (useAliases ? aliases.apply(to: participants) : participants)
+            let qText = useAliases ? Self.foldToASCII(aliases.apply(to: question)) : question
+            let hText = useAliases ? Self.foldToASCII(aliases.apply(to: historyBlock)) : historyBlock
+            return """
+            Meeting: \(useAliases ? Self.foldToASCII(meeting.title) : meeting.title)\(isLive ? " (Recording live)" : "")
+            Participants: \(names)\(hText)
+            \(sectionHeader):
+            \(transcriptBody)
+
+            Question: \(qText)
+            """
+        }
+
+        let aliased = aliases.apply(to: contextText)
+        let folded = Self.sanitizeForLanguageDetector(aliased, level: .asciiFold)
+        var candidates: [(body: String, useAliases: Bool)] = [
+            (contextText, false),
+            (folded, true)
+        ]
+        let filteredModerate = Self.sanitizeForLanguageDetector(aliased, level: .dropConfidentUnsupportedLines)
+        if filteredModerate != folded, !filteredModerate.isEmpty {
+            candidates.append((filteredModerate, true))
+        }
+        let filteredStrict = Self.sanitizeForLanguageDetector(aliased, level: .dropAnyUnsupportedLines)
+        if filteredStrict != filteredModerate, !filteredStrict.isEmpty {
+            candidates.append((filteredStrict, true))
+        }
+
+        var lastError: Error?
+        for candidate in candidates {
+            let prompt = buildPrompt(transcriptBody: candidate.body, useAliases: candidate.useAliases)
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            do {
+                var latest = ""
+                for try await snapshot in session.streamResponse(to: prompt) {
+                    latest = candidate.useAliases ? aliases.restore(in: snapshot.content) : snapshot.content
+                    await onPartial(latest)
+                }
+                return latest.trimmingCharacters(in: .whitespacesAndNewlines)
+            } catch where Self.isUnsupportedLanguageError(error) {
+                lastError = error
+                continue
+            }
+        }
+
+        if let lastError, Self.isUnsupportedLanguageError(lastError) {
+            throw SummarizerError.unsupportedLanguage
+        }
+        throw lastError ?? SummarizerError.unsupportedLanguage
+    }
+
+    private struct QALine {
+        let speaker: String
+        let formatted: String
+        let text: String
+        let isLiveCaption: Bool
+    }
+
+    private static let qaStopWords: Set<String> = [
+        "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+        "can", "could", "did", "do", "does", "doing", "done", "far", "for", "from",
+        "get", "got", "had", "has", "have", "having", "he", "her", "here", "him",
+        "his", "how", "i", "if", "in", "into", "is", "it", "its", "just", "me",
+        "meeting", "more", "my", "no", "not", "now", "of", "on", "or", "our", "out",
+        "please", "said", "say", "saying", "she", "should", "so", "some", "tell",
+        "than", "that", "the", "their", "them", "then", "there", "these", "they",
+        "this", "those", "to", "too", "up", "us", "very", "was", "we", "were",
+        "what", "when", "where", "which", "who", "why", "will", "with", "would",
+        "you", "your", "about", "anything", "catch", "happened", "summary", "summarize"
+    ]
+
+    private static func tokenizeForSearch(_ text: String) -> [String] {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 && !qaStopWords.contains($0) }
+    }
+
+    /// Selects the full transcript when it fits in `budget`, or a chronological mix of the
+    /// highest-relevance earlier turns + the full recent tail for long calls.
+    private static func selectQAContext(
+        meeting: MeetingRecord,
+        liveCaptions: [VolatileCaption],
+        question: String,
+        budget: Int
+    ) -> (text: String, isExcerpt: Bool) {
+        var lines: [QALine] = meeting.segments.map { seg in
+            let name = meeting.speaker(for: seg.speakerId)?.label ?? "Speaker"
+            return QALine(
+                speaker: name,
+                formatted: "[\(seg.formattedTime)] \(name): \(seg.text)",
+                text: seg.text,
+                isLiveCaption: false
+            )
+        }
+        for cap in liveCaptions.sorted(by: { $0.startTime < $1.startTime }) {
+            let trimmed = cap.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            lines.append(QALine(
+                speaker: cap.speakerLabel,
+                formatted: "[Live] \(cap.speakerLabel): \(trimmed)",
+                text: trimmed,
+                isLiveCaption: true
+            ))
+        }
+        guard !lines.isEmpty else { return ("", false) }
+
+        let full = lines.map(\.formatted).joined(separator: "\n")
+        if full.count <= budget {
+            return (full, false)
+        }
+
+        // 1. Always reserve the recent tail (~42% of budget) so live/recent questions have fresh context.
+        let tailBudget = max(1_200, Int(Double(budget) * 0.42))
+        var selectedIndices = Set<Int>()
+        var usedChars = 0
+
+        for idx in stride(from: lines.count - 1, through: 0, by: -1) {
+            let lineLen = lines[idx].formatted.count + 1
+            if usedChars + lineLen > tailBudget && !selectedIndices.isEmpty {
+                break
+            }
+            selectedIndices.insert(idx)
+            usedChars += lineLen
+        }
+
+        let earliestTailIndex = selectedIndices.min() ?? lines.count
+        let earlierRange = 0..<earliestTailIndex
+        let remainingBudget = max(0, budget - usedChars - 120)
+
+        if !earlierRange.isEmpty && remainingBudget > 200 {
+            let queryTokens = Set(tokenizeForSearch(question))
+            let questionLower = question.lowercased()
+
+            // Document frequency across earlier segments for lightweight IDF weighting.
+            var docFreq: [String: Int] = [:]
+            let earlierTokens: [[String]] = earlierRange.map { idx in
+                let toks = tokenizeForSearch(lines[idx].text)
+                for t in Set(toks) { docFreq[t, default: 0] += 1 }
+                return toks
+            }
+
+            let docCount = Double(max(1, earlierRange.count))
+            var scored: [(index: Int, score: Double)] = []
+            scored.reserveCapacity(earlierRange.count)
+
+            for idx in earlierRange {
+                let toks = earlierTokens[idx]
+                var score = 0.0
+                if !queryTokens.isEmpty {
+                    let lineSet = Set(toks)
+                    for q in queryTokens {
+                        if lineSet.contains(q) {
+                            let df = Double(docFreq[q] ?? 1)
+                            score += log((docCount + 1.0) / (df + 1.0)) + 1.0
+                        } else if q.count >= 4, lineSet.contains(where: { $0.hasPrefix(q) || q.hasPrefix($0) }) {
+                            score += 0.65
+                        }
+                    }
+                    score /= sqrt(Double(toks.count) + 4.0)
+                }
+
+                // Boost lines spoken by a speaker explicitly named in the question.
+                let speakerLower = lines[idx].speaker.lowercased()
+                let speakerParts = speakerLower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 }
+                if questionLower.contains(speakerLower) || speakerParts.contains(where: { queryTokens.contains($0) }) {
+                    score += 2.2
+                }
+
+                if score > 0 {
+                    scored.append((index: idx, score: score))
+                }
+            }
+
+            var addedEarlierChars = 0
+            if !scored.isEmpty {
+                scored.sort { a, b in
+                    if a.score != b.score { return a.score > b.score }
+                    return a.index > b.index
+                }
+
+                for item in scored {
+                    // Add the matched turn and, when room allows, its immediate neighbors for context.
+                    let candidates = [item.index, item.index - 1, item.index + 1]
+                    for c in candidates where earlierRange.contains(c) && !selectedIndices.contains(c) {
+                        let cost = lines[c].formatted.count + 1
+                        if addedEarlierChars + cost <= remainingBudget {
+                            selectedIndices.insert(c)
+                            addedEarlierChars += cost
+                        }
+                    }
+                    if addedEarlierChars >= remainingBudget - 80 { break }
+                }
+            } else {
+                // Broad catch-up question (no specific content keywords): sample evenly across earlier call.
+                let strideStep = max(1, earlierRange.count / 18)
+                var idx = 0
+                while idx < earlierRange.count {
+                    let cost = lines[idx].formatted.count + 1
+                    if addedEarlierChars + cost <= remainingBudget {
+                        selectedIndices.insert(idx)
+                        addedEarlierChars += cost
+                    }
+                    idx += strideStep
+                }
+            }
+        }
+
+        let sorted = selectedIndices.sorted()
+        var out: [String] = []
+        var prev = -1
+        for idx in sorted {
+            if prev >= 0 && idx > prev + 1 {
+                out.append("[… earlier lines omitted …]")
+            } else if prev == -1 && idx > 0 {
+                out.append("[… earlier lines omitted …]")
+            }
+            out.append(lines[idx].formatted)
+            prev = idx
+        }
+        return (out.joined(separator: "\n"), true)
+    }
+
     // MARK: - Language Detector Recovery
 
     private enum SanitizeLevel {
@@ -430,6 +749,13 @@ final class MeetingSummarizer: Sendable {
 
     private static func isUnsupportedLanguageError(_ error: Error) -> Bool {
         if case LanguageModelSession.GenerationError.unsupportedLanguageOrLocale = error {
+            return true
+        }
+        return false
+    }
+
+    private static func isContextWindowError(_ error: Error) -> Bool {
+        if case LanguageModelSession.GenerationError.exceededContextWindowSize = error {
             return true
         }
         return false

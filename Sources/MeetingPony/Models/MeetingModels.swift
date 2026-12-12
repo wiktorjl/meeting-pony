@@ -189,6 +189,43 @@ struct MeetingSummary: Codable, Hashable {
     }
 }
 
+// MARK: - Live & Recorded Q&A
+
+struct MeetingQAEntry: Identifiable, Codable, Hashable {
+    let id: UUID
+    var question: String
+    var answer: String
+    var askedAt: Date
+    /// Elapsed meeting time (seconds) when asked during a live recording, if applicable.
+    var transcriptTime: TimeInterval?
+
+    init(
+        id: UUID = UUID(),
+        question: String,
+        answer: String,
+        askedAt: Date = Date(),
+        transcriptTime: TimeInterval? = nil
+    ) {
+        self.id = id
+        self.question = question
+        self.answer = answer
+        self.askedAt = askedAt
+        self.transcriptTime = transcriptTime
+    }
+
+    var formattedTranscriptTime: String? {
+        guard let transcriptTime else { return nil }
+        let total = max(0, Int(transcriptTime.rounded()))
+        let hrs = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hrs > 0 {
+            return String(format: "%d:%02d:%02d", hrs, mins, secs)
+        }
+        return String(format: "%02d:%02d", mins, secs)
+    }
+}
+
 // MARK: - Meeting Session
 
 struct MeetingRecord: Identifiable, Codable, Hashable {
@@ -201,6 +238,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var speakers: [SpeakerProfile]
     var segments: [TranscriptSegment]
     var summary: MeetingSummary?
+    var qaHistory: [MeetingQAEntry]
 
     init(
         id: UUID = UUID(),
@@ -211,7 +249,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         sourceName: String = "System Audio",
         speakers: [SpeakerProfile] = [],
         segments: [TranscriptSegment] = [],
-        summary: MeetingSummary? = nil
+        summary: MeetingSummary? = nil,
+        qaHistory: [MeetingQAEntry] = []
     ) {
         self.id = id
         self.title = title
@@ -222,6 +261,25 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.speakers = speakers
         self.segments = segments
         self.summary = summary
+        self.qaHistory = qaHistory
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        endedAt = try c.decodeIfPresent(Date.self, forKey: .endedAt)
+        durationSeconds = try c.decode(TimeInterval.self, forKey: .durationSeconds)
+        sourceName = try c.decode(String.self, forKey: .sourceName)
+        speakers = try c.decode([SpeakerProfile].self, forKey: .speakers)
+        segments = try c.decode([TranscriptSegment].self, forKey: .segments)
+        summary = try c.decodeIfPresent(MeetingSummary.self, forKey: .summary)
+        qaHistory = try c.decodeIfPresent([MeetingQAEntry].self, forKey: .qaHistory) ?? []
     }
 
     func speaker(for id: UUID) -> SpeakerProfile? {
