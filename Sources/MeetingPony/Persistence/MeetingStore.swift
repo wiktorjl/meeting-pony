@@ -13,6 +13,8 @@ final class MeetingStore: @unchecked Sendable {
     init(directoryURL: URL? = nil) {
         if let directoryURL {
             self.directoryURL = directoryURL
+        } else if let envDir = ProcessInfo.processInfo.environment["MEETINGPONY_STORE_DIR"], !envDir.isEmpty {
+            self.directoryURL = URL(fileURLWithPath: envDir, isDirectory: true)
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             self.directoryURL = appSupport

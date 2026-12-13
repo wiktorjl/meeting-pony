@@ -2,15 +2,19 @@
 
 # Meeting Pony
 
-A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference calls (**Zoom, Google Meet, Microsoft Teams, Slack Huddles, FaceTime, Webex, Discord, or All System Audio**), transcribes conversations live on-device, recognizes speakers acoustically, and summarizes recordings on demand with a template or your own prompt.
+A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference calls (**Zoom, Google Meet, Microsoft Teams, Slack Huddles, FaceTime, Webex, Discord, or All System Audio**), transcribes conversations live on-device, recognizes speakers acoustically, lets you ask live questions as the transcript streams in, and summarizes recordings on demand with a template or your own prompt.
 
 ![Meeting Pony workspace showing speaker-diarized transcript and on-device AI summary](assets/screenshot-workspace.png)
 
 ## Screenshots
 
-### Live Transcription & Speaker Diarization
+### Live Transcription, Speaker Diarization & Live Q&A
 
-![Live conference call transcription with real-time speaker recognition and streaming captions](assets/screenshot-live.png)
+![Live conference call transcription with real-time speaker recognition, streaming captions, and the live Ask panel](assets/screenshot-live.png)
+
+### On-Device Q&A Over Your Transcript
+
+![Ask tab answering questions with speaker and timestamp citations directly from the transcript](assets/screenshot-qa.png)
 
 ## Key Capabilities
 
@@ -27,15 +31,16 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
   - One bubble per speaker turn: consecutive sentences from the same person merge, and their live words continue inside that bubble.
   - Mic echo gating: mic speech that overlaps voice on the system-audio channel is treated as your speakers being picked up, not a new person.
   - Click a speaker's name in the transcript to rename them or reassign that line.
-- **Summaries on demand (`MeetingSummarizer`)**:
-  - After recording, open the Summary panel, pick a template (Meeting notes, Action items only, Executive brief, Detailed minutes, Follow-up email) or choose **Custom Prompt…** and type your own system prompt, then press **Summarize** (⌘↩).
-  - Runs on-device with Apple Intelligence (`FoundationModels`) and streams the result. Long transcripts are condensed chunk by chunk to fit the model's context window.
+- **Live & Recorded Q&A (`Ask`) and Summaries on demand (`MeetingSummarizer`)**:
+  - Open the right-hand **Ask** panel during a live recording (or on any saved meeting) to query the transcript on-device — including live in-progress captions — with one-click prompts (*Catch me up*, *Action items so far*, *Decisions so far*, *Open questions*) or your own follow-up questions. For long calls, Meeting Pony retrieves the most relevant passages plus the latest turns in milliseconds.
+  - Switch to the **Summary** tab to pick a template (Meeting notes, Action items only, Executive brief, Detailed minutes, Follow-up email) or choose **Custom** and write your own prompt, then press **Generate Summary** (⌘↩).
+  - Runs 100% on-device with Apple Intelligence (`FoundationModels`) and streams responses live, with automatic recovery if non-English speaker names or mixed-language words trip Apple's language detector.
 
 ## Using It
 
 1. Pick what to listen to from the toolbar menu (an app, all system audio, or the microphone; optionally include your mic).
-2. Press **Record** (⌘R). Speakers and their words appear live. Press **Stop** when done.
-3. Summarize from the Summary panel.
+2. Press **Record** (⌘R). Speakers and their words appear live, and you can query the call in real time from the **Ask** tab. Press **Stop** when done.
+3. Ask follow-up questions or generate a structured recap from the **Summary** tab.
 
 **File** menu: *Transcribe Audio File…* (⌘O) and *Run Demo Call*. Right-click a recording to rename it, copy/export Markdown, or delete it.
 
