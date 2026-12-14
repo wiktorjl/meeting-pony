@@ -239,6 +239,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var segments: [TranscriptSegment]
     var summary: MeetingSummary?
     var qaHistory: [MeetingQAEntry]
+    var tags: [String]
 
     init(
         id: UUID = UUID(),
@@ -250,7 +251,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         speakers: [SpeakerProfile] = [],
         segments: [TranscriptSegment] = [],
         summary: MeetingSummary? = nil,
-        qaHistory: [MeetingQAEntry] = []
+        qaHistory: [MeetingQAEntry] = [],
+        tags: [String] = []
     ) {
         self.id = id
         self.title = title
@@ -262,10 +264,11 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.segments = segments
         self.summary = summary
         self.qaHistory = qaHistory
+        self.tags = tags
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory
+        case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory, tags
     }
 
     init(from decoder: Decoder) throws {
@@ -280,6 +283,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         segments = try c.decode([TranscriptSegment].self, forKey: .segments)
         summary = try c.decodeIfPresent(MeetingSummary.self, forKey: .summary)
         qaHistory = try c.decodeIfPresent([MeetingQAEntry].self, forKey: .qaHistory) ?? []
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
     }
 
     func speaker(for id: UUID) -> SpeakerProfile? {
@@ -331,6 +335,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         lines.append("- **Source:** \(sourceName)")
         if !speakers.isEmpty {
             lines.append("- **Participants:** \(speakers.map(\.label).joined(separator: ", "))")
+        }
+        if !tags.isEmpty {
+            lines.append("- **Tags:** \(tags.map { "#\($0)" }.joined(separator: " "))")
         }
         lines.append("")
 

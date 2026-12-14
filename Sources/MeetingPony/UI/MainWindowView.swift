@@ -8,8 +8,12 @@ struct MainWindowView: View {
     @State private var showSummary = true
     @State private var showCompactSummary = false
     @State private var searchText = ""
+    @State private var selectedTag: String? = nil
     @State private var renamingMeetingID: UUID?
     @State private var titleDraft = ""
+    @State private var taggingMeetingID: UUID?
+    @State private var tagDraft = ""
+    @State private var recentlyDeleted: MeetingRecord?
     @State private var toast: ToastMessage?
     @State private var toastDismissTask: Task<Void, Never>?
 
@@ -21,10 +25,19 @@ struct MainWindowView: View {
 
     private var filteredMeetings: [MeetingRecord] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return controller.meetings }
+        let strippedQuery = query.hasPrefix("#") ? String(query.dropFirst()) : query
         return controller.meetings.filter { meeting in
+            if let tag = selectedTag,
+               !meeting.tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                return false
+            }
+            guard !query.isEmpty else { return true }
             if meeting.title.localizedCaseInsensitiveContains(query) { return true }
             if meeting.sourceName.localizedCaseInsensitiveContains(query) { return true }
+            if !strippedQuery.isEmpty,
+               meeting.tags.contains(where: { $0.localizedCaseInsensitiveContains(strippedQuery) }) {
+                return true
+            }
             if meeting.speakers.contains(where: { $0.label.localizedCaseInsensitiveContains(query) }) { return true }
             if meeting.segments.contains(where: { $0.text.localizedCaseInsensitiveContains(query) }) { return true }
             if let summary = meeting.summary?.text, summary.localizedCaseInsensitiveContains(query) { return true }
@@ -65,6 +78,26 @@ struct MainWindowView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+        .alert("Add Tag", isPresented: Binding(
+            get: { taggingMeetingID != nil },
+            set: { if !$0 { taggingMeetingID = nil } }
+        )) {
+            TextField("e.g. standup, design, q4", text: $tagDraft)
+            Button("Add") {
+                if let id = taggingMeetingID {
+                    controller.addTags(from: tagDraft, to: id)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Separate multiple tags with commas.")
+        }
+        .onChange(of: controller.allTags) { _, tags in
+            if let active = selectedTag,
+               !tags.contains(where: { $0.caseInsensitiveCompare(active) == .orderedSame }) {
+                selectedTag = nil
+            }
+        }
     }
 
     // MARK: - Sidebar
@@ -84,21 +117,29 @@ struct MainWindowView: View {
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
                     .padding(.bottom, 6)
+
+                if !controller.allTags.isEmpty {
+                    SidebarTagFilterBar(tags: controller.allTags, selectedTag: $selectedTag)
+                        .padding(.bottom, 6)
+                }
             }
 
             if controller.meetings.isEmpty {
                 sidebarEmptyState
             } else if filteredMeetings.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
+                    Image(systemName: selectedTag != nil && searchText.isEmpty ? "tag" : "magnifyingglass")
                         .font(.title3)
                         .foregroundStyle(.tertiary)
                     Text("No matching recordings")
                         .font(.callout.weight(.medium))
                         .foregroundStyle(.secondary)
-                    Button("Clear Search") { searchText = "" }
-                        .buttonStyle(.link)
-                        .controlSize(.small)
+                    Button(selectedTag != nil && !searchText.isEmpty ? "Clear Filters" : (selectedTag != nil ? "Clear Tag Filter" : "Clear Search")) {
+                        searchText = ""
+                        selectedTag = nil
+                    }
+                    .buttonStyle(.link)
+                    .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding()
@@ -107,13 +148,24 @@ struct MainWindowView: View {
                     ForEach(groupedSections) { section in
                         Section {
                             ForEach(section.meetings) { meeting in
+                                let isLiveRow = meeting.id == controller.activeMeetingID
                                 MeetingRow(
                                     meeting: meeting,
-                                    isLive: meeting.id == controller.activeMeetingID,
-                                    isSelected: meeting.id == controller.selectedMeetingID
+                                    isLive: isLiveRow,
+                                    isSelected: meeting.id == controller.selectedMeetingID,
+                                    onDelete: isLiveRow ? nil : { quickDelete(meeting) }
                                 )
                                 .tag(meeting.id)
                                 .contextMenu { contextMenu(for: meeting) }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    if !isLiveRow {
+                                        Button(role: .destructive) {
+                                            quickDelete(meeting)
+                                        } label: {
+                                            Label("Delete", systemImage: "trash")
+                                        }
+                                    }
+                                }
                             }
                         } header: {
                             Text(section.title)
@@ -125,6 +177,11 @@ struct MainWindowView: View {
                     }
                 }
                 .listStyle(.sidebar)
+                .onDeleteCommand {
+                    if let selected = selectedMeeting, selected.id != controller.activeMeetingID {
+                        quickDelete(selected)
+                    }
+                }
             }
 
             sidebarFooter
@@ -221,7 +278,17 @@ struct MainWindowView: View {
                         meeting: meeting,
                         isLive: selectedIsLive,
                         searchQuery: searchText,
-                        onToast: showToast
+                        activeTagFilter: selectedTag,
+                        onSelectTag: { tag in
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                if selectedTag?.caseInsensitiveCompare(tag) == .orderedSame {
+                                    selectedTag = nil
+                                } else {
+                                    selectedTag = tag
+                                }
+                            }
+                        },
+                        onToast: { icon, text in showToast(icon: icon, text: text) }
                     )
                     .inspector(isPresented: Binding(
                         get: { !compact && showSummary },
@@ -242,10 +309,13 @@ struct MainWindowView: View {
             }
 
             if let toast {
-                ToastPill(toast: toast)
-                    .padding(.bottom, 18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(10)
+                ToastPill(
+                    toast: toast,
+                    onAction: toast.actionTitle != nil ? { undoLastDelete() } : nil
+                )
+                .padding(.bottom, 18)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(10)
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: toast)
@@ -261,7 +331,7 @@ struct MainWindowView: View {
             liveCaptions: controller.liveCaptions,
             meeting: meeting,
             isLive: selectedIsLive,
-            onToast: showToast
+            onToast: { icon, text in showToast(icon: icon, text: text) }
         )
     }
 
@@ -421,6 +491,32 @@ struct MainWindowView: View {
             Label("Rename…", systemImage: "pencil")
         }
 
+        Menu {
+            ForEach(controller.allTags, id: \.self) { tag in
+                let hasTag = meeting.tags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+                Button {
+                    controller.toggleTag(tag, on: meeting.id)
+                } label: {
+                    if hasTag {
+                        Label(tag, systemImage: "checkmark")
+                    } else {
+                        Text(tag)
+                    }
+                }
+            }
+            if !controller.allTags.isEmpty {
+                Divider()
+            }
+            Button {
+                tagDraft = ""
+                taggingMeetingID = meeting.id
+            } label: {
+                Label("Add Tag…", systemImage: "plus")
+            }
+        } label: {
+            Label("Tags", systemImage: "tag")
+        }
+
         Button {
             controller.copyMarkdownToClipboard(meeting: meeting)
             showToast(icon: "doc.on.doc", text: "Copied Markdown")
@@ -437,22 +533,43 @@ struct MainWindowView: View {
         Divider()
 
         Button(role: .destructive) {
-            controller.deleteMeeting(id: meeting.id)
+            quickDelete(meeting)
         } label: {
             Label("Delete", systemImage: "trash")
         }
         .disabled(meeting.id == controller.activeMeetingID)
     }
 
-    // MARK: - Toast Helper
+    // MARK: - Quick Delete & Toast Helpers
 
-    private func showToast(icon: String, text: String) {
+    private func quickDelete(_ meeting: MeetingRecord) {
+        guard let removed = controller.deleteMeeting(id: meeting.id) else { return }
+        recentlyDeleted = removed
+        let label = removed.title.count > 26
+            ? String(removed.title.prefix(25)) + "…"
+            : removed.title
+        showToast(icon: "trash", text: "Deleted “\(label)”", actionTitle: "Undo", duration: 5.0)
+    }
+
+    private func undoLastDelete() {
+        guard let meeting = recentlyDeleted else { return }
+        recentlyDeleted = nil
+        controller.restoreMeeting(meeting)
+        showToast(icon: "arrow.uturn.backward", text: "Restored recording")
+    }
+
+    private func showToast(icon: String, text: String, actionTitle: String? = nil, duration: TimeInterval = 1.8) {
         toastDismissTask?.cancel()
-        toast = ToastMessage(icon: icon, text: text)
+        toast = ToastMessage(icon: icon, text: text, actionTitle: actionTitle)
         toastDismissTask = Task {
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
-            await MainActor.run { toast = nil }
+            await MainActor.run {
+                toast = nil
+                if actionTitle != nil {
+                    recentlyDeleted = nil
+                }
+            }
         }
     }
 }
@@ -495,12 +612,70 @@ private struct SidebarSearchField: View {
     }
 }
 
+// MARK: - Sidebar Tag Filter Bar
+
+private struct SidebarTagFilterBar: View {
+    let tags: [String]
+    @Binding var selectedTag: String?
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                filterPill(title: "All", color: AppTheme.brandAccent, isSelected: selectedTag == nil) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        selectedTag = nil
+                    }
+                }
+                ForEach(tags, id: \.self) { tag in
+                    let isSelected = selectedTag?.caseInsensitiveCompare(tag) == .orderedSame
+                    filterPill(title: "#\(tag)", color: TagStyle.color(for: tag), isSelected: isSelected) {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            selectedTag = isSelected ? nil : tag
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func filterPill(title: String, color: Color, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? color : .secondary)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(
+                    isSelected
+                        ? color.opacity(colorScheme == .dark ? 0.20 : 0.12)
+                        : AppTheme.cardFill(colorScheme),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isSelected ? color.opacity(0.45) : AppTheme.hairline(colorScheme),
+                            lineWidth: 1
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 // MARK: - Sidebar Meeting Row
 
 private struct MeetingRow: View {
     let meeting: MeetingRecord
     let isLive: Bool
     let isSelected: Bool
+    var onDelete: (() -> Void)? = nil
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(spacing: 9) {
@@ -517,8 +692,21 @@ private struct MeetingRow: View {
                     Text(meeting.title)
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
-                    Spacer(minLength: 0)
-                    if meeting.summary != nil {
+                    Spacer(minLength: 4)
+                    if isHovered, let onDelete {
+                        Button {
+                            onDelete()
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Delete recording")
+                        .accessibilityLabel("Delete \(meeting.title)")
+                    } else if meeting.summary != nil {
                         Image(systemName: "sparkles")
                             .font(.caption2)
                             .help("Has summary")
@@ -532,9 +720,31 @@ private struct MeetingRow: View {
                     Spacer(minLength: 0)
                     SpeakerDotCluster(speakers: meeting.speakers)
                 }
+                if !meeting.tags.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(meeting.tags.prefix(3), id: \.self) { tag in
+                            let color = TagStyle.color(for: tag)
+                            Text("#\(tag)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(color.opacity(colorScheme == .dark ? 0.92 : 0.85))
+                                .lineLimit(1)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(color.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+                        }
+                        if meeting.tags.count > 3 {
+                            Text("+\(meeting.tags.count - 3)")
+                                .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.top, 1)
+                }
             }
         }
         .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
         .help(meeting.title)
     }
 

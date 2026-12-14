@@ -121,13 +121,43 @@ final class MeetingController: ObservableObject {
         }
     }
 
-    func deleteMeeting(id: UUID) {
-        guard activeMeetingID != id else { return }
-        meetings.removeAll { $0.id == id }
+    @discardableResult
+    func deleteMeeting(id: UUID) -> MeetingRecord? {
+        guard activeMeetingID != id,
+              let idx = meetings.firstIndex(where: { $0.id == id }) else { return nil }
+        let removed = meetings.remove(at: idx)
         store.delete(id: id)
         if selectedMeetingID == id {
-            selectedMeetingID = meetings.first?.id
+            if idx < meetings.count {
+                selectedMeetingID = meetings[idx].id
+            } else {
+                selectedMeetingID = meetings.last?.id
+            }
         }
+        return removed
+    }
+
+    func restoreMeeting(_ meeting: MeetingRecord) {
+        guard !meetings.contains(where: { $0.id == meeting.id }) else { return }
+        meetings.append(meeting)
+        meetings.sort { $0.createdAt > $1.createdAt }
+        selectedMeetingID = meeting.id
+        store.save(meeting)
+    }
+
+    /// All distinct tags currently used across recordings (sorted alphabetically, case-insensitive).
+    var allTags: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for meeting in meetings {
+            for tag in meeting.tags {
+                let key = tag.lowercased()
+                if seen.insert(key).inserted {
+                    result.append(tag)
+                }
+            }
+        }
+        return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     // MARK: - Live Conference Call Capture
@@ -863,6 +893,50 @@ final class MeetingController: ObservableObject {
         guard !cleaned.isEmpty else { return }
         meetings[mIdx].title = cleaned
         store.save(meetings[mIdx])
+    }
+
+    // MARK: - Tags
+
+    func addTags(from input: String, to meetingID: UUID) {
+        let parts = input.split(whereSeparator: { $0 == "," || $0 == "\n" })
+        for part in parts {
+            addTag(String(part), to: meetingID)
+        }
+    }
+
+    func addTag(_ raw: String, to meetingID: UUID) {
+        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .drop(while: { $0 == "#" })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+
+        // Reuse existing casing if another meeting already uses this tag
+        let canonical = allTags.first { $0.caseInsensitiveCompare(cleaned) == .orderedSame } ?? cleaned
+        guard !meetings[mIdx].tags.contains(where: { $0.caseInsensitiveCompare(canonical) == .orderedSame }) else {
+            return
+        }
+        meetings[mIdx].tags.append(canonical)
+        store.save(meetings[mIdx])
+    }
+
+    func removeTag(_ tag: String, from meetingID: UUID) {
+        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        let before = meetings[mIdx].tags.count
+        meetings[mIdx].tags.removeAll { $0.caseInsensitiveCompare(tag) == .orderedSame }
+        if meetings[mIdx].tags.count != before {
+            store.save(meetings[mIdx])
+        }
+    }
+
+    func toggleTag(_ tag: String, on meetingID: UUID) {
+        guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        if meetings[mIdx].tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+            removeTag(tag, from: meetingID)
+        } else {
+            addTag(tag, to: meetingID)
+        }
     }
 
     // MARK: - Export

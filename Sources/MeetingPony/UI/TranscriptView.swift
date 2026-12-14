@@ -7,6 +7,8 @@ struct TranscriptView: View {
     /// True while this meeting is the one being recorded.
     let isLive: Bool
     var searchQuery: String = ""
+    var activeTagFilter: String? = nil
+    var onSelectTag: (String) -> Void = { _ in }
     var onToast: (String, String) -> Void = { _, _ in }
 
     @State private var renamingSpeaker: SpeakerProfile?
@@ -29,13 +31,22 @@ struct TranscriptView: View {
                         meeting: meeting,
                         isLive: isLive,
                         meters: controller.meters,
+                        allTags: controller.allTags,
+                        activeTagFilter: activeTagFilter,
                         filteredSpeakerID: $filteredSpeakerID,
                         onRenameMeeting: { newTitle in
                             controller.updateMeetingTitle(meetingID: meeting.id, newTitle: newTitle)
                         },
                         onRenameSpeaker: { speakerID, newName in
                             controller.renameSpeaker(meetingID: meeting.id, speakerID: speakerID, newLabel: newName)
-                        }
+                        },
+                        onAddTags: { input in
+                            controller.addTags(from: input, to: meeting.id)
+                        },
+                        onRemoveTag: { tag in
+                            controller.removeTag(tag, from: meeting.id)
+                        },
+                        onSelectTag: onSelectTag
                     )
                     .padding(.bottom, 10)
 
@@ -91,9 +102,7 @@ struct TranscriptView: View {
                                 showPlaceholder: meeting.segments.isEmpty,
                                 continuesLineOf: meeting.segments.last.map { ($0.speakerId, $0.source) },
                                 onChange: {
-                                    if followLive {
-                                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
-                                    }
+                                    scrollToBottomIfFollowing(proxy)
                                 }
                             )
                         }
@@ -108,27 +117,40 @@ struct TranscriptView: View {
                 .frame(maxWidth: .infinity)
             }
             .onScrollPhaseChange { _, phase in
-                userIsScrolling = phase == .interacting || phase == .tracking
+                userIsScrolling = phase == .interacting || phase == .tracking || phase == .decelerating
             }
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 60
-            } action: { _, nearBottom in
-                // Only user-driven scrolling changes follow mode; content growth never does.
-                if userIsScrolling { followLive = nearBottom }
+            .onScrollGeometryChange(for: TranscriptScrollMetrics.self) { geo in
+                TranscriptScrollMetrics(
+                    offsetY: geo.visibleRect.minY,
+                    visibleMaxY: geo.visibleRect.maxY,
+                    contentHeight: geo.contentSize.height
+                )
+            } action: { old, new in
+                guard isLive else { return }
+                let scrolledUp = new.offsetY < old.offsetY - 1.0
+                let scrolledDown = new.offsetY > old.offsetY + 1.0
+                let contentShrank = new.contentHeight < old.contentHeight - 0.5
+
+                if scrolledUp && (!contentShrank || !new.isAtBottom) {
+                    // User scrolled up via trackpad, mouse wheel, scrollbar, or keyboard — stop auto-scrolling.
+                    if followLive { followLive = false }
+                } else if scrolledDown && new.isAtBottom && !followLive {
+                    // User scrolled back down to the live edge — resume auto-following.
+                    followLive = true
+                }
             }
             .onChange(of: meeting.id) { _, _ in
                 filteredSpeakerID = nil
                 followLive = true
             }
+            .onChange(of: isLive) { _, live in
+                if live { followLive = true }
+            }
             .onChange(of: meeting.segments.count) { _, _ in
-                if isLive && followLive {
-                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
-                }
+                scrollToBottomIfFollowing(proxy)
             }
             .onChange(of: meeting.segments.last?.text) { _, _ in
-                if isLive && followLive {
-                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
-                }
+                scrollToBottomIfFollowing(proxy)
             }
             .overlay(alignment: .bottom) {
                 if isLive && !followLive {
@@ -173,7 +195,26 @@ struct TranscriptView: View {
         }
     }
 
+    private func scrollToBottomIfFollowing(_ proxy: ScrollViewProxy) {
+        guard isLive && followLive && !userIsScrolling else { return }
+        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+    }
+
     private static let bottomID = "transcript-bottom"
+}
+
+private struct TranscriptScrollMetrics: Equatable {
+    let offsetY: CGFloat
+    let visibleMaxY: CGFloat
+    let contentHeight: CGFloat
+
+    var distanceFromBottom: CGFloat {
+        max(0, contentHeight - visibleMaxY)
+    }
+
+    var isAtBottom: Bool {
+        distanceFromBottom <= 24
+    }
 }
 
 // MARK: - Meeting Document Header
@@ -182,9 +223,14 @@ private struct MeetingDocumentHeader: View {
     let meeting: MeetingRecord
     let isLive: Bool
     let meters: LiveMeters
+    let allTags: [String]
+    let activeTagFilter: String?
     @Binding var filteredSpeakerID: UUID?
     let onRenameMeeting: (String) -> Void
     let onRenameSpeaker: (UUID, String) -> Void
+    let onAddTags: (String) -> Void
+    let onRemoveTag: (String) -> Void
+    let onSelectTag: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isEditingTitle = false
@@ -270,6 +316,16 @@ private struct MeetingDocumentHeader: View {
                 .padding(.top, 2)
             }
 
+            // Interactive Tags Bar
+            MeetingTagsBar(
+                tags: meeting.tags,
+                allTags: allTags,
+                activeTagFilter: activeTagFilter,
+                onAddTags: onAddTags,
+                onRemoveTag: onRemoveTag,
+                onSelectTag: onSelectTag
+            )
+
             HStack(spacing: 10) {
                 Text("Transcript")
                     .font(.title3.weight(.semibold))
@@ -325,6 +381,186 @@ private struct LiveProgressStrip: View {
             }
             .padding(.top, 2)
         }
+    }
+}
+
+// MARK: - Interactive Tags Bar
+
+private struct MeetingTagsBar: View {
+    let tags: [String]
+    let allTags: [String]
+    let activeTagFilter: String?
+    let onAddTags: (String) -> Void
+    let onRemoveTag: (String) -> Void
+    let onSelectTag: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showAddPopover = false
+    @State private var tagDraft = ""
+    @State private var isAddHovered = false
+
+    private var suggestedTags: [String] {
+        allTags.filter { existing in
+            !tags.contains { $0.caseInsensitiveCompare(existing) == .orderedSame }
+        }
+    }
+
+    var body: some View {
+        SpeakerWrapLayout(spacing: 6) {
+            ForEach(tags, id: \.self) { tag in
+                MeetingTagChip(
+                    tag: tag,
+                    isFilterActive: activeTagFilter?.caseInsensitiveCompare(tag) == .orderedSame,
+                    onSelect: { onSelectTag(tag) },
+                    onRemove: { onRemoveTag(tag) }
+                )
+            }
+
+            Button {
+                tagDraft = ""
+                showAddPopover = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: tags.isEmpty ? "tag" : "plus")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(tags.isEmpty ? "Add tag" : "Tag")
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    isAddHovered ? AppTheme.hoverFill(colorScheme) : AppTheme.cardFill(colorScheme),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { isAddHovered = $0 }
+            .help("Add tags to this recording")
+            .popover(isPresented: $showAddPopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 11) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "tag.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AppTheme.brandAccent)
+                        Text("Add Tags")
+                            .font(.callout.weight(.semibold))
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("e.g. standup, design, q4", text: $tagDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 185)
+                            .onSubmit(commitTag)
+
+                        Button("Add", action: commitTag)
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppTheme.brandAccent)
+                            .controlSize(.small)
+                            .disabled(tagDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if !suggestedTags.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("EXISTING TAGS")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .tracking(0.5)
+
+                            SpeakerWrapLayout(spacing: 5) {
+                                ForEach(suggestedTags.prefix(12), id: \.self) { tag in
+                                    let color = TagStyle.color(for: tag)
+                                    Button {
+                                        onAddTags(tag)
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "plus")
+                                                .font(.system(size: 8.5, weight: .bold))
+                                            Text(tag)
+                                                .font(.caption2.weight(.medium))
+                                        }
+                                        .foregroundStyle(color)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(color.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(color.opacity(0.32), lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .frame(maxWidth: 245, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(14)
+            }
+        }
+    }
+
+    private func commitTag() {
+        let trimmed = tagDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onAddTags(trimmed)
+        tagDraft = ""
+        showAddPopover = false
+    }
+}
+
+private struct MeetingTagChip: View {
+    let tag: String
+    let isFilterActive: Bool
+    let onSelect: () -> Void
+    let onRemove: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    private var color: Color { TagStyle.color(for: tag) }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                Text("#\(tag)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(color.opacity(colorScheme == .dark ? 0.95 : 0.88))
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .help(isFilterActive ? "Clear #\(tag) filter" : "Filter recordings by #\(tag)")
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(color.opacity(isHovered ? 0.85 : 0.55))
+                    .frame(width: 13, height: 13)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Remove #\(tag)")
+            .accessibilityLabel("Remove tag \(tag)")
+        }
+        .padding(.leading, 9)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .background(
+            color.opacity(isFilterActive ? (colorScheme == .dark ? 0.28 : 0.18) : (colorScheme == .dark ? 0.15 : 0.09)),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    color.opacity(isFilterActive ? 0.65 : (isHovered ? 0.42 : 0.25)),
+                    lineWidth: 1
+                )
+        )
+        .onHover { isHovered = $0 }
     }
 }
 

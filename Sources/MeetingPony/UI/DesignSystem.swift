@@ -180,25 +180,61 @@ struct SpeakerDotCluster: View {
     }
 }
 
+// MARK: - Tag Styling
+
+enum TagStyle {
+    private static let palette: [Color] = [
+        Color(hex: "#3B82F6"), // Blue
+        Color(hex: "#10B981"), // Emerald
+        Color(hex: "#8B5CF6"), // Violet
+        Color(hex: "#F59E0B"), // Amber
+        Color(hex: "#EC4899"), // Pink
+        Color(hex: "#06B6D4"), // Cyan
+        Color(hex: "#6366F1"), // Indigo
+        Color(hex: "#14B8A6")  // Teal
+    ]
+
+    /// Stable, deterministic accent color for a tag name (case-insensitive).
+    static func color(for tag: String) -> Color {
+        var hash: UInt64 = 5381
+        for byte in tag.lowercased().utf8 {
+            hash = ((hash &<< 5) &+ hash) &+ UInt64(byte)
+        }
+        return palette[Int(hash % UInt64(palette.count))]
+    }
+}
+
 // MARK: - Floating Toast Banner
 
 struct ToastMessage: Equatable, Identifiable {
     let id = UUID()
     let icon: String
     let text: String
+    var actionTitle: String? = nil
 }
 
 struct ToastPill: View {
     let toast: ToastMessage
+    var onAction: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Image(systemName: toast.icon)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary)
             Text(toast.text)
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.primary)
+
+            if let actionTitle = toast.actionTitle, let onAction {
+                Button(actionTitle) {
+                    onAction()
+                }
+                .buttonStyle(.plain)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(AppTheme.brandAccent)
+                .padding(.leading, 4)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
