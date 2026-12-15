@@ -32,6 +32,29 @@ final class VoiceDiarizer: @unchecked Sendable {
         var centroid: [Float]
         var medianPitchHz: Float?
         var updateCount: Int
+        var enrollment = EnrollmentAudio()
+    }
+
+    /// Aggregate short turns, then refine the first estimate as more speech arrives.
+    /// At most three inferences per speaker, independent of meeting length.
+    private struct EnrollmentAudio {
+        var through = 0
+        var audio: [Float] = []
+        var nextSize = 40_000 // 2.5 seconds of voiced audio
+        static let limit = 128_000 // 8 seconds
+
+        mutating func add(_ voiced: [Float]) -> [Float]? {
+            audio.append(contentsOf: voiced.prefix(Self.limit - audio.count))
+            guard audio.count >= nextSize else { return nil }
+            let clip = audio
+            if audio.count == Self.limit {
+                audio = []
+                nextSize = 0
+            } else {
+                nextSize = audio.count < 80_000 ? 80_000 : Self.limit
+            }
+            return clip
+        }
     }
 
     private let lock = NSLock()
@@ -118,6 +141,17 @@ final class VoiceDiarizer: @unchecked Sendable {
     func finishInput() {
         lock.lock(); let stream = activity; lock.unlock()
         stream?.finishInput()
+    }
+
+    /// Called after the attribution queues have drained. Only the session's
+    /// numerical voiceprints are needed to enroll a speaker after Stop.
+    func discardAudio() {
+        lock.lock()
+        defer { lock.unlock() }
+        samples = []
+        clusters.removeAll()
+        slotClusters.removeAll()
+        activity = nil
     }
 
     /// Ingests a 16kHz Float32 mono audio buffer into the timestamped ring buffer.
@@ -293,6 +327,46 @@ final class VoiceDiarizer: @unchecked Sendable {
     }
 
     // MARK: - Word-Level Speaker Attribution
+
+    /// Called on the channel's serial attribution queue for finalized speech only.
+    /// Never substitute the latest audio when a file import outruns the ring buffer.
+    func profileSamples(for pieces: [AttributedSpeech]) -> [UUID: VoiceEmbedding] {
+        guard NeuralSpeakerEmbedder.shared.isReady else { return [:] }
+        var result: [UUID: VoiceEmbedding] = [:]
+        for piece in pieces {
+            let id = piece.speaker.id
+            lock.lock()
+            guard let index = clusters.firstIndex(where: { $0.profile.id == id }),
+                  clusters[index].enrollment.nextSize > 0 else { lock.unlock(); continue }
+            let start = max(Int(piece.startTime * sampleRate), clusters[index].enrollment.through, bufferStartSampleIndex)
+            let end = min(Int(piece.endTime * sampleRate), bufferStartSampleIndex + samples.count)
+            guard end > start else { lock.unlock(); continue }
+            clusters[index].enrollment.through = end
+            let audio = Array(samples[(start - bufferStartSampleIndex)..<(end - bufferStartSampleIndex)])
+            let stream = activity
+            let slot = slotClusters.first(where: { $0.value == index })?.key
+            lock.unlock()
+
+            let isolated: [Float]
+            if let stream {
+                guard let slot else { continue }
+                isolated = stream.isolatedSpeech(in: audio, startSample: start, slot: slot)
+            } else {
+                isolated = audio
+            }
+            let voiced = Self.voicedAudio(isolated)
+            lock.lock()
+            let clip = clusters.firstIndex(where: { $0.profile.id == id }).flatMap {
+                clusters[$0].enrollment.add(voiced)
+            }
+            lock.unlock()
+            if let clip, let vector = NeuralSpeakerEmbedder.shared.embed(clip),
+               let sample = VoiceEmbedding(vector) {
+                result[id] = sample
+            }
+        }
+        return result
+    }
 
     /// Attributes a finalized sentence to speakers word by word, splitting it where the speaker changes.
     /// Falls back to whole-sentence voiceprint matching when the streaming model isn't available.

@@ -164,6 +164,27 @@ final class SpeakerActivityStream: @unchecked Sendable {
         return mass
     }
 
+    /// WeSpeaker assumes that its input contains only one voice. Keep 10 ms frames
+    /// with a confident target and no competing voice, skipping uncovered audio.
+    func isolatedSpeech(in audio: [Float], startSample: Int, slot: Int) -> [Float] {
+        let samplesPerFrame = 160
+        var result: [Float] = []
+        result.reserveCapacity(audio.count)
+        lock.lock()
+        defer { lock.unlock() }
+        let startFrame = (startSample + samplesPerFrame - 1) / samplesPerFrame
+        let endFrame = min((startSample + audio.count) / samplesPerFrame, baseFrame + probs.count / Self.slotCount)
+        guard endFrame > max(startFrame, baseFrame) else { return [] }
+        for frame in max(startFrame, baseFrame)..<endFrame {
+            let row = (frame - baseFrame) * Self.slotCount
+            guard probs[row + slot] >= 0.65,
+                  !(0..<Self.slotCount).contains(where: { $0 != slot && probs[row + $0] > 0.25 }) else { continue }
+            let offset = frame * samplesPerFrame - startSample
+            result.append(contentsOf: audio[offset..<(offset + samplesPerFrame)])
+        }
+        return result
+    }
+
     /// Blocks (polling) until predictions cover `time`, the stream is flushed, or `timeout` elapses.
     func waitForCoverage(through time: Double, timeout: TimeInterval) {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout

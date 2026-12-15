@@ -27,6 +27,11 @@ let package = Package(
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
+        ),
+        .testTarget(
+            name: "MeetingPonyTests",
+            dependencies: ["MeetingPony"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]
 )

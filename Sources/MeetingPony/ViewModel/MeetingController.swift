@@ -59,6 +59,7 @@ final class MeetingController: ObservableObject {
     var elapsedSeconds: TimeInterval { meters.elapsedSeconds }
 
     @Published var errorBanner: String? = nil
+    @Published private(set) var recognition: SpeakerRecognition
     /// Streaming summary state, isolated so token updates don't re-render the transcript.
     let summaryJob = SummaryJob()
     /// Streaming live/recorded Q&A state, isolated so token updates only re-render the Q&A view.
@@ -66,7 +67,7 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Engines
 
-    private let store = MeetingStore()
+    private let store: MeetingStore
     private let summarizer = MeetingSummarizer()
     private let diarizer = VoiceDiarizer()
     private let micDiarizer = VoiceDiarizer()
@@ -88,7 +89,10 @@ final class MeetingController: ObservableObject {
     private var lastRemoteSpeakerPredictAt: TimeInterval = 0
     private var lastMicSpeakerPredictAt: TimeInterval = 0
 
-    init() {
+    init(store: MeetingStore = MeetingStore()) {
+        self.store = store
+        recognition = SpeakerRecognition(store: store.voiceProfileStore)
+        errorBanner = recognition.loadError
         PerfLog.shared.startMainThreadHeartbeat()
         // Download (first run only) / compile the neural speaker-recognition model in the background
         NeuralSpeakerEmbedder.shared.loadIfNeeded()
@@ -126,6 +130,7 @@ final class MeetingController: ObservableObject {
         guard activeMeetingID != id,
               let idx = meetings.firstIndex(where: { $0.id == id }) else { return nil }
         let removed = meetings.remove(at: idx)
+        if recognition.meetingID == id { recognition.beginMeeting(nil) }
         store.delete(id: id)
         if selectedMeetingID == id {
             if idx < meetings.count {
@@ -162,6 +167,18 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Live Conference Call Capture
 
+    private func beginSpeakerSession(_ id: UUID) {
+        recognition.beginMeeting(id)
+        diarizer.reset()
+        micDiarizer.reset()
+        liveCaptions.items = []
+        localSpeakerProfile = nil
+        cachedRemoteLiveSpeaker = nil
+        cachedMicLiveSpeaker = nil
+        lastRemoteSpeakerPredictAt = 0
+        lastMicSpeakerPredictAt = 0
+    }
+
     func startLiveConferenceCall() {
         guard phase == .idle else { return }
         errorBanner = nil
@@ -179,20 +196,13 @@ final class MeetingController: ObservableObject {
                 store.save(record)
 
                 await prepareSpeakerModel()
-                diarizer.reset()
-                micDiarizer.reset()
+                beginSpeakerSession(record.id)
                 // Room / external-speaker mic acoustics are slightly softer than digital loopback
                 micDiarizer.similarityThreshold = 0.855
                 micDiarizer.minVoicedDurationForNewSpeaker = 1.1
                 micDiarizer.labelPrefix = "Speaker"
                 micDiarizer.paletteOffset = 0
-                liveCaptions.items = []
                 meters.demoProgress = nil
-                localSpeakerProfile = nil
-                cachedRemoteLiveSpeaker = nil
-                cachedMicLiveSpeaker = nil
-                lastRemoteSpeakerPredictAt = 0
-                lastMicSpeakerPredictAt = 0
 
                 // Start remote call tap unless user chose Microphone-Only (Room / External Speakers)
                 if !selectedSource.isMicrophoneOnly {
@@ -317,15 +327,20 @@ final class MeetingController: ObservableObject {
         panel.allowedContentTypes = [.audio, .wav, .mp3, .mpeg4Audio, .aiff]
 
         if panel.runModal() == .OK, let url = panel.url {
-            startAudioStreamSession(
-                fileURL: url,
-                mode: .audioImport(fileName: url.lastPathComponent),
-                title: url.deletingPathExtension().lastPathComponent,
-                sourceName: "Imported: \(url.lastPathComponent)",
-                playOutLoud: false,
-                speedMultiplier: 0 // Process at maximum speed
-            )
+            importAudioFile(at: url)
         }
+    }
+
+    func importAudioFile(at url: URL) {
+        guard phase == .idle else { return }
+        startAudioStreamSession(
+            fileURL: url,
+            mode: .audioImport(fileName: url.lastPathComponent),
+            title: url.deletingPathExtension().lastPathComponent,
+            sourceName: "Imported: \(url.lastPathComponent)",
+            playOutLoud: false,
+            speedMultiplier: 0 // Process at maximum speed
+        )
     }
 
     private func startAudioStreamSession(
@@ -348,10 +363,8 @@ final class MeetingController: ObservableObject {
                 store.save(record)
 
                 await prepareSpeakerModel()
-                diarizer.reset()
-                liveCaptions.items = []
+                beginSpeakerSession(record.id)
                 meters.demoProgress = 0
-                localSpeakerProfile = nil
 
                 let channelSource: AudioChannelSource = (mode == .liveDemo) ? .liveDemo : .importedAudio
                 let rTranscriber = LiveTranscriber()
@@ -402,6 +415,7 @@ final class MeetingController: ObservableObject {
                 )
             } catch {
                 await cleanupCaptureHardware()
+                activeMeetingID = nil
                 phase = .idle
                 errorBanner = error.localizedDescription
             }
@@ -416,13 +430,6 @@ final class MeetingController: ObservableObject {
 
         Task {
             await cleanupCaptureHardware()
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                diarizationQueue.async { cont.resume() }
-            }
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                micDiarizationQueue.async { cont.resume() }
-            }
-            await Task.yield()
             liveCaptions.items = []
 
             if let meetingID = activeMeetingID,
@@ -538,6 +545,7 @@ final class MeetingController: ObservableObject {
             let activeDiarizer = self.diarizer
             diarizationQueue.async { [weak self] in
                 let pieces = activeDiarizer.assignSpeakers(for: event)
+                let samples = activeDiarizer.profileSamples(for: pieces)
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.activeMeetingID == meetingID,
@@ -554,6 +562,7 @@ final class MeetingController: ObservableObject {
                             inMeetingAt: curIdx
                         )
                     }
+                    self.recognize(samples, inMeetingAt: curIdx)
                     if let last = pieces.last { self.cachedRemoteLiveSpeaker = last.speaker }
                     self.liveCaptions.remove(id: "remote")
                     self.store.save(self.meetings[curIdx])
@@ -621,6 +630,7 @@ final class MeetingController: ObservableObject {
                 let activeMicDiarizer = self.micDiarizer
                 micDiarizationQueue.async { [weak self] in
                     let pieces = activeMicDiarizer.assignSpeakers(for: event)
+                    let samples = activeMicDiarizer.profileSamples(for: pieces)
                     Task { @MainActor [weak self] in
                         guard let self,
                               self.activeMeetingID == meetingID,
@@ -640,6 +650,7 @@ final class MeetingController: ObservableObject {
                                 inMeetingAt: curIdx
                             )
                         }
+                        self.recognize(samples, inMeetingAt: curIdx)
                         self.liveCaptions.remove(id: "local")
                         self.store.save(self.meetings[curIdx])
                     }
@@ -768,7 +779,7 @@ final class MeetingController: ObservableObject {
         guard hasRemoteSpeech else { return speaker }
         var copy = speaker
         let existingLabels = Set(meeting.speakers.map(\.label))
-        if !existingLabels.contains("You (Mic)") {
+        if !meeting.speakers.contains(where: \.isLocalUser) && !existingLabels.contains("You (Mic)") {
             copy.label = "You (Mic)"
             copy.colorHex = SpeakerProfile.localUserColorHex
             copy.isLocalUser = true
@@ -856,9 +867,52 @@ final class MeetingController: ObservableObject {
         meetings[idx].durationSeconds = max(meetings[idx].durationSeconds, endTime)
     }
 
-    // MARK: - Speaker & Action Item Editing
+    // MARK: - Speaker Profiles
 
-    func renameSpeaker(meetingID: UUID, speakerID: UUID, newLabel: String) {
+    func isFixedMicSpeaker(_ id: UUID) -> Bool { localSpeakerProfile?.id == id }
+
+    private func recognize(_ samples: [UUID: VoiceEmbedding], inMeetingAt index: Int) {
+        let id = meetings[index].id
+        guard recognition.meetingID == id else { return }
+        for (speakerID, sample) in samples {
+            guard let speaker = meetings[index].speaker(for: speakerID),
+                  let name = recognition.observe(sample, speakerID: speakerID, label: speaker.label) else { continue }
+            applySpeakerLabel(meetingID: id, speakerID: speakerID, newLabel: name)
+        }
+    }
+
+    func saveSpeaker(meetingID: UUID, speakerID: UUID, name: String, remember: Bool) throws {
+        guard let speaker = meetings.first(where: { $0.id == meetingID })?.speaker(for: speakerID) else { return }
+        if remember {
+            guard recognition.meetingID == meetingID else { throw SpeakerRecognition.ProfileError.noSample }
+            try recognition.remember(speakerID: speakerID, label: speaker.label, name: name)
+        } else if recognition.meetingID == meetingID {
+            recognition.dismiss(speakerID)
+        }
+        applySpeakerLabel(meetingID: meetingID, speakerID: speakerID, newLabel: name)
+    }
+
+    func confirmSpeaker(meetingID: UUID, speakerID: UUID, profileID: UUID) throws {
+        guard recognition.meetingID == meetingID,
+              let speaker = meetings.first(where: { $0.id == meetingID })?.speaker(for: speakerID),
+              let profile = recognition.profile(profileID) else { throw SpeakerRecognition.ProfileError.missing }
+        try recognition.confirm(speakerID: speakerID, label: speaker.label, profileID: profileID)
+        applySpeakerLabel(meetingID: meetingID, speakerID: speakerID, newLabel: profile.name)
+    }
+
+    func rejectSpeakerMatch(meetingID: UUID, speakerID: UUID) {
+        guard recognition.meetingID == meetingID, let match = recognition.match(for: speakerID) else { return }
+        recognition.dismiss(speakerID)
+        if match.kind == .automatic {
+            applySpeakerLabel(meetingID: meetingID, speakerID: speakerID, newLabel: match.originalLabel)
+        }
+    }
+
+    func renameProfile(_ id: UUID, to name: String) throws { try recognition.rename(id, to: name) }
+    func mergeProfile(_ id: UUID, into target: UUID) throws { try recognition.merge(id, into: target) }
+    func forgetProfile(_ id: UUID) throws { try recognition.forget(id) }
+
+    private func applySpeakerLabel(meetingID: UUID, speakerID: UUID, newLabel: String) {
         let cleaned = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty,
               let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
@@ -995,6 +1049,15 @@ final class MeetingController: ObservableObject {
             await l.stopAndFinalize()
             localTranscriber = nil
         }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            diarizationQueue.async { cont.resume() }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            micDiarizationQueue.async { cont.resume() }
+        }
+        await Task.yield()
+        diarizer.discardAudio()
+        micDiarizer.discardAudio()
     }
 
     private static func shortTimestamp() -> String {

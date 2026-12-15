@@ -7,6 +7,7 @@ struct MainWindowView: View {
 
     @State private var showSummary = true
     @State private var showCompactSummary = false
+    @State private var showSpeakerProfiles = false
     @State private var searchText = ""
     @State private var selectedTag: String? = nil
     @State private var renamingMeetingID: UUID?
@@ -63,6 +64,9 @@ struct MainWindowView: View {
             .onChange(of: selectedMeeting?.id) { _, _ in showCompactSummary = false }
         }
         .frame(minWidth: 820, minHeight: 520)
+        .sheet(isPresented: $showSpeakerProfiles) {
+            SpeakerProfilesView(controller: controller)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !controller.phase.isBusy { controller.refreshSources() }
         }
@@ -213,6 +217,18 @@ struct MainWindowView: View {
                 .monospacedDigit()
 
             Spacer()
+
+            Button {
+                showSpeakerProfiles = true
+            } label: {
+                Label("Speaker Profiles", systemImage: "person.2")
+                    .labelStyle(.iconOnly)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Manage saved speaker profiles")
 
             Menu {
                 Button {

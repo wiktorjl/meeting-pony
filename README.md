@@ -31,6 +31,7 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
   - One bubble per speaker turn: consecutive sentences from the same person merge, and their live words continue inside that bubble.
   - Mic echo gating: mic speech that overlaps voice on the system-audio channel is treated as your speakers being picked up, not a new person.
   - Click a speaker's name in the transcript to rename them or reassign that line.
+  - **Remember this voice** saves a speaker profile on this Mac so Meeting Pony can recognize them in later calls, multi-speaker mic recordings, and imported audio.
 - **Live & Recorded Q&A (`Ask`) and Summaries on demand (`MeetingSummarizer`)**:
   - Open the right-hand **Ask** panel during a live recording (or on any saved meeting) to query the transcript on-device — including live in-progress captions — with one-click prompts (*Catch me up*, *Action items so far*, *Decisions so far*, *Open questions*) or your own follow-up questions. For long calls, Meeting Pony retrieves the most relevant passages plus the latest turns in milliseconds.
   - Switch to the **Summary** tab to pick a template (Meeting notes, Action items only, Executive brief, Detailed minutes, Follow-up email) or choose **Custom** and write your own prompt, then press **Generate Summary** (⌘↩).
@@ -43,6 +44,16 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
 3. Ask follow-up questions or generate a structured recap from the **Summary** tab.
 
 **File** menu: *Transcribe Audio File…* (⌘O) and *Run Demo Call*. Right-click a recording to rename it, copy/export Markdown, or delete it.
+
+### Remembering speakers
+
+1. During a recording or just after stopping, click a speaker above the transcript, or click their name on a line and choose **Rename or Remember Voice…**.
+2. Enter a name, select **Remember this voice**, and choose **Save & Remember**. Only save voices with permission. **Save Name** alone changes this recording only.
+3. In later meetings, clear matches get their saved names automatically. Click **Possibly …** to review a suggestion. **Confirm** applies the name and updates the voiceprint. **Wrong Speaker** restores the original label, and **Dismiss** clears a suggestion. You can also confirm a speaker against an existing profile manually.
+
+The app needs a few seconds of clear speech and the on-device WeSpeaker model. **Mic = Only You** skips voice matching on that mic. Unsaved voiceprints stay in memory until the next recording, deletion of the recording, or app exit. Older transcripts have no audio to learn from. You can import the original audio again if you have it.
+
+Open **Speaker Profiles** using the people icon at the bottom of the sidebar to rename, merge, or forget saved voices. These changes affect future matches and leave existing transcripts intact. Saved names and numerical voiceprints live separately in `~/Library/Application Support/MeetingPony/voices/`. No audio is stored in profiles, and voiceprints are excluded from meeting files and exports. Deleting a recording leaves saved profiles available until you forget them.
 
 ## Build & Run
 
@@ -76,6 +87,10 @@ NOTARY_PROFILE=meetingpony VERSION=1.2.0 ./scripts/package.sh
 ### Diagnostics
 
 ```bash
+# Run profile tests, or also test two distinct recordings using the on-device models
+./scripts/test.sh
+MEETINGPONY_TEST_MODELS=1 ./scripts/test.sh
+
 BIN=build/MeetingPony.app/Contents/MacOS/MeetingPony
 # Stream a WAV at 1x and log when each live/final update arrives vs. audio position
 $BIN --latency-probe call.wav app          # modes: app | dictation | speech

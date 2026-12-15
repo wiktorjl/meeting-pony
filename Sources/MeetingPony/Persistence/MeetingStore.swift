@@ -10,17 +10,22 @@ final class MeetingStore: @unchecked Sendable {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
+    let voiceProfileStore: VoiceProfileStore
+
     init(directoryURL: URL? = nil) {
+        let profileRoot: URL
         if let directoryURL {
             self.directoryURL = directoryURL
+            profileRoot = directoryURL
         } else if let envDir = ProcessInfo.processInfo.environment["MEETINGPONY_STORE_DIR"], !envDir.isEmpty {
             self.directoryURL = URL(fileURLWithPath: envDir, isDirectory: true)
+            profileRoot = self.directoryURL
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            self.directoryURL = appSupport
-                .appendingPathComponent("MeetingPony", isDirectory: true)
-                .appendingPathComponent("meetings", isDirectory: true)
+            profileRoot = appSupport.appendingPathComponent("MeetingPony", isDirectory: true)
+            self.directoryURL = profileRoot.appendingPathComponent("meetings", isDirectory: true)
         }
+        voiceProfileStore = VoiceProfileStore(directoryURL: profileRoot.appendingPathComponent("voices", isDirectory: true))
         self.encoder = JSONEncoder()
         self.encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         self.encoder.dateEncodingStrategy = .iso8601

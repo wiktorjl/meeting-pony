@@ -11,8 +11,7 @@ struct TranscriptView: View {
     var onSelectTag: (String) -> Void = { _ in }
     var onToast: (String, String) -> Void = { _, _ in }
 
-    @State private var renamingSpeaker: SpeakerProfile?
-    @State private var renameDraft = ""
+    @State private var editingSpeaker: SpeakerProfile?
     @State private var filteredSpeakerID: UUID?
     /// Auto-follow the live edge unless the user scrolls up to review earlier text.
     @State private var followLive = true
@@ -37,9 +36,7 @@ struct TranscriptView: View {
                         onRenameMeeting: { newTitle in
                             controller.updateMeetingTitle(meetingID: meeting.id, newTitle: newTitle)
                         },
-                        onRenameSpeaker: { speakerID, newName in
-                            controller.renameSpeaker(meetingID: meeting.id, speakerID: speakerID, newLabel: newName)
-                        },
+                        controller: controller,
                         onAddTags: { input in
                             controller.addTags(from: input, to: meeting.id)
                         },
@@ -70,12 +67,10 @@ struct TranscriptView: View {
                                 segment: segment,
                                 speaker: meeting.speaker(for: segment.speakerId),
                                 allSpeakers: meeting.speakers,
+                                suggestion: suggestedName(for: segment.speakerId),
                                 liveTail: segment.id == liveTail?.id ? controller.liveCaptions : nil,
                                 searchQuery: searchQuery,
-                                onRename: { sp in
-                                    renameDraft = sp.label
-                                    renamingSpeaker = sp
-                                },
+                                onRename: { editingSpeaker = $0 },
                                 onReassign: { newID in
                                     controller.reassignSegment(
                                         meetingID: meeting.id,
@@ -179,20 +174,18 @@ struct TranscriptView: View {
             }
             .animation(.spring(response: 0.28, dampingFraction: 0.85), value: followLive)
         }
-        .alert("Rename Speaker", isPresented: Binding(
-            get: { renamingSpeaker != nil },
-            set: { if !$0 { renamingSpeaker = nil } }
-        )) {
-            TextField("Name", text: $renameDraft)
-            Button("Rename") {
-                if let sp = renamingSpeaker {
-                    controller.renameSpeaker(meetingID: meeting.id, speakerID: sp.id, newLabel: renameDraft)
-                }
+        .sheet(item: $editingSpeaker) { initial in
+            if let speaker = meeting.speaker(for: initial.id) {
+                SpeakerEditor(controller: controller, meetingID: meeting.id, speaker: speaker)
+                    .padding(20)
+                    .frame(width: 380)
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Updates every line from this speaker.")
         }
+    }
+
+    private func suggestedName(for id: UUID) -> String? {
+        guard let match = controller.recognition.match(for: id), match.kind == .suggested else { return nil }
+        return controller.recognition.profile(match.profileID)?.name
     }
 
     private func scrollToBottomIfFollowing(_ proxy: ScrollViewProxy) {
@@ -227,7 +220,7 @@ private struct MeetingDocumentHeader: View {
     let activeTagFilter: String?
     @Binding var filteredSpeakerID: UUID?
     let onRenameMeeting: (String) -> Void
-    let onRenameSpeaker: (UUID, String) -> Void
+    let controller: MeetingController
     let onAddTags: (String) -> Void
     let onRemoveTag: (String) -> Void
     let onSelectTag: (String) -> Void
@@ -302,9 +295,8 @@ private struct MeetingDocumentHeader: View {
                             speaker: speaker,
                             totalTalkTime: totalTalkTime,
                             isFiltered: filteredSpeakerID == speaker.id,
-                            onRename: { newName in
-                                onRenameSpeaker(speaker.id, newName)
-                            },
+                            controller: controller,
+                            meetingID: meeting.id,
                             onToggleFilter: {
                                 withAnimation(.easeOut(duration: 0.16)) {
                                     filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
@@ -570,14 +562,13 @@ private struct SpeakerPill: View {
     let speaker: SpeakerProfile
     let totalTalkTime: TimeInterval
     let isFiltered: Bool
-    let onRename: (String) -> Void
+    @ObservedObject var controller: MeetingController
+    let meetingID: UUID
     let onToggleFilter: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showPopover = false
     @State private var isHovered = false
-    @State private var draft = ""
-
     private var shareRatio: Double {
         guard totalTalkTime > 0 else { return 0 }
         return min(1.0, max(0.0, speaker.totalSpeakingSeconds / totalTalkTime))
@@ -585,7 +576,6 @@ private struct SpeakerPill: View {
 
     var body: some View {
         Button {
-            draft = speaker.label
             showPopover = true
         } label: {
             HStack(spacing: 6) {
@@ -597,6 +587,21 @@ private struct SpeakerPill: View {
                     .lineLimit(1)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
+
+                if let match = controller.recognition.match(for: speaker.id),
+                   let profile = controller.recognition.profile(match.profileID) {
+                    if match.kind == .suggested {
+                        Text("Possibly \(profile.name)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Image(systemName: match.kind == .confirmed ? "checkmark.circle.fill" : "waveform")
+                            .font(.caption)
+                            .foregroundStyle(speaker.color)
+                            .accessibilityLabel(match.kind == .confirmed ? "Confirmed voice" : "Recognized voice")
+                    }
+                }
 
                 if totalTalkTime > 1 && speaker.totalSpeakingSeconds > 0 {
                     Text("\(Int((shareRatio * 100).rounded()))%")
@@ -622,28 +627,11 @@ private struct SpeakerPill: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help("Click to rename or filter by \(speaker.label)")
+        .help("Manage voice, rename or filter by \(speaker.label)")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(speaker.color)
-                        .frame(width: 10, height: 10)
-                    Text("Speaker Details")
-                        .font(.callout.weight(.semibold))
-                }
-
-                HStack(spacing: 6) {
-                    TextField("Speaker name", text: $draft)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 170)
-                        .onSubmit(saveName)
-
-                    Button("Save", action: saveName)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+                SpeakerEditor(controller: controller, meetingID: meetingID, speaker: speaker)
+                Divider()
 
                 if speaker.totalSpeakingSeconds > 0 || speaker.segmentCount > 0 {
                     VStack(alignment: .leading, spacing: 5) {
@@ -687,15 +675,8 @@ private struct SpeakerPill: View {
                 .buttonStyle(.borderless)
             }
             .padding(14)
-            .frame(width: 256)
+            .frame(width: 318)
         }
-    }
-
-    private func saveName() {
-        let cleaned = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
-        onRename(cleaned)
-        showPopover = false
     }
 }
 
@@ -774,6 +755,7 @@ private struct TranscriptRow: View {
     let segment: TranscriptSegment
     let speaker: SpeakerProfile?
     let allSpeakers: [SpeakerProfile]
+    let suggestion: String?
     /// Set on the newest line while recording, so the same speaker's live words show inline.
     var liveTail: LiveCaptions? = nil
     var searchQuery: String = ""
@@ -797,7 +779,7 @@ private struct TranscriptRow: View {
                             Button {
                                 onRename(speaker)
                             } label: {
-                                Label("Rename \u{201C}\(speaker.label)\u{201D}…", systemImage: "pencil")
+                                Label("Rename or Remember Voice…", systemImage: "person.crop.circle")
                             }
                         }
                         if allSpeakers.count > 1 {
@@ -819,7 +801,15 @@ private struct TranscriptRow: View {
                     .menuStyle(.button)
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
-                    .help("Rename or reassign speaker")
+                    .help("Rename, remember a voice, or reassign this line")
+
+                    if let suggestion, let speaker {
+                        Button("Possibly \(suggestion)") { onRename(speaker) }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .help("Review this voice match")
+                    }
 
                     Spacer()
 
