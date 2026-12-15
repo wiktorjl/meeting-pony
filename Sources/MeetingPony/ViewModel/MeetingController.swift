@@ -431,6 +431,10 @@ final class MeetingController: ObservableObject {
         Task {
             await cleanupCaptureHardware()
             liveCaptions.items = []
+            let unsaved = recognition.endCapture()
+            if !unsaved.isEmpty {
+                errorBanner = "Not enough clear speech to remember \(ListFormatter.localizedString(byJoining: unsaved))’s voice. The name was kept for this recording."
+            }
 
             if let meetingID = activeMeetingID,
                let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
@@ -871,13 +875,27 @@ final class MeetingController: ObservableObject {
 
     func isFixedMicSpeaker(_ id: UUID) -> Bool { localSpeakerProfile?.id == id }
 
+    /// While recording, a speaker can be named before enough clear speech has been heard.
+    func canRememberLater(meetingID: UUID, speakerID: UUID) -> Bool {
+        activeMeetingID == meetingID && recognition.meetingID == meetingID
+            && !isFixedMicSpeaker(speakerID) && NeuralSpeakerEmbedder.shared.isReady
+    }
+
     private func recognize(_ samples: [UUID: VoiceEmbedding], inMeetingAt index: Int) {
         let id = meetings[index].id
         guard recognition.meetingID == id else { return }
         for (speakerID, sample) in samples {
-            guard let speaker = meetings[index].speaker(for: speakerID),
-                  let name = recognition.observe(sample, speakerID: speakerID, label: speaker.label) else { continue }
-            applySpeakerLabel(meetingID: id, speakerID: speakerID, newLabel: name)
+            guard let speaker = meetings[index].speaker(for: speakerID) else { continue }
+            let recognized = recognition.observe(sample, speakerID: speakerID, label: speaker.label)
+            if let pendingName = recognition.pendingName(for: speakerID) {
+                do {
+                    _ = try recognition.rememberPending(speakerID)
+                } catch {
+                    errorBanner = "Couldn’t remember \(pendingName)’s voice. \(error.localizedDescription)"
+                }
+            } else if let recognized {
+                applySpeakerLabel(meetingID: id, speakerID: speakerID, newLabel: recognized)
+            }
         }
     }
 
@@ -885,7 +903,8 @@ final class MeetingController: ObservableObject {
         guard let speaker = meetings.first(where: { $0.id == meetingID })?.speaker(for: speakerID) else { return }
         if remember {
             guard recognition.meetingID == meetingID else { throw SpeakerRecognition.ProfileError.noSample }
-            try recognition.remember(speakerID: speakerID, label: speaker.label, name: name)
+            try recognition.remember(speakerID: speakerID, label: speaker.label, name: name,
+                                     waitForSample: canRememberLater(meetingID: meetingID, speakerID: speakerID))
         } else if recognition.meetingID == meetingID {
             recognition.dismiss(speakerID)
         }

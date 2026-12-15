@@ -48,7 +48,7 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
 ### Remembering speakers
 
 1. During a recording or just after stopping, click a speaker above the transcript, or click their name on a line and choose **Rename or Remember Voice…**.
-2. Enter a name, select **Remember this voice**, and choose **Save & Remember**. Only save voices with permission. **Save Name** alone changes this recording only.
+2. Enter their name and choose **Save & Remember**. **Remember this voice** is on by default. Turn it off to change the name in this recording only. Only save voices with permission. If you name someone early in a recording, Meeting Pony saves their voice after it hears a few seconds of clear speech. Entering a name that is already saved adds this sample to that profile.
 3. In later meetings, clear matches get their saved names automatically. Click **Possibly …** to review a suggestion. **Confirm** applies the name and updates the voiceprint. **Wrong Speaker** restores the original label, and **Dismiss** clears a suggestion. You can also confirm a speaker against an existing profile manually.
 
 The app needs a few seconds of clear speech and the on-device WeSpeaker model. **Mic = Only You** skips voice matching on that mic. Unsaved voiceprints stay in memory until the next recording, deletion of the recording, or app exit. Older transcripts have no audio to learn from. You can import the original audio again if you have it.

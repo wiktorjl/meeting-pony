@@ -65,6 +65,8 @@ struct SpeakerRecognition {
     private var samples: [UUID: VoiceEmbedding] = [:]
     private var matches: [UUID: SpeakerMatch] = [:]
     private var manuallyEdited: Set<UUID> = []
+    /// Names given during a live recording before enough clear speech was heard.
+    private var pending: [UUID: (label: String, name: String)] = [:]
 
     init(store: VoiceProfileStore) {
         self.store = store
@@ -81,6 +83,19 @@ struct SpeakerRecognition {
         samples.removeAll()
         matches.removeAll()
         manuallyEdited.removeAll()
+        pending.removeAll()
+    }
+
+    /// Returns the names that never received a usable sample. Call once capture has stopped.
+    mutating func endCapture() -> [String] {
+        defer { pending.removeAll() }
+        return pending.values.map(\.name).sorted()
+    }
+
+    func pendingName(for speakerID: UUID) -> String? { pending[speakerID]?.name }
+    func profile(named name: String) -> RememberedSpeaker? {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return profiles.first { $0.name.localizedCaseInsensitiveCompare(cleaned) == .orderedSame }
     }
 
     func hasSample(for speakerID: UUID) -> Bool { samples[speakerID] != nil }
@@ -110,15 +125,46 @@ struct SpeakerRecognition {
     /// A correction, including a simple meeting-only rename, wins over later predictions.
     mutating func dismiss(_ speakerID: UUID) {
         matches[speakerID] = nil
+        pending[speakerID] = nil
         manuallyEdited.insert(speakerID)
     }
 
-    mutating func remember(speakerID: UUID, label: String, name: String) throws {
-        let cleaned = try checkedName(name)
-        guard let sample = samples[speakerID] else { throw ProfileError.noSample }
-        let profile = RememberedSpeaker(id: UUID(), name: cleaned, voice: sample, confirmations: 1)
-        try save(profiles + [profile])
-        markConfirmed(speakerID, as: profile.id, label: label)
+    /// Saves this speaker's voice under `name`. A name that is already saved adds the sample
+    /// to that profile. With `waitForSample`, a speaker without a sample yet is remembered as
+    /// soon as one arrives (see `rememberPending`); returns false in that case.
+    @discardableResult
+    mutating func remember(speakerID: UUID, label: String, name: String, waitForSample: Bool = false) throws -> Bool {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { throw ProfileError.emptyName }
+        guard loadError == nil else { throw ProfileError.unreadable }
+        guard let sample = samples[speakerID] else {
+            guard waitForSample else { throw ProfileError.noSample }
+            pending[speakerID] = (pending[speakerID]?.label ?? label, cleaned)
+            matches[speakerID] = nil
+            manuallyEdited.insert(speakerID)
+            return false
+        }
+        pending[speakerID] = nil
+        if let existing = profile(named: cleaned) {
+            try confirm(speakerID: speakerID, label: label, profileID: existing.id)
+        } else {
+            let profile = RememberedSpeaker(id: UUID(), name: cleaned, voice: sample, confirmations: 1)
+            try save(profiles + [profile])
+            markConfirmed(speakerID, as: profile.id, label: label)
+        }
+        return true
+    }
+
+    /// Completes a name given before the speaker's first sample. Returns the saved name.
+    mutating func rememberPending(_ speakerID: UUID) throws -> String? {
+        guard let request = pending[speakerID], samples[speakerID] != nil else { return nil }
+        do {
+            try remember(speakerID: speakerID, label: request.label, name: request.name)
+        } catch {
+            pending[speakerID] = nil
+            throw error
+        }
+        return request.name
     }
 
     mutating func confirm(speakerID: UUID, label: String, profileID: UUID) throws {

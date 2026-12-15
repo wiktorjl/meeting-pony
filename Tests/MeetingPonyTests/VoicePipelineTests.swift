@@ -59,6 +59,38 @@ struct VoicePipelineTests {
         #expect(!second.recognition.hasSample(for: newSamantha))
     }
 
+    /// Naming a speaker live, before enough speech was heard, saves their voice once it is.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MEETINGPONY_TEST_MODELS"] == "1"))
+    func remembersSpeakerNamedBeforeSample() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = MeetingController(store: MeetingStore(directoryURL: directory))
+        controller.playDemoAudioOutLoud = false
+        controller.demoSpeed = 1
+        controller.startLiveDemoCall()
+        var deadline = Date().addingTimeInterval(30)
+        var speaker: SpeakerProfile?
+        while speaker == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            speaker = controller.selectedMeeting?.speakers.first
+        }
+        let first = try #require(speaker)
+        let meetingID = try #require(controller.activeMeetingID)
+        try #require(!controller.recognition.hasSample(for: first.id))
+        try controller.saveSpeaker(meetingID: meetingID, speakerID: first.id, name: "Samantha", remember: true)
+        #expect(controller.recognition.pendingName(for: first.id) == "Samantha")
+        #expect(controller.selectedMeeting?.speaker(for: first.id)?.label == "Samantha")
+        deadline = Date().addingTimeInterval(30)
+        while controller.recognition.profiles.isEmpty && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        controller.stopRecording()
+        while controller.phase.isBusy { try await Task.sleep(for: .milliseconds(100)) }
+        #expect(controller.recognition.profiles.map(\.name) == ["Samantha"])
+        #expect(controller.recognition.match(for: first.id)?.kind == .confirmed)
+        #expect(controller.errorBanner == nil)
+    }
+
     private func clip(_ file: AVAudioFile, from: Double, to: Double, at url: URL) throws -> URL {
         let rate = file.processingFormat.sampleRate
         file.framePosition = AVAudioFramePosition(from * rate)

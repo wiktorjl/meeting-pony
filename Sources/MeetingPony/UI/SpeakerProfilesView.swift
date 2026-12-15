@@ -8,15 +8,28 @@ struct SpeakerEditor: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
-    @State private var remember = false
+    // Naming someone is the clearest signal that they should be recognized next time.
+    @State private var remember = true
     @State private var error: String?
 
     private var library: SpeakerRecognition { controller.recognition }
     private var match: SpeakerMatch? { library.match(for: speaker.id) }
     private var hasSample: Bool { library.hasSample(for: speaker.id) }
+    private var pendingName: String? { library.pendingName(for: speaker.id) }
     private var cleaned: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canRemember: Bool {
+        library.loadError == nil && match == nil
+            && (hasSample || controller.canRememberLater(meetingID: meetingID, speakerID: speaker.id))
+    }
+    private var willRemember: Bool { remember && canRemember }
+    /// "Speaker 2" describes a slot in one recording, not a person.
+    private var isPlaceholderName: Bool {
+        cleaned.range(of: #"^speaker \d+$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
     private var canSave: Bool {
-        !cleaned.isEmpty && (remember ? hasSample : cleaned != speaker.label)
+        guard !cleaned.isEmpty else { return false }
+        if willRemember { return !isPlaceholderName && pendingName != cleaned }
+        return cleaned != speaker.label
     }
 
     var body: some View {
@@ -36,17 +49,17 @@ struct SpeakerEditor: View {
 
             if let loadError = library.loadError {
                 Text(loadError).font(.caption).foregroundStyle(.red)
-            } else if hasSample {
-                if match == nil {
+            } else if canRemember || hasSample {
+                if canRemember {
                     Toggle("Remember this voice", isOn: $remember)
-                    Text("Saves a voiceprint on this Mac for future meetings. Only save voices with permission.")
+                    Text(rememberCaption)
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("Editing the name changes this recording only.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if !remember, match?.kind != .confirmed, library.profiles.contains(where: { $0.id != match?.profileID }) {
+                if hasSample, match?.kind != .confirmed, library.profiles.contains(where: { $0.id != match?.profileID }) {
                     Menu(match == nil ? "Confirm as a saved speaker…" : "Confirm as another speaker…") {
                         ForEach(library.profiles.filter { $0.id != match?.profileID }) { profile in
                             Button(profile.name) { confirm(profile.id) }
@@ -56,9 +69,6 @@ struct SpeakerEditor: View {
                     .help("Apply the saved name and update its voiceprint with this speaker’s voice.")
                 }
             } else {
-                if controller.activeMeetingID == meetingID {
-                    Toggle("Remember this voice", isOn: .constant(false)).disabled(true)
-                }
                 Text(unavailableReason)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -72,17 +82,34 @@ struct SpeakerEditor: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(remember ? "Save & Remember" : "Save Name", action: save)
+                Button(willRemember ? "Save & Remember" : "Save Name", action: save)
                     .buttonStyle(.borderedProminent)
                     .disabled(!canSave)
             }
             .controlSize(.small)
         }
-        .onAppear { name = speaker.label }
+        .onAppear {
+            name = speaker.label
+            // Don't suggest "Speaker 2" as a profile name; start typing over it instead.
+            if isPlaceholderName { name = "" }
+        }
         .onChange(of: speaker.label) { old, updated in
             if name == old { name = updated }
         }
-        .onChange(of: match) { _, _ in remember = false }
+    }
+
+    private var rememberCaption: String {
+        if let pendingName, pendingName == cleaned {
+            return "Waiting for a few seconds of clear speech to save \(pendingName)’s voice."
+        }
+        if remember && isPlaceholderName {
+            return "Enter this person’s name to remember their voice."
+        }
+        let later = hasSample ? "" : " once Meeting Pony has heard a few seconds of clear speech"
+        if !cleaned.isEmpty, let existing = library.profile(named: cleaned) {
+            return "Adds this sample to \(existing.name)’s saved voice\(later)."
+        }
+        return "Saves a voiceprint on this Mac\(later), so this speaker is recognized in future meetings. Only save voices with permission."
     }
 
     private var unavailableReason: String {
@@ -139,7 +166,7 @@ struct SpeakerEditor: View {
     private func save() {
         guard canSave else { return }
         do {
-            try controller.saveSpeaker(meetingID: meetingID, speakerID: speaker.id, name: cleaned, remember: remember)
+            try controller.saveSpeaker(meetingID: meetingID, speakerID: speaker.id, name: cleaned, remember: willRemember)
             dismiss()
         } catch {
             self.error = error.localizedDescription

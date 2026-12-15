@@ -83,13 +83,18 @@ struct SpeakerRecognitionTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         var library = try enrolled()
         let first = try #require(library.profiles.first)
+        // Remembering under a saved name teaches that profile instead of duplicating it.
+        let again = UUID()
+        _ = library.observe(voice(0.94), speakerID: again, label: "Speaker 3")
+        try library.remember(speakerID: again, label: "Speaker 3", name: "sarah")
+        #expect(library.profiles.count == 1)
+        #expect(library.profiles.first?.confirmations == 2)
+        #expect(library.match(for: again) == SpeakerMatch(profileID: first.id, kind: .confirmed, originalLabel: "Speaker 3"))
         let id = UUID()
         _ = library.observe(voice(0.94), speakerID: id, label: "Speaker 2")
-        #expect(throws: SpeakerRecognition.ProfileError.duplicateName) {
-            try library.remember(speakerID: id, label: "Speaker 2", name: "sarah")
-        }
         try library.remember(speakerID: id, label: "Speaker 2", name: "Sam")
         let other = try #require(library.profiles.last)
+        #expect(throws: SpeakerRecognition.ProfileError.duplicateName) { try library.rename(other.id, to: "SARAH") }
         library.beginMeeting(UUID())
         let uncertain = library.observe(voice(1), speakerID: id, label: "Speaker 1")
         #expect(uncertain == nil)
@@ -99,11 +104,43 @@ struct SpeakerRecognitionTests {
         let stored = try store.load()
         #expect(stored.count == 1)
         #expect(stored.first?.name == "Sara")
-        #expect(stored.first?.confirmations == 2)
+        #expect(stored.first?.confirmations == 3)
         try library.forget(first.id)
         #expect(library.match(for: id) == nil)
         #expect(try store.load().isEmpty)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    @Test func rememberLater() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var library = try enrolled()
+        let id = UUID()
+        #expect(throws: SpeakerRecognition.ProfileError.noSample) {
+            try library.remember(speakerID: id, label: "Speaker 3", name: "Tom")
+        }
+        #expect(try !library.remember(speakerID: id, label: "Speaker 3", name: "Tom", waitForSample: true))
+        #expect(library.pendingName(for: id) == "Tom")
+        #expect(try library.rememberPending(id) == nil)
+        #expect(try store.load().count == 1)
+        // A pending name is a manual edit, so no automatic match replaces it.
+        #expect(library.observe(voice(0.2), speakerID: id, label: "Tom") == nil)
+        #expect(try library.rememberPending(id) == "Tom")
+        #expect(library.pendingName(for: id) == nil)
+        #expect(try store.load().map(\.name) == ["Sarah", "Tom"])
+        let tom = try #require(library.profile(named: "tom"))
+        #expect(library.match(for: id) == SpeakerMatch(profileID: tom.id, kind: .confirmed, originalLabel: "Speaker 3"))
+
+        let renamed = UUID()
+        try library.remember(speakerID: renamed, label: "Speaker 4", name: "Bo", waitForSample: true)
+        library.dismiss(renamed)
+        #expect(library.pendingName(for: renamed) == nil)
+        let silent = UUID()
+        try library.remember(speakerID: silent, label: "Speaker 5", name: "Ann", waitForSample: true)
+        #expect(library.endCapture() == ["Ann"])
+        #expect(library.endCapture().isEmpty)
+        _ = library.observe(voice(0.3), speakerID: silent, label: "Ann")
+        #expect(try library.rememberPending(silent) == nil)
+        #expect(library.profiles.count == 2)
     }
 
     @Test func malformedAndUnavailableStorage() throws {
