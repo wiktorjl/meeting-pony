@@ -72,6 +72,9 @@ struct SpeakerEditor: View {
                 Text(unavailableReason)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if controller.activeMeetingID != meetingID && !library.profiles.isEmpty {
+                    historyLink
+                }
             }
 
             if let error {
@@ -95,6 +98,34 @@ struct SpeakerEditor: View {
         }
         .onChange(of: speaker.label) { old, updated in
             if name == old { name = updated }
+        }
+    }
+
+    private var historyLink: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let id = speaker.profileLink?.profileID, let profile = library.profile(id) {
+                Text(speaker.profileLink == .nameOnly(id) ? "Name only · \(profile.name)" : "Linked to \(profile.name)")
+                    .font(.callout.weight(.medium))
+            }
+            Menu("Link to speaker history…") {
+                ForEach(library.profiles) { profile in
+                    Button(profile.name) {
+                        controller.linkSpeaker(meetingID: meetingID, speakerID: speaker.id, to: profile.id)
+                        dismiss()
+                    }
+                }
+                if speaker.profileLink?.profileID != nil {
+                    Divider()
+                    Button("Unlink from History") {
+                        controller.linkSpeaker(meetingID: meetingID, speakerID: speaker.id, to: nil)
+                        dismiss()
+                    }
+                }
+            }
+            .controlSize(.small)
+            Text("Links these lines without changing the transcript or the saved voiceprint.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -174,93 +205,62 @@ struct SpeakerEditor: View {
     }
 }
 
-struct SpeakerProfilesView: View {
+struct SpeakerProfileMenu: View {
     @ObservedObject var controller: MeetingController
-    @Environment(\.dismiss) private var dismiss
+    let profile: RememberedSpeaker
     @State private var renaming: RememberedSpeaker?
     @State private var name = ""
     @State private var removing: RememberedSpeaker?
     @State private var mergingInto: RememberedSpeaker?
     @State private var error: String?
 
-    private var profiles: [RememberedSpeaker] {
-        controller.recognition.profiles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label("Speaker Profiles", systemImage: "person.2.wave.2")
-                .font(.title2.weight(.semibold))
-            Text("Meeting Pony recognizes these voices on this Mac. Changes apply to future matches. Existing transcript names stay as they are.")
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if profiles.isEmpty {
-                ContentUnavailableView("No saved speakers", systemImage: "person.crop.circle.badge.plus",
-                    description: Text("Click a speaker’s name in your latest recording and select “Remember this voice.”"))
-            } else {
-                List(profiles) { profile in
-                    HStack(spacing: 12) {
-                        Text(SpeakerProfile.initials(for: profile.name))
-                            .font(.callout.weight(.semibold))
-                            .frame(width: 34, height: 34)
-                            .background(AppTheme.brandAccent.opacity(0.12), in: Circle())
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(profile.name).font(.body.weight(.medium)).lineLimit(1)
-                            Text(profile.confirmations == 1 ? "1 confirmed sample" : "\(profile.confirmations) confirmed samples")
-                                .font(.caption).foregroundStyle(.secondary)
+        Menu {
+            Text(profile.confirmations == 1 ? "1 confirmed sample" : "\(profile.confirmations) confirmed samples")
+            Label("Voiceprints stay on this Mac", systemImage: "lock")
+            Divider()
+            Button("Rename Profile…", systemImage: "pencil") {
+                name = profile.name
+                renaming = profile
+            }
+            if controller.recognition.profiles.count > 1 {
+                Menu("Merge Into", systemImage: "person.2") {
+                    ForEach(controller.recognition.profiles.filter { $0.id != profile.id }) { other in
+                        Button(other.name) {
+                            mergingInto = other
+                            removing = profile
                         }
-                        Spacer()
-                        Button("Rename…") {
-                            name = profile.name
-                            renaming = profile
-                        }
-                        Menu {
-                            if profiles.count > 1 {
-                                Menu("Merge Into") {
-                                    ForEach(profiles.filter { $0.id != profile.id }) { other in
-                                        Button(other.name) {
-                                            mergingInto = other
-                                            removing = profile
-                                        }
-                                    }
-                                }
-                            }
-                            Button("Forget Voice…", role: .destructive) {
-                                mergingInto = nil
-                                removing = profile
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                        .menuIndicator(.hidden)
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .accessibilityLabel("Manage \(profile.name)")
                     }
-                    .padding(.vertical, 5)
                 }
-                .listStyle(.bordered)
             }
-
-            if let message = error ?? controller.recognition.loadError {
-                Text(message).font(.callout).foregroundStyle(.red)
+            Divider()
+            Button("Forget Voice…", systemImage: "trash", role: .destructive) {
+                mergingInto = nil
+                removing = profile
             }
-            HStack {
-                Label("Voiceprints stay on this Mac. No audio is saved.", systemImage: "lock")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-            }
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.title3)
         }
-        .padding(22)
-        .frame(width: 480, height: 380)
+        .menuIndicator(.hidden)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .accessibilityLabel("Manage \(profile.name)")
+        .help("Rename, merge, or forget this speaker profile")
+        .alert("Couldn’t Update Profile", isPresented: Binding(
+            get: { error != nil }, set: { if !$0 { error = nil } }
+        )) {
+            Button("OK") {}
+        } message: {
+            Text(error ?? "")
+        }
         .alert("Rename Speaker Profile", isPresented: Binding(
             get: { renaming != nil }, set: { if !$0 { renaming = nil } }
         ), presenting: renaming) { profile in
             TextField("Speaker name", text: $name)
             Button("Rename") { perform { try controller.renameProfile(profile.id, to: name) } }
             Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Earlier recordings keep their original labels and stay in this speaker’s history.")
         }
         .alert(mergingInto == nil ? "Forget Voice?" : "Merge Speaker Profiles?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } }
@@ -273,9 +273,9 @@ struct SpeakerProfilesView: View {
             Button("Cancel", role: .cancel) {}
         } message: { profile in
             if let target = mergingInto {
-                Text("Combine both voiceprints under \(target.name) and remove \(profile.name)? This can’t be undone.")
+                Text("Combine both voiceprints and meeting histories under \(target.name) and remove \(profile.name)? This can’t be undone.")
             } else {
-                Text("Delete the saved voiceprint for \(profile.name) from this Mac? Existing transcripts will keep the name.")
+                Text("Delete the voiceprint for \(profile.name) and unlink their meeting history? The transcripts will keep their names and text.")
             }
         }
     }

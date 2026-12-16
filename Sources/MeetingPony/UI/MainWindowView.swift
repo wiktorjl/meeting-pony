@@ -7,7 +7,11 @@ struct MainWindowView: View {
 
     @State private var showSummary = true
     @State private var showCompactSummary = false
-    @State private var showSpeakerProfiles = false
+    @State private var showSpeakers = false
+    @State private var selectedProfileID: UUID?
+    @State private var speakerSearch = ""
+    @State private var historySearch = ""
+    @State private var transcriptTarget: UUID?
     @State private var searchText = ""
     @State private var selectedTag: String? = nil
     @State private var renamingMeetingID: UUID?
@@ -47,26 +51,63 @@ struct MainWindowView: View {
     }
 
     private var groupedSections: [MeetingDateSection] {
-        MeetingDateSection.group(filteredMeetings, activeID: controller.activeMeetingID)
+        MeetingDateSection.group(filteredMeetings, activeID: controller.activeMeetingID, paused: controller.phase.isPaused)
+    }
+
+    private var visibleProfiles: [RememberedSpeaker] {
+        let term = speakerSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return controller.recognition.profiles
+            .filter { term.isEmpty || $0.name.localizedStandardContains(term) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 1000
+            let history = showSpeakers ? controller.speakerHistory : nil
+            let profiles = showSpeakers ? visibleProfiles : []
+            let profile = profiles.first { $0.id == selectedProfileID } ?? profiles.first
             NavigationSplitView {
-                sidebar
-                    .navigationSplitViewColumnWidth(min: 228, ideal: 256, max: 340)
+                VStack(spacing: 0) {
+                    Picker("Library", selection: $showSpeakers) {
+                        Text("Recordings").tag(false)
+                        Text("Speakers").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    if let history {
+                        SpeakerDirectory(profiles: profiles, history: history, search: $speakerSearch,
+                                         selection: $selectedProfileID)
+                    } else {
+                        sidebar
+                    }
+                    sidebarFooter
+                }
+                .navigationSplitViewColumnWidth(min: 228, ideal: 256, max: 340)
             } detail: {
-                detail(compact: compact)
+                if let history {
+                    SpeakerHistoryView(controller: controller, profile: profile, history: history,
+                                       search: $historySearch, openTurn: openTurn)
+                        .navigationTitle("Speakers")
+                } else {
+                    detail(compact: compact)
+                }
             }
             .toolbar { toolbar(compact: compact) }
+            .onChange(of: profile?.id) { _, id in
+                guard let id, id != selectedProfileID else { return }
+                selectedProfileID = id
+            }
+            .onChange(of: selectedProfileID) { _, _ in historySearch = "" }
+            .onChange(of: controller.activeMeetingID) { _, id in
+                if id != nil { showSpeakers = false }
+            }
             .onChange(of: compact) { _, _ in showCompactSummary = false }
             .onChange(of: selectedMeeting?.id) { _, _ in showCompactSummary = false }
         }
         .frame(minWidth: 820, minHeight: 520)
-        .sheet(isPresented: $showSpeakerProfiles) {
-            SpeakerProfilesView(controller: controller)
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !controller.phase.isBusy { controller.refreshSources() }
         }
@@ -106,20 +147,26 @@ struct MainWindowView: View {
 
     // MARK: - Sidebar
 
+    private func openTurn(meetingID: UUID, segmentID: UUID) {
+        searchText = ""
+        selectedTag = nil
+        controller.selectedMeetingID = meetingID
+        transcriptTarget = segmentID
+        showSpeakers = false
+    }
+
+    private func browseSpeaker(_ id: UUID) {
+        speakerSearch = ""
+        historySearch = ""
+        selectedProfileID = id
+        showSpeakers = true
+    }
+
     private var sidebar: some View {
         VStack(spacing: 0) {
-            Text("Recordings")
-                .font(.system(size: 23, weight: .semibold, design: .serif))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 4)
-                .accessibilityAddTraits(.isHeader)
-
             if !controller.meetings.isEmpty {
                 SidebarSearchField(text: $searchText)
                     .padding(.horizontal, 12)
-                    .padding(.top, 8)
                     .padding(.bottom, 6)
 
                 if !controller.allTags.isEmpty {
@@ -156,6 +203,7 @@ struct MainWindowView: View {
                                 MeetingRow(
                                     meeting: meeting,
                                     isLive: isLiveRow,
+                                    isPaused: isLiveRow && controller.phase.isPaused,
                                     isSelected: meeting.id == controller.selectedMeetingID,
                                     onDelete: isLiveRow ? nil : { quickDelete(meeting) }
                                 )
@@ -187,8 +235,6 @@ struct MainWindowView: View {
                     }
                 }
             }
-
-            sidebarFooter
         }
     }
 
@@ -211,24 +257,12 @@ struct MainWindowView: View {
 
     private var sidebarFooter: some View {
         HStack(spacing: 8) {
-            Text(recordingCountLabel)
+            Text(showSpeakers ? speakerCountLabel : recordingCountLabel)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .monospacedDigit()
 
             Spacer()
-
-            Button {
-                showSpeakerProfiles = true
-            } label: {
-                Label("Speaker Profiles", systemImage: "person.2")
-                    .labelStyle(.iconOnly)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("Manage saved speaker profiles")
 
             Menu {
                 Button {
@@ -271,6 +305,11 @@ struct MainWindowView: View {
         return count == 1 ? "1 recording" : "\(count) recordings"
     }
 
+    private var speakerCountLabel: String {
+        let count = controller.recognition.profiles.count
+        return count == 1 ? "1 saved speaker" : "\(count) saved speakers"
+    }
+
     // MARK: - Detail
 
     @ViewBuilder
@@ -293,6 +332,8 @@ struct MainWindowView: View {
                         controller: controller,
                         meeting: meeting,
                         isLive: selectedIsLive,
+                        targetSegmentID: $transcriptTarget,
+                        onBrowseSpeaker: browseSpeaker,
                         searchQuery: searchText,
                         activeTagFilter: selectedTag,
                         onSelectTag: { tag in
@@ -357,8 +398,16 @@ struct MainWindowView: View {
     private func toolbar(compact: Bool) -> some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             switch controller.phase {
-            case .recording:
-                RecordingStatusPill(meters: controller.meters)
+            case .recording, .paused:
+                let paused = controller.phase.isPaused
+                RecordingStatusPill(meters: controller.meters, paused: paused)
+                Button {
+                    controller.togglePause()
+                } label: {
+                    Label(paused ? "Resume" : "Pause", systemImage: paused ? "play.fill" : "pause.fill")
+                        .labelStyle(.titleAndIcon)
+                }
+                .help(paused ? "Resume recording (⇧⌘P)" : "Pause recording (⇧⌘P)")
                 Button {
                     controller.stopRecording()
                 } label: {
@@ -409,7 +458,7 @@ struct MainWindowView: View {
                 .help("Start transcribing \(controller.selectedSource.name) (⌘R)")
             }
 
-            if let meeting = selectedMeeting {
+            if !showSpeakers, let meeting = selectedMeeting {
                 Menu {
                     Button {
                         controller.copyMarkdownToClipboard(meeting: meeting)
@@ -476,6 +525,8 @@ struct MainWindowView: View {
                     }
                 }
             }
+            Divider()
+            ZoomRecordingControls(controller: controller)
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: controller.selectedSource.iconName)
@@ -488,7 +539,7 @@ struct MainWindowView: View {
                 }
             }
         }
-        .help("Choose audio source and microphone options")
+        .help("Choose audio source, microphone options, or automatic Zoom recording")
     }
 
     private func compactSourceName(_ source: AudioCaptureSource) -> String {
@@ -592,8 +643,9 @@ struct MainWindowView: View {
 
 // MARK: - Sidebar Search Field
 
-private struct SidebarSearchField: View {
+struct SidebarSearchField: View {
     @Binding var text: String
+    var prompt = "Search recordings"
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -602,7 +654,7 @@ private struct SidebarSearchField: View {
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.tertiary)
 
-            TextField("Search recordings", text: $text)
+            TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
                 .font(.callout)
 
@@ -687,6 +739,7 @@ private struct SidebarTagFilterBar: View {
 private struct MeetingRow: View {
     let meeting: MeetingRecord
     let isLive: Bool
+    let isPaused: Bool
     let isSelected: Bool
     var onDelete: (() -> Void)? = nil
 
@@ -704,7 +757,9 @@ private struct MeetingRow: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
-                    if isLive { PulsingRecordingDot(size: 5) }
+                    if isPaused {
+                        Image(systemName: "pause.fill").font(.caption2).foregroundStyle(.orange)
+                    } else if isLive { PulsingRecordingDot(size: 5) }
                     Text(meeting.title)
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
@@ -771,6 +826,7 @@ private struct MeetingRow: View {
         } else {
             timeStr = meeting.createdAt.formatted(.dateTime.month(.abbreviated).day())
         }
+        if isPaused { return "Paused · \(meeting.formattedDuration)" }
         if isLive {
             return "Transcribing…"
         }
@@ -786,19 +842,19 @@ private struct MeetingRow: View {
 /// Observes only `LiveMeters`, so 20 Hz updates re-render just this compact pill.
 private struct RecordingStatusPill: View {
     @ObservedObject var meters: LiveMeters
+    let paused: Bool
+    private var tint: Color { paused ? .orange : AppTheme.recordingRed }
 
     var body: some View {
         HStack(spacing: 7) {
-            PulsingRecordingDot(size: 6.5)
-
-            LiveWaveformBars(
-                meters: meters,
-                barCount: 5,
-                maxHeight: 13,
-                barWidth: 2,
-                spacing: 1.8,
-                tint: AppTheme.recordingRed
-            )
+            if paused {
+                Text("Paused").font(.caption.weight(.semibold))
+            } else {
+                PulsingRecordingDot(size: 6.5)
+                LiveWaveformBars(
+                    meters: meters, barCount: 5, maxHeight: 13, barWidth: 2, spacing: 1.8, tint: tint
+                )
+            }
 
             Text(Self.format(meters.elapsedSeconds))
                 .font(.callout.weight(.medium).monospacedDigit())
@@ -807,13 +863,13 @@ private struct RecordingStatusPill: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 3)
-        .background(AppTheme.recordingRed.opacity(0.10), in: Capsule())
+        .background(tint.opacity(0.10), in: Capsule())
         .overlay(
             Capsule()
-                .strokeBorder(AppTheme.recordingRed.opacity(0.24), lineWidth: 1)
+                .strokeBorder(tint.opacity(0.24), lineWidth: 1)
         )
         .fixedSize()
-        .help("Live recording in progress")
+        .help(paused ? "Recording paused" : "Live recording in progress")
     }
 
     static func format(_ seconds: TimeInterval) -> String {

@@ -11,6 +11,8 @@ final class MicrophoneCapture: NSObject, @unchecked Sendable {
     private let captureQueue = DispatchQueue(label: "com.meetingpony.mic.capture", qos: .userInitiated)
     private let resampler = StreamingAudioResampler()
     private let lock = NSLock()
+    // A pending device-change recovery must never restart the mic after Pause or Stop.
+    private let lifecycleLock = NSRecursiveLock()
     private var isRunning = false
     private var configObserver: NSObjectProtocol?
     private var activeCallback: (@Sendable (AVAudioPCMBuffer, Float) -> Void)?
@@ -38,6 +40,8 @@ final class MicrophoneCapture: NSObject, @unchecked Sendable {
     }
 
     func start(onBuffer: @escaping @Sendable (AVAudioPCMBuffer, Float) -> Void) throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         stop()
 
         lock.lock()
@@ -83,6 +87,8 @@ final class MicrophoneCapture: NSObject, @unchecked Sendable {
     }
 
     func stop() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         lock.lock()
         isRunning = false
         activeCallback = nil
@@ -183,6 +189,8 @@ final class MicrophoneCapture: NSObject, @unchecked Sendable {
         // Auto-recover with a fresh AVAudioEngine after Core Audio device/aggregate reconfiguration
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self else { return }
+            self.lifecycleLock.lock()
+            defer { self.lifecycleLock.unlock() }
             self.lock.lock()
             let stillRunning = self.isRunning && self.captureSession == nil
             self.lock.unlock()

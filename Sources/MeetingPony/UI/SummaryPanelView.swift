@@ -71,7 +71,11 @@ struct SummaryPanelView: View {
                     .font(.system(size: 23, weight: .semibold, design: .serif))
                     .accessibilityAddTraits(.isHeader)
 
-                if isLive {
+                if isLive && controller.phase.isPaused {
+                    Label("Paused", systemImage: "pause.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                } else if isLive {
                     HStack(spacing: 4) {
                         PulsingRecordingDot(size: 4.5)
                         Text("Live")
@@ -135,7 +139,7 @@ struct SummaryPanelView: View {
                     qaJob: qaJob,
                     liveCaptions: liveCaptions,
                     meeting: meeting,
-                    isLive: isLive,
+                    isLive: isLive && !controller.phase.isPaused,
                     unavailableReason: unavailableReason,
                     onToast: onToast
                 )

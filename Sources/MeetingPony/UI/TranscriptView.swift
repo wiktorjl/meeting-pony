@@ -6,16 +6,20 @@ struct TranscriptView: View {
     let meeting: MeetingRecord
     /// True while this meeting is the one being recorded.
     let isLive: Bool
+    @Binding var targetSegmentID: UUID?
+    let onBrowseSpeaker: (UUID) -> Void
     var searchQuery: String = ""
     var activeTagFilter: String? = nil
     var onSelectTag: (String) -> Void = { _ in }
     var onToast: (String, String) -> Void = { _, _ in }
 
     @State private var editingSpeaker: SpeakerProfile?
+    @State private var editingSegmentID: UUID?
     @State private var filteredSpeakerID: UUID?
     /// Auto-follow the live edge unless the user scrolls up to review earlier text.
     @State private var followLive = true
     @State private var userIsScrolling = false
+    private var paused: Bool { isLive && controller.phase.isPaused }
 
     private var displayedSegments: [TranscriptSegment] {
         guard let filteredSpeakerID else { return meeting.segments }
@@ -61,15 +65,20 @@ struct TranscriptView: View {
                         EmptyTranscriptCard()
                             .padding(.top, 4)
                     } else {
-                        let liveTail = (isLive && filteredSpeakerID == nil) ? meeting.segments.last : nil
+                        let liveTail = (isLive && !paused && filteredSpeakerID == nil) ? meeting.segments.last : nil
                         ForEach(displayedSegments) { segment in
                             TranscriptRow(
+                                controller: controller,
+                                meetingID: meeting.id,
                                 segment: segment,
                                 speaker: meeting.speaker(for: segment.speakerId),
                                 allSpeakers: meeting.speakers,
                                 suggestion: suggestedName(for: segment.speakerId),
+                                isTarget: targetSegmentID == segment.id,
+                                onBrowseSpeaker: onBrowseSpeaker,
                                 liveTail: segment.id == liveTail?.id ? controller.liveCaptions : nil,
                                 searchQuery: searchQuery,
+                                editingSegmentID: $editingSegmentID,
                                 onRename: { editingSpeaker = $0 },
                                 onReassign: { newID in
                                     controller.reassignSegment(
@@ -89,7 +98,7 @@ struct TranscriptView: View {
                             .padding(.bottom, 6)
                         }
 
-                        if isLive && filteredSpeakerID == nil {
+                        if isLive && !paused && filteredSpeakerID == nil {
                             LiveCaptionsSection(
                                 captions: controller.liveCaptions,
                                 meters: controller.meters,
@@ -110,6 +119,17 @@ struct TranscriptView: View {
                 .padding(.top, 24)
                 .padding(.bottom, 20)
                 .frame(maxWidth: .infinity)
+            }
+            .task(id: targetSegmentID) {
+                guard let target = targetSegmentID else { return }
+                defer { if targetSegmentID == target { targetSegmentID = nil } }
+                guard meeting.segments.contains(where: { $0.id == target }) else { return }
+                filteredSpeakerID = nil
+                if isLive { followLive = false }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: 0.25))
+                try? await Task.sleep(for: .seconds(3))
             }
             .onScrollPhaseChange { _, phase in
                 userIsScrolling = phase == .interacting || phase == .tracking || phase == .decelerating
@@ -148,7 +168,7 @@ struct TranscriptView: View {
                 scrollToBottomIfFollowing(proxy)
             }
             .overlay(alignment: .bottom) {
-                if isLive && !followLive {
+                if isLive && !paused && !followLive && editingSegmentID == nil {
                     Button {
                         followLive = true
                         withAnimation(.easeOut(duration: 0.22)) {
@@ -189,7 +209,7 @@ struct TranscriptView: View {
     }
 
     private func scrollToBottomIfFollowing(_ proxy: ScrollViewProxy) {
-        guard isLive && followLive && !userIsScrolling else { return }
+        guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil else { return }
         proxy.scrollTo(Self.bottomID, anchor: .bottom)
     }
 
@@ -331,7 +351,11 @@ private struct MeetingDocumentHeader: View {
     @ViewBuilder
     private var recordingDetails: some View {
         Text(meeting.createdAt.formatted(date: .abbreviated, time: .shortened))
-        if isLive {
+        if isLive && controller.phase.isPaused {
+            Label("Recording paused", systemImage: "pause.circle")
+        } else if isLive && controller.isAutomaticZoomRecording {
+            Label("Recording Zoom automatically", systemImage: "record.circle")
+        } else if isLive {
             Label("Recording live", systemImage: "record.circle")
         } else if meeting.durationSeconds > 0 {
             Label(meeting.formattedDuration, systemImage: "clock")
@@ -752,13 +776,18 @@ private struct SpeakerHeader: View {
 }
 
 private struct TranscriptRow: View {
+    let controller: MeetingController
+    let meetingID: UUID
     let segment: TranscriptSegment
     let speaker: SpeakerProfile?
     let allSpeakers: [SpeakerProfile]
     let suggestion: String?
+    let isTarget: Bool
+    let onBrowseSpeaker: (UUID) -> Void
     /// Set on the newest line while recording, so the same speaker's live words show inline.
     var liveTail: LiveCaptions? = nil
     var searchQuery: String = ""
+    @Binding var editingSegmentID: UUID?
     let onRename: (SpeakerProfile) -> Void
     let onReassign: (UUID) -> Void
     let onCopy: () -> Void
@@ -776,6 +805,11 @@ private struct TranscriptRow: View {
                 HStack(spacing: 8) {
                     Menu {
                         if let speaker {
+                            if let profileID = speaker.profileLink?.profileID {
+                                Button("View Across Meetings", systemImage: "person.text.rectangle") {
+                                    onBrowseSpeaker(profileID)
+                                }
+                            }
                             Button {
                                 onRename(speaker)
                             } label: {
@@ -813,7 +847,7 @@ private struct TranscriptRow: View {
 
                     Spacer()
 
-                    if isHovered {
+                    if isHovered && editingSegmentID != segment.id {
                         Button(action: onCopy) {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 11))
@@ -827,31 +861,17 @@ private struct TranscriptRow: View {
                     }
                 }
 
-                Group {
-                    if let liveTail {
-                        LiveTailText(
-                            committed: segment.text,
-                            captions: liveTail,
-                            speakerId: segment.speakerId,
-                            source: segment.source,
-                            accentColor: speakerColor
-                        )
-                    } else {
-                        Text(highlightedText(segment.text, query: searchQuery))
-                    }
-                }
-                .font(.system(size: 14.5))
-                .lineSpacing(4.5)
-                .foregroundStyle(.primary.opacity(0.92))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+                EditableTranscriptText(controller: controller, meetingID: meetingID, segment: segment,
+                                       query: searchQuery, editingSegmentID: $editingSegmentID,
+                                       liveTail: liveTail, accentColor: speakerColor)
+                    .foregroundStyle(.primary.opacity(0.92))
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isHovered ? AppTheme.hoverFill(colorScheme) : .clear)
+                .fill(isTarget ? speakerColor.opacity(0.16) : (isHovered ? AppTheme.hoverFill(colorScheme) : .clear))
         )
         .padding(.horizontal, -12)
         .onHover { hovering in
@@ -860,44 +880,9 @@ private struct TranscriptRow: View {
             }
         }
     }
-
-    private func highlightedText(_ source: String, query: String) -> AttributedString {
-        var attributed = AttributedString(source)
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return attributed }
-
-        var searchStart = attributed.startIndex
-        while searchStart < attributed.endIndex,
-              let range = attributed[searchStart...].range(of: trimmed, options: .caseInsensitive) {
-            attributed[range].backgroundColor = Color.yellow.opacity(colorScheme == .dark ? 0.30 : 0.38)
-            attributed[range].foregroundColor = .primary
-            searchStart = range.upperBound
-        }
-        return attributed
-    }
 }
 
-// MARK: - Live Tail & Captions
-
-/// The newest line's committed text plus, while the same person keeps talking, their live words in soft gray.
-private struct LiveTailText: View {
-    let committed: String
-    @ObservedObject var captions: LiveCaptions
-    let speakerId: UUID
-    let source: AudioChannelSource
-    let accentColor: Color
-
-    var body: some View {
-        let live = captions.items.first { $0.speakerId == speakerId && $0.source == source }?.text ?? ""
-        if live.isEmpty {
-            Text(committed)
-        } else {
-            let liveSegment = Text(" " + live).foregroundStyle(.secondary)
-            let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(accentColor.opacity(0.6))
-            Text("\(committed)\(liveSegment)\(dotSegment)")
-        }
-    }
-}
+// MARK: - Live Captions
 
 /// Observes only `LiveCaptions`, so per-word updates re-render just the in-progress lines.
 private struct LiveCaptionsSection: View {

@@ -40,9 +40,16 @@ struct VoicePipelineTests {
         #expect(second.recognition.hasSample(for: unknown))
         #expect(second.recognition.match(for: unknown) == nil)
         #expect(second.recognition.profiles.allSatisfy { $0.confirmations == 1 })
+        store.flushNow()
+        let profile = try #require(second.recognition.match(for: newSamantha)?.profileID)
+        let savedHistory = SpeakerHistory(meetings: store.loadAll())
+        #expect(Set(savedHistory.recordings(for: profile).map(\.id)) == [enrollment.id, recording.id])
+        #expect(savedHistory.recordings(for: profile).flatMap(\.turns).allSatisfy {
+            $0.speakerId == samantha || $0.speakerId == newSamantha
+        })
         second.rejectSpeakerMatch(meetingID: recording.id, speakerID: newDaniel)
         #expect(second.selectedMeeting?.speaker(for: newDaniel)?.label != "Daniel")
-        let profile = try #require(second.recognition.match(for: newSamantha)?.profileID)
+        #expect(second.selectedMeeting?.speaker(for: newDaniel)?.profileLink == .unlinked)
         try second.confirmSpeaker(meetingID: recording.id, speakerID: newSamantha, profileID: profile)
         #expect(second.recognition.profile(profile)?.confirmations == 2)
         try second.forgetProfile(profile)
@@ -64,7 +71,15 @@ struct VoicePipelineTests {
     func remembersSpeakerNamedBeforeSample() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let controller = MeetingController(store: MeetingStore(directoryURL: directory))
+        let store = MeetingStore(directoryURL: directory)
+        var oldSpeaker = SpeakerProfile(label: "Samantha", colorHex: SpeakerProfile.palette[0])
+        oldSpeaker.profileLink = nil
+        let old = MeetingRecord(speakers: [oldSpeaker], segments: [
+            TranscriptSegment(speakerId: oldSpeaker.id, text: "From last week", startTime: 0, endTime: 2)
+        ])
+        store.save(old)
+        store.flushNow()
+        let controller = MeetingController(store: store)
         controller.playDemoAudioOutLoud = false
         controller.demoSpeed = 1
         controller.startLiveDemoCall()
@@ -88,6 +103,10 @@ struct VoicePipelineTests {
         while controller.phase.isBusy { try await Task.sleep(for: .milliseconds(100)) }
         #expect(controller.recognition.profiles.map(\.name) == ["Samantha"])
         #expect(controller.recognition.match(for: first.id)?.kind == .confirmed)
+        let profileID = try #require(controller.recognition.profiles.first?.id)
+        #expect(controller.selectedMeeting?.speaker(for: first.id)?.profileLink == .linked(profileID))
+        let previous = controller.speakerHistory.recordings(for: profileID).first { $0.id == old.id }
+        #expect(previous?.nameOnlySpeakers.first?.id == oldSpeaker.id)
         #expect(controller.errorBanner == nil)
     }
 

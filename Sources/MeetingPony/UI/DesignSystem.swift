@@ -250,7 +250,7 @@ struct MeetingDateSection: Identifiable {
     let title: String
     let meetings: [MeetingRecord]
 
-    static func group(_ meetings: [MeetingRecord], activeID: UUID?) -> [MeetingDateSection] {
+    static func group(_ meetings: [MeetingRecord], activeID: UUID?, paused: Bool = false) -> [MeetingDateSection] {
         let calendar = Calendar.current
         let now = Date()
 
@@ -263,7 +263,7 @@ struct MeetingDateSection: Identifiable {
 
             if meeting.id == activeID {
                 key = "0-live"
-                title = "Recording Now"
+                title = paused ? "Paused" : "Recording Now"
             } else if calendar.isDateInToday(meeting.createdAt) {
                 key = "1-today"
                 title = "Today"

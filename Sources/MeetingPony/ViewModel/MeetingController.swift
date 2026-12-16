@@ -15,12 +15,20 @@ enum RecordingPhase: Equatable {
     case idle
     case starting
     case recording(SessionMode)
+    case paused(SessionMode)
     case finalizing
 
     var isRecording: Bool {
         if case .recording = self { return true }
         return false
     }
+
+    var isPaused: Bool {
+        if case .paused = self { return true }
+        return false
+    }
+
+    var canStop: Bool { isRecording || isPaused }
 
     var isBusy: Bool {
         self != .idle
@@ -38,12 +46,25 @@ enum MicSpeakerMode: String, CaseIterable, Identifiable {
 final class MeetingController: ObservableObject {
     // MARK: - Published State
 
-    @Published var meetings: [MeetingRecord] = []
+    @Published var meetings: [MeetingRecord] = [] {
+        didSet { cachedSpeakerHistory = nil }
+    }
     @Published var selectedMeetingID: UUID?
     @Published var availableSources: [AudioCaptureSource] = [.allSystemAudio, .microphoneOnly]
     @Published var selectedSource: AudioCaptureSource = .allSystemAudio
     @Published var captureMicrophone: Bool = true
     @Published var micSpeakerMode: MicSpeakerMode = .recognizeMultiple
+    @Published var autoRecordZoom: Bool {
+        didSet {
+            guard autoRecordZoom != oldValue else { return }
+            zoomDefaults?.set(autoRecordZoom, forKey: "autoRecordZoom")
+            updateZoomMonitoring()
+        }
+    }
+    @Published var includeMicInZoomRecordings: Bool {
+        didSet { zoomDefaults?.set(includeMicInZoomRecordings, forKey: "includeMicInZoomRecordings") }
+    }
+    @Published private(set) var isAutomaticZoomRecording = false
     @Published var playDemoAudioOutLoud: Bool = true
     @Published var demoSpeed: Double = 1.0
 
@@ -75,9 +96,14 @@ final class MeetingController: ObservableObject {
     /// Mic attribution runs separately so waiting on one channel's speaker model never delays the other.
     private let micDiarizationQueue = DispatchQueue(label: "com.meetingpony.diarization.mic", qos: .userInitiated)
 
-    private let systemTap = CoreAudioProcessTap()
+    private let systemTap: any SystemAudioTapping
     private let micCapture = MicrophoneCapture()
     private let fileStreamer = AudioFileStreamer()
+    private var activeSource: AudioCaptureSource?
+    private var startTask: Task<Void, Never>?
+    private let zoomDefaults: UserDefaults?
+    private let zoomChanges: () -> AsyncStream<ZoomCallDetector.Change>
+    private var zoomMonitor: Task<Void, Never>?
 
     private var remoteTranscriber: LiveTranscriber?
     private var localTranscriber: LiveTranscriber?
@@ -89,8 +115,15 @@ final class MeetingController: ObservableObject {
     private var lastRemoteSpeakerPredictAt: TimeInterval = 0
     private var lastMicSpeakerPredictAt: TimeInterval = 0
 
-    init(store: MeetingStore = MeetingStore()) {
+    init(store: MeetingStore = MeetingStore(), zoomDefaults: UserDefaults? = nil,
+         systemTap: any SystemAudioTapping = CoreAudioProcessTap(),
+         zoomChanges: @escaping () -> AsyncStream<ZoomCallDetector.Change> = ZoomCallDetector.changes) {
         self.store = store
+        self.systemTap = systemTap
+        self.zoomChanges = zoomChanges
+        self.zoomDefaults = zoomDefaults
+        autoRecordZoom = zoomDefaults?.bool(forKey: "autoRecordZoom") ?? false
+        includeMicInZoomRecordings = zoomDefaults?.bool(forKey: "includeMicInZoomRecordings") ?? false
         recognition = SpeakerRecognition(store: store.voiceProfileStore)
         errorBanner = recognition.loadError
         PerfLog.shared.startMainThreadHeartbeat()
@@ -101,18 +134,32 @@ final class MeetingController: ObservableObject {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
             storeRef.flushNow()
         }
+        let profiles = recognition.profiles
         meetings = store.loadAll().map { record in
             var m = record
             m.coalesceSpeakerTurns()
+            m.resolveLegacySpeakers(profiles: profiles)
             return m
         }
         selectedMeetingID = meetings.first?.id
         refreshSources()
+        updateZoomMonitoring()
     }
+
+    deinit { zoomMonitor?.cancel() }
 
     var selectedMeeting: MeetingRecord? {
         guard let id = selectedMeetingID else { return nil }
         return meetings.first { $0.id == id }
+    }
+
+    // Index only when browsing, and reuse it while typing or switching speakers.
+    private var cachedSpeakerHistory: SpeakerHistory?
+    var speakerHistory: SpeakerHistory {
+        if let cachedSpeakerHistory { return cachedSpeakerHistory }
+        let history = SpeakerHistory(meetings: meetings)
+        cachedSpeakerHistory = history
+        return history
     }
 
     // MARK: - Sources & Navigation
@@ -165,6 +212,44 @@ final class MeetingController: ObservableObject {
         return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
+    // MARK: - Zoom auto-recording
+
+    private func updateZoomMonitoring() {
+        zoomMonitor?.cancel()
+        zoomMonitor = nil
+        guard autoRecordZoom else {
+            stopAutomaticZoomRecording()
+            return
+        }
+        let changes = zoomChanges()
+        zoomMonitor = Task { [weak self] in
+            for await change in changes {
+                guard !Task.isCancelled else { return }
+                self?.zoomCallChanged(change)
+            }
+        }
+    }
+
+    private func zoomCallChanged(_ change: ZoomCallDetector.Change) {
+        switch change {
+        case .began:
+            guard phase == .idle else { return }
+            startLiveConferenceCall(source: .zoom, includeMic: includeMicInZoomRecordings, automatic: true)
+        case .ended:
+            stopAutomaticZoomRecording()
+        }
+    }
+
+    private func stopAutomaticZoomRecording() {
+        guard isAutomaticZoomRecording else { return }
+        if phase == .starting {
+            startTask?.cancel()
+            stopLiveInputs()
+        } else {
+            stopRecording()
+        }
+    }
+
     // MARK: - Live Conference Call Capture
 
     private func beginSpeakerSession(_ id: UUID) {
@@ -180,15 +265,23 @@ final class MeetingController: ObservableObject {
     }
 
     func startLiveConferenceCall() {
+        startLiveConferenceCall(source: selectedSource, includeMic: captureMicrophone, automatic: false)
+    }
+
+    private func startLiveConferenceCall(source: AudioCaptureSource, includeMic: Bool, automatic: Bool) {
         guard phase == .idle else { return }
         errorBanner = nil
         phase = .starting
+        activeSource = source
+        isAutomaticZoomRecording = automatic
 
-        Task {
+        startTask = Task {
+            defer { startTask = nil }
             do {
+                try Task.checkCancellation()
                 let record = MeetingRecord(
-                    title: Self.shortTimestamp(),
-                    sourceName: selectedSource.name
+                    title: (automatic ? "Zoom · " : "") + Self.shortTimestamp(),
+                    sourceName: source.name
                 )
                 meetings.insert(record, at: 0)
                 selectedMeetingID = record.id
@@ -196,6 +289,7 @@ final class MeetingController: ObservableObject {
                 store.save(record)
 
                 await prepareSpeakerModel()
+                try Task.checkCancellation()
                 beginSpeakerSession(record.id)
                 // Room / external-speaker mic acoustics are slightly softer than digital loopback
                 micDiarizer.similarityThreshold = 0.855
@@ -205,7 +299,7 @@ final class MeetingController: ObservableObject {
                 meters.demoProgress = nil
 
                 // Start remote call tap unless user chose Microphone-Only (Room / External Speakers)
-                if !selectedSource.isMicrophoneOnly {
+                if !source.isMicrophoneOnly {
                     let rTranscriber = LiveTranscriber()
                     self.remoteTranscriber = rTranscriber
                     try await rTranscriber.start(
@@ -221,22 +315,14 @@ final class MeetingController: ObservableObject {
                         }
                     )
 
-                    let activeDiarizer = self.diarizer
-                    let remoteMeter = meters.remoteAccumulator
-                    let remoteActivity = self.remoteVoiceActivity
-                    remoteActivity.reset()
-                    try systemTap.start(source: selectedSource) { buffer, level in
-                        remoteMeter.push(level)
-                        if level > 0.28 { remoteActivity.markActive(at: ProcessInfo.processInfo.systemUptime) }
-                        rTranscriber.appendBuffer(buffer)
-                        activeDiarizer.appendAudio(buffer)
-                    }
-                    isRemoteTapActive = true
+                    try Task.checkCancellation()
+                    try startRemoteTap(source: source, transcriber: rTranscriber)
                 }
 
                 // Start Microphone capture (always on in Mic-Only mode, or when Mic toggle is enabled)
-                if selectedSource.isMicrophoneOnly || captureMicrophone {
+                if source.isMicrophoneOnly || includeMic {
                     let granted = await MicrophoneCapture.requestPermission()
+                    try Task.checkCancellation()
                     if granted {
                         let lTranscriber = LiveTranscriber()
                         self.localTranscriber = lTranscriber
@@ -253,37 +339,32 @@ final class MeetingController: ObservableObject {
                                 }
                             }
                         )
-                        let activeMicDiarizer = self.micDiarizer
-                        let micMeter = meters.micAccumulator
+                        try Task.checkCancellation()
                         do {
-                            try micCapture.start { buffer, level in
-                                micMeter.push(level)
-                                lTranscriber.appendBuffer(buffer)
-                                activeMicDiarizer.appendAudio(buffer)
-                            }
-                            isMicCaptureActive = true
+                            try startMicrophone(transcriber: lTranscriber)
                         } catch {
                             await lTranscriber.stopAndFinalize()
                             self.localTranscriber = nil
-                            if selectedSource.isMicrophoneOnly {
+                            if source.isMicrophoneOnly {
                                 throw error
                             } else {
-                                errorBanner = "Microphone couldn't start (\(error.localizedDescription)); transcribing \(selectedSource.name) only."
+                                errorBanner = "Microphone couldn't start (\(error.localizedDescription)); transcribing \(source.name) only."
                             }
                         }
-                    } else if selectedSource.isMicrophoneOnly {
+                    } else if source.isMicrophoneOnly {
                         throw NSError(
                             domain: "MicrophoneCapture",
                             code: -3,
                             userInfo: [NSLocalizedDescriptionKey: "Microphone permission is required for Room / External Speakers mode. Grant access in System Settings → Privacy & Security → Microphone."]
                         )
                     } else {
-                        errorBanner = "Microphone access wasn't granted, so only \(selectedSource.name) is being transcribed."
+                        errorBanner = "Microphone access wasn't granted, so only \(source.name) is being transcribed."
                     }
                 }
 
+                try Task.checkCancellation()
                 meters.start(wallClock: true)
-                phase = .recording(.liveCall(sourceName: selectedSource.name))
+                phase = .recording(.liveCall(sourceName: source.name))
             } catch {
                 await cleanupCaptureHardware()
                 if let failedID = activeMeetingID,
@@ -294,10 +375,34 @@ final class MeetingController: ObservableObject {
                     selectedMeetingID = meetings.first?.id
                 }
                 activeMeetingID = nil
+                activeSource = nil
+                isAutomaticZoomRecording = false
                 phase = .idle
-                errorBanner = error.localizedDescription
+                if !Task.isCancelled { errorBanner = error.localizedDescription }
             }
         }
+    }
+
+    private func startRemoteTap(source: AudioCaptureSource, transcriber: LiveTranscriber) throws {
+        let remoteMeter = meters.remoteAccumulator
+        remoteVoiceActivity.reset()
+        try systemTap.start(source: source) { [diarizer, remoteVoiceActivity] buffer, level in
+            remoteMeter.push(level)
+            if level > 0.28 { remoteVoiceActivity.markActive(at: ProcessInfo.processInfo.systemUptime) }
+            transcriber.appendBuffer(buffer)
+            diarizer.appendAudio(buffer)
+        }
+        isRemoteTapActive = true
+    }
+
+    private func startMicrophone(transcriber: LiveTranscriber) throws {
+        let micMeter = meters.micAccumulator
+        try micCapture.start { [micDiarizer] buffer, level in
+            micMeter.push(level)
+            transcriber.appendBuffer(buffer)
+            micDiarizer.appendAudio(buffer)
+        }
+        isMicCaptureActive = true
     }
 
     // MARK: - Live Demo Conference Call (Real Multi-Speaker Audio Pipeline)
@@ -382,7 +487,7 @@ final class MeetingController: ObservableObject {
                     }
                 )
 
-                meters.start(wallClock: speedMultiplier == 1.0)
+                meters.start(wallClock: false)
                 isRemoteTapActive = true
                 isMicCaptureActive = false
                 phase = .recording(mode)
@@ -400,15 +505,14 @@ final class MeetingController: ObservableObject {
                     },
                     onProgress: { [weak self] elapsed, total in
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.activeMeetingID == record.id, self.phase.isRecording else { return }
                             self.meters.demoProgress = total > 0 ? min(1.0, elapsed / total) : 0
-                            if speedMultiplier != 1.0 {
-                                self.meters.elapsedSeconds = elapsed
-                            }
+                            self.meters.elapsedSeconds = elapsed
                         }
                     },
                     onFinished: { [weak self] in
                         Task { @MainActor [weak self] in
+                            guard self?.activeMeetingID == record.id else { return }
                             self?.stopRecording()
                         }
                     }
@@ -422,10 +526,71 @@ final class MeetingController: ObservableObject {
         }
     }
 
-    // MARK: - Stop
+    // MARK: - Pause, resume and stop
+
+    func togglePause() {
+        if phase.isPaused { resumeRecording() } else { pauseRecording() }
+    }
+
+    func pauseRecording() {
+        guard case let .recording(mode) = phase else { return }
+        phase = .paused(mode)
+        meters.stop()
+        switch mode {
+        case .liveCall:
+            stopLiveInputs()
+            remoteTranscriber?.pause()
+            localTranscriber?.pause()
+            liveCaptions.items = []
+        case .liveDemo, .audioImport:
+            fileStreamer.pause()
+            isRemoteTapActive = false
+        }
+        if let m = meetings.firstIndex(where: { $0.id == activeMeetingID }) {
+            meetings[m].durationSeconds = max(meetings[m].durationSeconds, elapsedSeconds)
+            store.save(meetings[m])
+        }
+    }
+
+    func resumeRecording() {
+        guard case let .paused(mode) = phase else { return }
+        switch mode {
+        case .liveCall:
+            guard let source = activeSource else { return }
+            // Keep the analyzers and speaker clusters. Their timelines only
+            // advance when buffers arrive, so the paused interval is omitted.
+            do {
+                if let remoteTranscriber {
+                    remoteTranscriber.resume()
+                    try startRemoteTap(source: source, transcriber: remoteTranscriber)
+                }
+                if let localTranscriber {
+                    localTranscriber.resume()
+                    try startMicrophone(transcriber: localTranscriber)
+                }
+                errorBanner = nil
+            } catch {
+                stopLiveInputs()
+                errorBanner = "Couldn’t resume. Recording is still paused. \(error.localizedDescription)"
+                return
+            }
+        case .liveDemo, .audioImport:
+            fileStreamer.resume()
+            isRemoteTapActive = true
+        }
+        meters.resume()
+        phase = .recording(mode)
+    }
+
+    private func stopLiveInputs() {
+        isRemoteTapActive = false
+        isMicCaptureActive = false
+        systemTap.stop()
+        micCapture.stop()
+    }
 
     func stopRecording() {
-        guard case .recording = phase else { return }
+        guard phase.canStop else { return }
         phase = .finalizing
 
         Task {
@@ -449,6 +614,8 @@ final class MeetingController: ObservableObject {
             }
 
             activeMeetingID = nil
+            activeSource = nil
+            isAutomaticZoomRecording = false
             meters.demoProgress = nil
             phase = .idle
         }
@@ -541,6 +708,7 @@ final class MeetingController: ObservableObject {
     // MARK: - Transcription Event Handling
 
     private func handleRemoteTranscriptionEvent(_ event: LiveTranscriptionEvent, source: AudioChannelSource) {
+        guard event.isFinal || !phase.isPaused else { return }
         PerfLog.shared.log(String(format: "UI_APPLY remote %@ hop=%.0fms words=%d", event.isFinal ? "FINAL" : "live", (PerfLog.now - event.emittedAt) * 1000, event.text.split(separator: " ").count))
         guard let meetingID = activeMeetingID,
               let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
@@ -614,6 +782,7 @@ final class MeetingController: ObservableObject {
     }
 
     private func handleLocalTranscriptionEvent(_ event: LiveTranscriptionEvent) {
+        guard event.isFinal || !phase.isPaused else { return }
         PerfLog.shared.log(String(format: "UI_APPLY mic %@ hop=%.0fms words=%d", event.isFinal ? "FINAL" : "live", (PerfLog.now - event.emittedAt) * 1000, event.text.split(separator: " ").count))
         guard let meetingID = activeMeetingID,
               let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
@@ -626,7 +795,7 @@ final class MeetingController: ObservableObject {
             return
         }
 
-        let shouldDiarizeMic = selectedSource.isMicrophoneOnly || micSpeakerMode == .recognizeMultiple
+        let shouldDiarizeMic = activeSource?.isMicrophoneOnly == true || micSpeakerMode == .recognizeMultiple
         let hasRemoteSpeech = meetings[idx].segments.contains { $0.source == .remoteCall }
 
         if shouldDiarizeMic {
@@ -823,10 +992,11 @@ final class MeetingController: ObservableObject {
 
     private func upsertSpeaker(_ speaker: SpeakerProfile, inMeetingAt idx: Int) {
         if let existingIdx = meetings[idx].speakers.firstIndex(where: { $0.id == speaker.id }) {
-            // Preserve any custom label the user assigned
-            let existingLabel = meetings[idx].speakers[existingIdx].label
+            // The diarizer supplies fresh statistics, while the meeting owns identity.
+            let existing = meetings[idx].speakers[existingIdx]
             var updated = speaker
-            updated.label = existingLabel
+            updated.label = existing.label
+            updated.profileLink = existing.profileLink
             if meetings[idx].speakers[existingIdx] != updated {
                 meetings[idx].speakers[existingIdx] = updated
             }
@@ -889,7 +1059,9 @@ final class MeetingController: ObservableObject {
             let recognized = recognition.observe(sample, speakerID: speakerID, label: speaker.label)
             if let pendingName = recognition.pendingName(for: speakerID) {
                 do {
-                    _ = try recognition.rememberPending(speakerID)
+                    if let name = try recognition.rememberPending(speakerID) {
+                        applySpeakerLabel(meetingID: id, speakerID: speakerID, newLabel: name)
+                    }
                 } catch {
                     errorBanner = "Couldn’t remember \(pendingName)’s voice. \(error.localizedDescription)"
                 }
@@ -927,9 +1099,60 @@ final class MeetingController: ObservableObject {
         }
     }
 
-    func renameProfile(_ id: UUID, to name: String) throws { try recognition.rename(id, to: name) }
-    func mergeProfile(_ id: UUID, into target: UUID) throws { try recognition.merge(id, into: target) }
-    func forgetProfile(_ id: UUID) throws { try recognition.forget(id) }
+    /// Link an archived speaker without changing the transcript or training a voiceprint.
+    func linkSpeaker(meetingID: UUID, speakerID: UUID, to profileID: UUID?) {
+        guard let m = meetings.firstIndex(where: { $0.id == meetingID }),
+              let s = meetings[m].speakers.firstIndex(where: { $0.id == speakerID }) else { return }
+        if let profileID, recognition.profile(profileID) == nil { return }
+        if recognition.meetingID == meetingID { recognition.dismiss(speakerID) }
+        meetings[m].speakers[s].profileLink = profileID.map(SpeakerLink.linked) ?? .unlinked
+        store.save(meetings[m])
+    }
+
+    func renameProfile(_ id: UUID, to name: String) throws {
+        try recognition.rename(id, to: name)
+        // Preserve pending legacy reviews across a name change and restart.
+        for meeting in meetings where meeting.speakers.contains(where: { $0.profileLink == .nameOnly(id) }) {
+            store.save(meeting)
+        }
+        checkLegacyNames(for: id)
+    }
+
+    private func checkLegacyNames(for profileID: UUID) {
+        guard let profile = recognition.profile(profileID) else { return }
+        for index in meetings.indices where meetings[index].speakers.contains(where: {
+            $0.profileLink == nil && $0.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                .localizedCaseInsensitiveCompare(profile.name) == .orderedSame
+        }) {
+            meetings[index].resolveLegacySpeakers(profiles: recognition.profiles)
+        }
+    }
+
+    func mergeProfile(_ id: UUID, into target: UUID) throws {
+        try recognition.merge(id, into: target)
+        replaceProfileLinks(from: id, with: target)
+    }
+
+    func forgetProfile(_ id: UUID) throws {
+        try recognition.forget(id)
+        replaceProfileLinks(from: id, with: nil)
+    }
+
+    private func replaceProfileLinks(from id: UUID, with target: UUID?) {
+        for index in meetings.indices {
+            var meeting = meetings[index]
+            var changed = false
+            for s in meeting.speakers.indices where meeting.speakers[s].profileLink?.profileID == id {
+                let nameOnly = meeting.speakers[s].profileLink == .nameOnly(id)
+                meeting.speakers[s].profileLink = target.map { nameOnly ? .nameOnly($0) : .linked($0) } ?? .unlinked
+                changed = true
+            }
+            if changed {
+                meetings[index] = meeting
+                store.save(meeting)
+            }
+        }
+    }
 
     private func applySpeakerLabel(meetingID: UUID, speakerID: UUID, newLabel: String) {
         let cleaned = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -938,6 +1161,12 @@ final class MeetingController: ObservableObject {
               let sIdx = meetings[mIdx].speakers.firstIndex(where: { $0.id == speakerID }) else { return }
 
         meetings[mIdx].speakers[sIdx].label = cleaned
+        if recognition.meetingID == meetingID, let match = recognition.match(for: speakerID), match.kind != .suggested {
+            meetings[mIdx].speakers[sIdx].profileLink = .linked(match.profileID)
+            if match.kind == .confirmed { checkLegacyNames(for: match.profileID) }
+        } else {
+            meetings[mIdx].speakers[sIdx].profileLink = .unlinked
+        }
 
         if activeMeetingID == meetingID {
             diarizer.renameSpeaker(id: speakerID, newLabel: cleaned)
@@ -948,6 +1177,23 @@ final class MeetingController: ObservableObject {
         }
 
         store.save(meetings[mIdx])
+    }
+
+    func correctTranscript(meetingID: UUID, segmentID: UUID, replacing original: String,
+                           with draft: String, undoManager: UndoManager? = nil) {
+        guard let m = meetings.firstIndex(where: { $0.id == meetingID }),
+              let s = meetings[m].segments.firstIndex(where: { $0.id == segmentID }),
+              let corrected = meetings[m].segments[s].correctedText(replacing: original, with: draft) else { return }
+
+        let previous = meetings[m].segments[s].text
+        meetings[m].segments[s].text = corrected
+        store.save(meetings[m])
+
+        undoManager?.registerUndo(withTarget: self) { [weak undoManager] controller in
+            controller.correctTranscript(meetingID: meetingID, segmentID: segmentID,
+                                         replacing: corrected, with: previous, undoManager: undoManager)
+        }
+        undoManager?.setActionName("Edit Transcript")
     }
 
     func reassignSegment(meetingID: UUID, segmentID: UUID, newSpeakerID: UUID) {
@@ -1051,10 +1297,7 @@ final class MeetingController: ObservableObject {
 
     private func cleanupCaptureHardware() async {
         meters.stop()
-        isRemoteTapActive = false
-        isMicCaptureActive = false
-        systemTap.stop()
-        micCapture.stop()
+        stopLiveInputs()
         fileStreamer.stop()
         // Let the speaker model commit the last second of audio before the final sentences arrive
         diarizer.finishInput()

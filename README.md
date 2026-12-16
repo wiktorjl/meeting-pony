@@ -45,6 +45,24 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
 
 **File** menu: *Transcribe Audio File…* (⌘O) and *Run Demo Call*. Right-click a recording to rename it, copy/export Markdown, or delete it.
 
+### Pausing and resuming
+
+Click **Pause** in the toolbar or press **⇧⌘P**. Meeting Pony releases its microphone and system audio inputs and freezes the timer. Words captured before the pause can still finish transcribing. Choose **Resume** or press **⇧⌘P** again to continue the same recording with the same speakers. **Stop** (⌘R) also works while paused. The menu bar offers the same controls. Demos and imported files pause playback at the current position.
+
+### Automatically recording Zoom calls
+
+Turn on **Automatically Record Zoom Calls** in the audio source menu, **File** menu, or Meeting Pony’s menu bar menu. It starts off and remembers your choice. Leave Meeting Pony running and join computer audio in the Zoom desktop app. The app watches Zoom’s audio activity, so a call already in progress can also trigger recording when you enable the option. Browser calls and dial-in audio require manual recording.
+
+Automatic recordings capture Zoom audio only by default. Enable **Include My Mic in Zoom Recordings** before the call to include your voice. **This captures your microphone even when you’re muted in Zoom.** Only record with permission.
+
+Each detected call starts a new recording when Meeting Pony is idle. It stops a few seconds after Zoom disconnects its audio. You can pause or stop it yourself, and turning off automatic recording ends an automatic session. Manual recordings keep their own source and controls. Detection uses audio activity, so an audio test can look like a call and a long device disconnect can look like leaving one.
+
+### Correcting a transcript
+
+In **Recordings** or **Speakers**, click the words in a transcript bubble and edit them in place. Press **Return** or click **Save** to keep the correction. Press **Escape** or click **Cancel** to discard it. Use **⌘Z** to undo a saved edit.
+
+During a call, you can correct the words already transcribed. Gray live captions become editable once they settle. New speech that arrives while you type stays in the transcript. Corrections apply to that line in both views, search, exports, and future answers and summaries. Generate a new summary to include edits in an existing recap.
+
 ### Remembering speakers
 
 1. During a recording or just after stopping, click a speaker above the transcript, or click their name on a line and choose **Rename or Remember Voice…**.
@@ -53,7 +71,15 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
 
 The app needs a few seconds of clear speech and the on-device WeSpeaker model. **Mic = Only You** skips voice matching on that mic. Unsaved voiceprints stay in memory until the next recording, deletion of the recording, or app exit. Older transcripts have no audio to learn from. You can import the original audio again if you have it.
 
-Open **Speaker Profiles** using the people icon at the bottom of the sidebar to rename, merge, or forget saved voices. These changes affect future matches and leave existing transcripts intact. Saved names and numerical voiceprints live separately in `~/Library/Application Support/MeetingPony/voices/`. No audio is stored in profiles, and voiceprints are excluded from meeting files and exports. Deleting a recording leaves saved profiles available until you forget them.
+### Browsing a speaker’s history
+
+Choose **Speakers** next to **Recordings** in the sidebar and select a saved speaker. Their words are grouped by meeting, newest first. Search for a phrase or meeting title, then click a timestamp to jump to the highlighted line in the full transcript. You can also click a linked speaker’s name in a transcript and choose **View Across Meetings**.
+
+Older recordings may only have a name. When that name uniquely matches a saved speaker, the meeting shows **Name only**. Choose **Link Speaker** to confirm the connection or **Exclude** to leave those lines out. To link a different name in an archived recording, click the name and choose **Rename or Remember Voice…** → **Link to speaker history…**. Linking a recording leaves the transcript and voiceprint unchanged.
+
+Use the **…** menu beside a speaker’s name in **Speakers** to rename, merge, or forget a profile. Renaming keeps the history together, merging combines histories, and forgetting removes the links. The original transcripts keep their names and text. Deleting a recording removes its lines from the history and leaves saved profiles available.
+
+Saved names and numerical voiceprints stay on this Mac in `~/Library/Application Support/MeetingPony/voices/`. Profiles contain no audio. Meeting files use a profile ID to connect speakers across recordings. Voiceprints stay out of meeting files and exports.
 
 ## Build & Run
 

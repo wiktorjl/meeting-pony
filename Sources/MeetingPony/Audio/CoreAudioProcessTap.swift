@@ -28,8 +28,13 @@ enum CoreAudioTapError: LocalizedError {
     }
 }
 
+protocol SystemAudioTapping: AnyObject {
+    func start(source: AudioCaptureSource, onBuffer: @escaping @Sendable (AVAudioPCMBuffer, Float) -> Void) throws
+    func stop()
+}
+
 /// Captures system audio or a specific conference call app's audio using macOS Core Audio Process Taps (macOS 14.2+).
-final class CoreAudioProcessTap {
+final class CoreAudioProcessTap: SystemAudioTapping {
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
@@ -62,9 +67,13 @@ final class CoreAudioProcessTap {
         } else if let bundleID = source.bundleIdentifier {
             // macOS 26 supports bundleIDs directly so taps survive process restarts & capture helper processes (e.g. Chrome Audio Service)
             tapDescription = CATapDescription(monoMixdownOfProcesses: [])
-            tapDescription.bundleIDs = [bundleID]
+            tapDescription.bundleIDs = bundleID == ZoomAudioActivity.client ? ZoomAudioActivity.bundleIDs : [bundleID]
             tapDescription.isProcessRestoreEnabled = true
-            if let objID = source.audioProcessObjectID ?? (source.pid.flatMap { AudioSourceDiscovery.processObjectID(forPID: $0) }) {
+            if bundleID == ZoomAudioActivity.client {
+                // Zoom can hand the call to a separate process. Resolve current
+                // IDs on every start/resume and retain the bundle IDs for restarts.
+                tapDescription.processes = ZoomAudioActivity.processes().map { $0.0.id }
+            } else if let objID = source.audioProcessObjectID ?? (source.pid.flatMap { AudioSourceDiscovery.processObjectID(forPID: $0) }) {
                 tapDescription.processes = [objID]
             }
         } else if let objID = source.audioProcessObjectID {

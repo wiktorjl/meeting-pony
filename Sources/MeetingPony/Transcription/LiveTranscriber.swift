@@ -43,6 +43,7 @@ final class LiveTranscriber: @unchecked Sendable {
     private var isStopped = false
     /// Host uptime corresponding to audio time 0 of this transcriber's stream.
     private var streamStartUptime: TimeInterval?
+    private var receivedFrames: Int64 = 0
 
     // Tracks finalized watermark from SpeechTranscriber so live DictationTranscriber captions
     // only display the fresh, unfinalized words currently being spoken.
@@ -256,8 +257,9 @@ final class LiveTranscriber: @unchecked Sendable {
             return
         }
         let dictContinuation = dictationContinuation
+        receivedFrames += Int64(count)
         if streamStartUptime == nil {
-            streamStartUptime = ProcessInfo.processInfo.systemUptime - Double(count) / 16_000
+            streamStartUptime = ProcessInfo.processInfo.systemUptime - Double(receivedFrames) / 16_000
         }
 
         pendingSamples.append(contentsOf: UnsafeBufferPointer(start: src, count: count))
@@ -277,6 +279,19 @@ final class LiveTranscriber: @unchecked Sendable {
                 dictContinuation.yield(AnalyzerInput(buffer: pcm))
             }
         }
+    }
+
+    /// Finish the words already supplied to Speech without ending its input stream.
+    func pause() {
+        let frames = stateLock.withLock { receivedFrames - Int64(pendingSamples.count) }
+        guard frames > 0, let analyzer else { return }
+        let boundary = CMTime(value: frames, timescale: 16_000)
+        Task { try? await analyzer.finalize(through: boundary) }
+    }
+
+    /// The first buffer after a pause establishes the new mapping for mic echo detection.
+    func resume() {
+        stateLock.withLock { streamStartUptime = nil }
     }
 
     /// Flushes remaining buffered samples and finalizes remaining speech cleanly.
@@ -371,6 +386,7 @@ final class LiveTranscriber: @unchecked Sendable {
         stateLock.lock()
         isStopped = false
         streamStartUptime = nil
+        receivedFrames = 0
         pendingSamples.removeAll(keepingCapacity: true)
         finalizedEndTime = 0
         lastEmittedLiveText = ""

@@ -14,6 +14,12 @@ struct AudioCaptureSource: Identifiable, Hashable {
     let isMicrophoneOnly: Bool
     let isKnownConferencingApp: Bool
 
+    static let zoom = AudioCaptureSource(
+        id: "zoom-call", name: "Zoom", subtitle: "Zoom call audio", iconName: "video.fill",
+        bundleIdentifier: ZoomAudioActivity.client, pid: nil, audioProcessObjectID: nil,
+        isAllSystemAudio: false, isMicrophoneOnly: false, isKnownConferencingApp: true
+    )
+
     static let allSystemAudio = AudioCaptureSource(
         id: "system-all",
         name: "All System Audio",
@@ -43,7 +49,7 @@ struct AudioCaptureSource: Identifiable, Hashable {
 
 enum AudioSourceDiscovery {
     private static let conferencingBundles: [String: (label: String, icon: String)] = [
-        "us.zoom.xos": ("Zoom", "video.fill"),
+        ZoomAudioActivity.client: ("Zoom", "video.fill"),
         "com.google.Chrome": ("Google Chrome (Meet / Calls)", "globe"),
         "com.apple.Safari": ("Safari (Meet / Calls)", "safari.fill"),
         "company.thebrowser.Browser": ("Arc Browser (Meet / Calls)", "globe"),

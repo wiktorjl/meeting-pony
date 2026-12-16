@@ -3,6 +3,21 @@ import SwiftUI
 
 // MARK: - Speaker Model
 
+/// Links a meeting-local speaker to a saved identity without storing a voiceprint.
+/// An absent field is reserved for recordings made before links were recorded.
+enum SpeakerLink: Codable, Hashable {
+    case unlinked
+    case linked(UUID)
+    case nameOnly(UUID)
+
+    var profileID: UUID? {
+        switch self {
+        case .unlinked: return nil
+        case .linked(let id), .nameOnly(let id): return id
+        }
+    }
+}
+
 struct SpeakerProfile: Identifiable, Codable, Hashable {
     let id: UUID
     var label: String
@@ -10,6 +25,7 @@ struct SpeakerProfile: Identifiable, Codable, Hashable {
     var isLocalUser: Bool
     var segmentCount: Int
     var totalSpeakingSeconds: TimeInterval
+    var profileLink: SpeakerLink? = .unlinked
 
     init(
         id: UUID = UUID(),
@@ -96,6 +112,14 @@ struct TranscriptSegment: Identifiable, Codable, Hashable {
 
     var duration: TimeInterval {
         max(0.2, endTime - startTime)
+    }
+
+    /// New sentences can be appended to a turn while its earlier words are being edited.
+    func correctedText(replacing original: String, with draft: String) -> String? {
+        let correction = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !original.isEmpty, !correction.isEmpty, correction != original,
+              text == original || text.hasPrefix(original + " ") else { return nil }
+        return correction + text.dropFirst(original.count)
     }
 
     var formattedTime: String {

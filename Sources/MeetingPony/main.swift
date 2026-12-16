@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 
 struct MeetingPonyApp: App {
-    @StateObject private var controller = MeetingController()
+    @StateObject private var controller = MeetingController(zoomDefaults: .standard)
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
@@ -30,7 +30,11 @@ struct MeetingPonyApp: App {
         .defaultSize(width: 1180, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
-                if controller.phase.isRecording {
+                if controller.phase.canStop {
+                    Button(controller.phase.isPaused ? "Resume Recording" : "Pause Recording") {
+                        controller.togglePause()
+                    }
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
                     Button("Stop Recording") { controller.stopRecording() }
                         .keyboardShortcut("r", modifiers: .command)
                 } else {
@@ -44,11 +48,16 @@ struct MeetingPonyApp: App {
                     .disabled(controller.phase.isBusy)
                 Button("Run Demo Call") { controller.startLiveDemoCall() }
                     .disabled(controller.phase.isBusy)
+                Divider()
+                ZoomRecordingControls(controller: controller)
             }
         }
 
         MenuBarExtra {
-            if controller.phase.isRecording {
+            if controller.phase.canStop {
+                Button(controller.phase.isPaused ? "Resume Recording" : "Pause Recording") {
+                    controller.togglePause()
+                }
                 Button("Stop Recording") { controller.stopRecording() }
             } else {
                 Button("Start Recording") {
@@ -57,6 +66,8 @@ struct MeetingPonyApp: App {
                 }
                 .disabled(controller.phase.isBusy)
             }
+            Divider()
+            ZoomRecordingControls(controller: controller)
             Divider()
             Button("Show Meeting Pony") {
                 NSApp.activate(ignoringOtherApps: true)
@@ -68,7 +79,8 @@ struct MeetingPonyApp: App {
             }
             Button("Quit Meeting Pony") { NSApp.terminate(nil) }
         } label: {
-            Image(systemName: controller.phase.isRecording ? "record.circle.fill" : "waveform")
+            Image(systemName: controller.phase.isPaused ? "pause.circle.fill" :
+                    (controller.phase.isRecording ? "record.circle.fill" : "waveform"))
         }
     }
 }

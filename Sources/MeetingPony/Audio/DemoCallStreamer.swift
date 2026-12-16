@@ -7,9 +7,51 @@ import Foundation
 final class AudioFileStreamer {
     private var streamTask: Task<Void, Never>?
     private var audioPlayer: AVAudioPlayer?
+    private var playback: Playback?
+
+    // Each stream owns its own pause state so stopping a paused file wakes only that reader.
+    private final class Playback: @unchecked Sendable {
+        private let lock = NSLock()
+        private var paused = false
+        private var waiter: CheckedContinuation<Void, Never>?
+
+        func pause() { lock.withLock { paused = true } }
+
+        func resume() {
+            let pending = lock.withLock {
+                paused = false
+                defer { waiter = nil }
+                return waiter
+            }
+            pending?.resume()
+        }
+
+        func waitIfPaused() async {
+            guard lock.withLock({ paused }) else { return }
+            await withCheckedContinuation { continuation in
+                let waiting = lock.withLock {
+                    if paused { waiter = continuation }
+                    return paused
+                }
+                if !waiting { continuation.resume() }
+            }
+        }
+    }
+
+    func pause() {
+        playback?.pause()
+        audioPlayer?.pause()
+    }
+
+    func resume() {
+        playback?.resume()
+        audioPlayer?.play()
+    }
 
     func stop() {
         streamTask?.cancel()
+        playback?.resume()
+        playback = nil
         streamTask = nil
         audioPlayer?.stop()
         audioPlayer = nil
@@ -30,6 +72,8 @@ final class AudioFileStreamer {
         let sourceFormat = audioFile.processingFormat
         let totalDuration = Double(audioFile.length) / sourceFormat.sampleRate
         let resampler = StreamingAudioResampler()
+        let playback = Playback()
+        self.playback = playback
 
         if playAudioOutLoud && speedMultiplier > 0 {
             let player = try? AVAudioPlayer(contentsOf: fileURL)
@@ -45,6 +89,8 @@ final class AudioFileStreamer {
             var elapsedSeconds: TimeInterval = 0
 
             while !Task.isCancelled {
+                await playback.waitIfPaused()
+                if Task.isCancelled { return }
                 guard let readBuf = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: chunkFrames) else {
                     break
                 }

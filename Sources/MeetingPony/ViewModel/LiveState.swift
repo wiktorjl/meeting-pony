@@ -44,17 +44,22 @@ final class LiveMeters: ObservableObject {
     let micAccumulator = LevelAccumulator()
 
     private var timer: Timer?
-    private var clockStart: Date?
+    private var clockStart: TimeInterval?
     /// When false, `elapsedSeconds` is driven externally (e.g. by file playback progress).
     private var wallClockDriven = true
 
     func start(wallClock: Bool) {
         stop()
+        elapsedSeconds = 0
+        wallClockDriven = wallClock
+        resume()
+    }
+
+    func resume() {
+        guard timer == nil else { return }
         remoteAccumulator.reset()
         micAccumulator.reset()
-        elapsedSeconds = 0
-        clockStart = Date()
-        wallClockDriven = wallClock
+        if wallClockDriven { clockStart = ProcessInfo.processInfo.systemUptime - elapsedSeconds }
         let t = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -63,6 +68,10 @@ final class LiveMeters: ObservableObject {
     }
 
     func stop() {
+        if let clockStart {
+            elapsedSeconds = ProcessInfo.processInfo.systemUptime - clockStart
+            self.clockStart = nil
+        }
         timer?.invalidate()
         timer = nil
         remoteLevel = 0
@@ -82,8 +91,8 @@ final class LiveMeters: ObservableObject {
         w.append(max(0.05, min(1.0, max(remoteLevel, micLevel))))
         waveform = w
 
-        if wallClockDriven, let start = clockStart {
-            elapsedSeconds = Date().timeIntervalSince(start)
+        if let start = clockStart {
+            elapsedSeconds = ProcessInfo.processInfo.systemUptime - start
         }
     }
 }
