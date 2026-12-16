@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Translation
 
 struct MainWindowView: View {
     @ObservedObject var controller: MeetingController
@@ -44,7 +45,7 @@ struct MainWindowView: View {
                 return true
             }
             if meeting.speakers.contains(where: { $0.label.localizedCaseInsensitiveContains(query) }) { return true }
-            if meeting.segments.contains(where: { $0.text.localizedCaseInsensitiveContains(query) }) { return true }
+            if meeting.segments.contains(where: { $0.matchesSearch(query) }) { return true }
             if let summary = meeting.summary?.text, summary.localizedCaseInsensitiveContains(query) { return true }
             return false
         }
@@ -108,6 +109,9 @@ struct MainWindowView: View {
             .onChange(of: selectedMeeting?.id) { _, _ in showCompactSummary = false }
         }
         .frame(minWidth: 820, minHeight: 520)
+        .translationTask(controller.translationDownloadConfig) { session in
+            await controller.handleTranslationTaskSession(session)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !controller.phase.isBusy { controller.refreshSources() }
         }
@@ -327,6 +331,22 @@ struct MainWindowView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
+                if let notice = controller.translationPackNotice {
+                    TranslationNoticeStrip(
+                        message: notice,
+                        canDownload: controller.selectedLanguageNeedsTranslationDownload,
+                        onDownload: { controller.requestTranslationPackDownload() },
+                        onDismiss: {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                controller.translationPackNotice = nil
+                            }
+                        }
+                    )
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
                 if let meeting = selectedMeeting {
                     TranscriptView(
                         controller: controller,
@@ -377,6 +397,7 @@ struct MainWindowView: View {
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: toast)
         .animation(.easeOut(duration: 0.2), value: controller.errorBanner != nil)
+        .animation(.easeOut(duration: 0.2), value: controller.translationPackNotice != nil)
         .navigationTitle(selectedMeeting?.title ?? "Meeting Pony")
     }
 
@@ -442,6 +463,7 @@ struct MainWindowView: View {
 
             case .idle:
                 sourceMenu
+                languageMenu
                 Button {
                     controller.startLiveConferenceCall()
                 } label: {
@@ -469,7 +491,10 @@ struct MainWindowView: View {
 
                     Button {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(meeting.formattedTranscriptText(), forType: .string)
+                        NSPasteboard.general.setString(
+                            meeting.formattedTranscriptText(englishOnly: controller.englishOnlyTranscript),
+                            forType: .string
+                        )
                         showToast(icon: "text.alignleft", text: "Copied Transcript")
                     } label: {
                         Label("Copy Plain Transcript", systemImage: "text.alignleft")
@@ -545,6 +570,63 @@ struct MainWindowView: View {
     private func compactSourceName(_ source: AudioCaptureSource) -> String {
         if source.isMicrophoneOnly { return "Microphone (Room)" }
         return source.name
+    }
+
+    private var languageMenu: some View {
+        let current = controller.selectedLanguage
+        let showArrowEN = !current.isEnglish && controller.liveTranslateToEnglish && current.translationState.canTranslateToEnglish
+        return Menu {
+            if !current.isEnglish {
+                if current.translationState.canTranslateToEnglish {
+                    Toggle("Live Translate to English", isOn: $controller.liveTranslateToEnglish)
+                    if controller.liveTranslateToEnglish {
+                        Toggle("English Only", isOn: $controller.englishOnlyTranscript)
+                    }
+                    if current.translationState == .needsDownload {
+                        Button {
+                            controller.requestTranslationPackDownload()
+                        } label: {
+                            Label("Download \(current.shortName) → English Pack…", systemImage: "arrow.down.circle")
+                        }
+                    }
+                } else {
+                    Text("On-device English translation isn’t available for \(current.shortName).")
+                }
+
+                if !controller.selectedSource.isMicrophoneOnly && controller.captureMicrophone {
+                    Toggle("My Microphone Speaks English", isOn: $controller.micUsesEnglish)
+                }
+                Divider()
+            } else if controller.selectedMeeting?.hasTranslations == true {
+                Toggle("English Only", isOn: $controller.englishOnlyTranscript)
+                Divider()
+            }
+
+            Picker("Spoken Language", selection: $controller.selectedLanguageIdentifier) {
+                ForEach(controller.supportedLanguages) { lang in
+                    Text(languageMenuLabel(for: lang)).tag(lang.id)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: showArrowEN ? "translate" : "globe")
+                Text(showArrowEN ? "\(current.shortName) → EN" : current.shortName)
+                    .lineLimit(1)
+            }
+        }
+        .help("Choose spoken language and live English translation")
+    }
+
+    private func languageMenuLabel(for lang: SupportedSpeechLanguage) -> String {
+        switch lang.translationState {
+        case .alreadyEnglish, .installed:
+            return lang.displayName
+        case .needsDownload:
+            return "\(lang.displayName) · Download EN"
+        case .unsupported:
+            return "\(lang.displayName) · Transcript only"
+        }
     }
 
     // MARK: - Sidebar Context Menu
@@ -979,6 +1061,52 @@ private struct ErrorStrip: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
+private struct TranslationNoticeStrip: View {
+    let message: String
+    let canDownload: Bool
+    let onDownload: () -> Void
+    let onDismiss: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "translate")
+                .font(.callout)
+                .foregroundStyle(AppTheme.brandAccent)
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer()
+            if canDownload {
+                Button("Download Pack…", action: onDownload)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(AppTheme.brandAccent)
+            }
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            AppTheme.brandAccent.opacity(colorScheme == .dark ? 0.14 : 0.08),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(AppTheme.brandAccent.opacity(0.26), lineWidth: 1)
         )
     }
 }

@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import Foundation
 import SwiftUI
+import Translation
 import UniformTypeIdentifiers
 
 enum SessionMode: Equatable {
@@ -68,6 +69,43 @@ final class MeetingController: ObservableObject {
     @Published var playDemoAudioOutLoud: Bool = true
     @Published var demoSpeed: Double = 1.0
 
+    // MARK: - Language & Live Translation State
+
+    @Published private(set) var supportedLanguages: [SupportedSpeechLanguage] = [.englishUS]
+    @Published var selectedLanguageIdentifier: String {
+        didSet {
+            guard selectedLanguageIdentifier != oldValue else { return }
+            zoomDefaults?.set(selectedLanguageIdentifier, forKey: "transcriptionLocaleIdentifier")
+            updateTranslationPackNotice()
+        }
+    }
+    @Published var liveTranslateToEnglish: Bool {
+        didSet {
+            guard liveTranslateToEnglish != oldValue else { return }
+            zoomDefaults?.set(liveTranslateToEnglish, forKey: "liveTranslateToEnglish")
+            updateTranslationPackNotice()
+        }
+    }
+    @Published var englishOnlyTranscript: Bool {
+        didSet {
+            guard englishOnlyTranscript != oldValue else { return }
+            zoomDefaults?.set(englishOnlyTranscript, forKey: "englishOnlyTranscript")
+        }
+    }
+    @Published var micUsesEnglish: Bool {
+        didSet {
+            guard micUsesEnglish != oldValue else { return }
+            zoomDefaults?.set(micUsesEnglish, forKey: "micUsesEnglish")
+        }
+    }
+    /// Non-nil when SwiftUI's `.translationTask` should prepare/download a language pack.
+    @Published var translationDownloadConfig: TranslationSession.Configuration? = nil
+    /// Source language identifier associated with `translationDownloadConfig`.
+    private(set) var pendingTranslationDownloadSourceID: String? = nil
+    /// Non-blocking prompt when the chosen language's translation pack needs a one-time download.
+    @Published var translationPackNotice: String? = nil
+    @Published private(set) var isTranslatingMeeting = false
+
     @Published var phase: RecordingPhase = .idle
     @Published var isRemoteTapActive: Bool = false
     @Published var isMicCaptureActive: Bool = false
@@ -90,6 +128,7 @@ final class MeetingController: ObservableObject {
 
     private let store: MeetingStore
     private let summarizer = MeetingSummarizer()
+    private let translator: any LiveTextTranslating
     private let diarizer = VoiceDiarizer()
     private let micDiarizer = VoiceDiarizer()
     private let diarizationQueue = DispatchQueue(label: "com.meetingpony.diarization", qos: .userInitiated)
@@ -107,6 +146,13 @@ final class MeetingController: ObservableObject {
 
     private var remoteTranscriber: LiveTranscriber?
     private var localTranscriber: LiveTranscriber?
+    private var activeRemoteLocaleIdentifier: String = "en_US"
+    private var activeLocalLocaleIdentifier: String = "en_US"
+    private var activeTranslateRemote: Bool = false
+    private var activeTranslateLocal: Bool = false
+    private var segmentTranslationTail: Task<Void, Never>?
+    private var volatileTranslationTasks: [String: Task<Void, Never>] = [:]
+    private var hasNotifiedMissingPackThisSession = false
 
     @Published private(set) var activeMeetingID: UUID?
     private var localSpeakerProfile: SpeakerProfile?
@@ -117,13 +163,23 @@ final class MeetingController: ObservableObject {
 
     init(store: MeetingStore = MeetingStore(), zoomDefaults: UserDefaults? = nil,
          systemTap: any SystemAudioTapping = CoreAudioProcessTap(),
-         zoomChanges: @escaping () -> AsyncStream<ZoomCallDetector.Change> = ZoomCallDetector.changes) {
+         zoomChanges: @escaping () -> AsyncStream<ZoomCallDetector.Change> = ZoomCallDetector.changes,
+         translator: any LiveTextTranslating = AppleLiveTranslator()) {
         self.store = store
         self.systemTap = systemTap
         self.zoomChanges = zoomChanges
         self.zoomDefaults = zoomDefaults
+        self.translator = translator
         autoRecordZoom = zoomDefaults?.bool(forKey: "autoRecordZoom") ?? false
         includeMicInZoomRecordings = zoomDefaults?.bool(forKey: "includeMicInZoomRecordings") ?? false
+        selectedLanguageIdentifier = zoomDefaults?.string(forKey: "transcriptionLocaleIdentifier") ?? "en_US"
+        if let defaults = zoomDefaults, defaults.object(forKey: "liveTranslateToEnglish") != nil {
+            liveTranslateToEnglish = defaults.bool(forKey: "liveTranslateToEnglish")
+        } else {
+            liveTranslateToEnglish = true
+        }
+        englishOnlyTranscript = zoomDefaults?.bool(forKey: "englishOnlyTranscript") ?? false
+        micUsesEnglish = zoomDefaults?.bool(forKey: "micUsesEnglish") ?? false
         recognition = SpeakerRecognition(store: store.voiceProfileStore)
         errorBanner = recognition.loadError
         PerfLog.shared.startMainThreadHeartbeat()
@@ -144,9 +200,156 @@ final class MeetingController: ObservableObject {
         selectedMeetingID = meetings.first?.id
         refreshSources()
         updateZoomMonitoring()
+        Task { [weak self] in
+            await self?.refreshSupportedLanguages()
+        }
     }
 
-    deinit { zoomMonitor?.cancel() }
+    deinit {
+        zoomMonitor?.cancel()
+        segmentTranslationTail?.cancel()
+        for task in volatileTranslationTasks.values { task.cancel() }
+    }
+
+    // MARK: - Language & Translation Helpers
+
+    var selectedLanguage: SupportedSpeechLanguage {
+        if let match = supportedLanguages.first(where: { $0.id == selectedLanguageIdentifier }) {
+            return match
+        }
+        if SupportedSpeechLanguage.isEnglishLocale(selectedLanguageIdentifier) {
+            return SupportedSpeechLanguage(
+                id: selectedLanguageIdentifier,
+                displayName: SupportedSpeechLanguage.fullDisplayName(for: selectedLanguageIdentifier),
+                shortName: SupportedSpeechLanguage.shortDisplayName(for: selectedLanguageIdentifier),
+                supportsSpeechTranscriber: true,
+                translationSourceIdentifier: nil,
+                translationState: .alreadyEnglish
+            )
+        }
+        return SupportedSpeechLanguage(
+            id: selectedLanguageIdentifier,
+            displayName: SupportedSpeechLanguage.fullDisplayName(for: selectedLanguageIdentifier),
+            shortName: SupportedSpeechLanguage.shortDisplayName(for: selectedLanguageIdentifier),
+            supportsSpeechTranscriber: false,
+            translationSourceIdentifier: Locale(identifier: selectedLanguageIdentifier).language.minimalIdentifier,
+            translationState: .needsDownload
+        )
+    }
+
+    /// True when the currently configured spoken language will be live-translated to English.
+    var isLiveTranslationEnabled: Bool {
+        !SupportedSpeechLanguage.isEnglishLocale(selectedLanguageIdentifier) && liveTranslateToEnglish
+    }
+
+    var selectedLanguageNeedsTranslationDownload: Bool {
+        isLiveTranslationEnabled && selectedLanguage.translationState == .needsDownload
+    }
+
+    func refreshSupportedLanguages() async {
+        let loaded = await SpeechLanguageCatalog.loadSupportedLanguages()
+        if !loaded.isEmpty {
+            supportedLanguages = loaded
+            if !loaded.contains(where: { $0.id == selectedLanguageIdentifier }) {
+                selectedLanguageIdentifier = loaded.first(where: { $0.id == "en_US" })?.id ?? loaded[0].id
+            }
+        }
+        updateTranslationPackNotice()
+    }
+
+    func updateTranslationPackNotice() {
+        guard isLiveTranslationEnabled else {
+            translationPackNotice = nil
+            return
+        }
+        switch selectedLanguage.translationState {
+        case .alreadyEnglish, .installed:
+            translationPackNotice = nil
+        case .needsDownload:
+            translationPackNotice = "Download the \(selectedLanguage.shortName) → English translation pack for live English translation."
+        case .unsupported:
+            translationPackNotice = "Live speech recognition works for \(selectedLanguage.shortName), but on-device English translation isn’t available for it."
+        }
+    }
+
+    /// Triggers SwiftUI's `.translationTask` to download and prepare the on-device translation pack.
+    func requestTranslationPackDownload(for localeIdentifier: String? = nil) {
+        let targetLocaleID = localeIdentifier ?? selectedLanguageIdentifier
+        Task {
+            let (sourceID, state) = await translator.availability(for: targetLocaleID)
+            guard let sourceID, state == .needsDownload else {
+                await refreshSupportedLanguages()
+                return
+            }
+            pendingTranslationDownloadSourceID = sourceID
+            translationDownloadConfig = TranslationSession.Configuration(
+                source: Locale.Language(identifier: sourceID),
+                target: SpeechLanguageCatalog.targetEnglishLanguage
+            )
+        }
+    }
+
+    /// Called by `MainWindowView`'s `.translationTask` modifier when macOS provides a `TranslationSession`.
+    func handleTranslationTaskSession(_ session: TranslationSession) async {
+        guard pendingTranslationDownloadSourceID != nil else { return }
+        defer {
+            pendingTranslationDownloadSourceID = nil
+            translationDownloadConfig = nil
+        }
+        do {
+            try await session.prepareTranslation()
+            if let appleTranslator = translator as? AppleLiveTranslator {
+                await appleTranslator.invalidateSessions()
+            }
+            await refreshSupportedLanguages()
+            translationPackNotice = nil
+            if let meetingID = selectedMeetingID {
+                await translateUntranslatedSegments(in: meetingID)
+            }
+        } catch {
+            // User may have canceled the system download sheet; refresh status without intrusive error.
+            await refreshSupportedLanguages()
+        }
+    }
+
+    /// Translates any untranslated segments in an existing non-English meeting (e.g. after downloading a pack).
+    func translateUntranslatedSegments(in meetingID: UUID) async {
+        guard let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        let localeID = meetings[idx].languageIdentifier ?? selectedLanguageIdentifier
+        guard !SupportedSpeechLanguage.isEnglishLocale(localeID) else { return }
+
+        let (_, state) = await translator.availability(for: localeID)
+        guard state == .installed else {
+            if state == .needsDownload {
+                requestTranslationPackDownload(for: localeID)
+            }
+            return
+        }
+
+        let targets: [(UUID, String)] = meetings[idx].segments.compactMap { seg in
+            seg.hasTranslation ? nil : (seg.id, seg.text)
+        }
+        guard !targets.isEmpty else { return }
+
+        isTranslatingMeeting = true
+        defer { isTranslatingMeeting = false }
+
+        for (segID, text) in targets {
+            do {
+                let translated = try await translator.translate(text, fromLocale: localeID)
+                guard !translated.isEmpty,
+                      let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
+                      let sIdx = meetings[mIdx].segments.firstIndex(where: { $0.id == segID }) else { continue }
+                meetings[mIdx].segments[sIdx].translatedText = translated
+                meetings[mIdx].translationTargetLanguage = "en"
+            } catch {
+                break
+            }
+        }
+        if let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) {
+            store.save(meetings[mIdx])
+        }
+    }
 
     var selectedMeeting: MeetingRecord? {
         guard let id = selectedMeetingID else { return nil }
@@ -257,6 +460,8 @@ final class MeetingController: ObservableObject {
         diarizer.reset()
         micDiarizer.reset()
         liveCaptions.items = []
+        cancelVolatileTranslations()
+        hasNotifiedMissingPackThisSession = false
         localSpeakerProfile = nil
         cachedRemoteLiveSpeaker = nil
         cachedMicLiveSpeaker = nil
@@ -279,9 +484,24 @@ final class MeetingController: ObservableObject {
             defer { startTask = nil }
             do {
                 try Task.checkCancellation()
+                let remoteLocale = selectedLanguageIdentifier
+                let localLocale = (micUsesEnglish && !source.isMicrophoneOnly) ? "en_US" : selectedLanguageIdentifier
+                let remoteWillTranslate = !SupportedSpeechLanguage.isEnglishLocale(remoteLocale) && liveTranslateToEnglish
+                let localWillTranslate = !SupportedSpeechLanguage.isEnglishLocale(localLocale) && liveTranslateToEnglish
+                let primaryLocale = source.isMicrophoneOnly ? localLocale : remoteLocale
+                let anyTranslation = (!source.isMicrophoneOnly && remoteWillTranslate)
+                    || ((source.isMicrophoneOnly || includeMic) && localWillTranslate)
+
+                activeRemoteLocaleIdentifier = remoteLocale
+                activeLocalLocaleIdentifier = localLocale
+                activeTranslateRemote = remoteWillTranslate
+                activeTranslateLocal = localWillTranslate
+
                 let record = MeetingRecord(
                     title: (automatic ? "Zoom · " : "") + Self.shortTimestamp(),
-                    sourceName: source.name
+                    sourceName: source.name,
+                    languageIdentifier: primaryLocale,
+                    translationTargetLanguage: anyTranslation ? "en" : nil
                 )
                 meetings.insert(record, at: 0)
                 selectedMeetingID = record.id
@@ -303,6 +523,7 @@ final class MeetingController: ObservableObject {
                     let rTranscriber = LiveTranscriber()
                     self.remoteTranscriber = rTranscriber
                     try await rTranscriber.start(
+                        localeIdentifier: remoteLocale,
                         onEvent: { [weak self] event in
                             Task { @MainActor [weak self] in
                                 self?.handleRemoteTranscriptionEvent(event, source: .remoteCall)
@@ -327,6 +548,7 @@ final class MeetingController: ObservableObject {
                         let lTranscriber = LiveTranscriber()
                         self.localTranscriber = lTranscriber
                         try await lTranscriber.start(
+                            localeIdentifier: localLocale,
                             farField: true,
                             onEvent: { [weak self] event in
                                 Task { @MainActor [weak self] in
@@ -461,7 +683,21 @@ final class MeetingController: ObservableObject {
 
         Task {
             do {
-                let record = MeetingRecord(title: title, sourceName: sourceName)
+                let sessionLocale = (mode == .liveDemo) ? "en_US" : selectedLanguageIdentifier
+                let willTranslate = (mode != .liveDemo)
+                    && !SupportedSpeechLanguage.isEnglishLocale(sessionLocale)
+                    && liveTranslateToEnglish
+                activeRemoteLocaleIdentifier = sessionLocale
+                activeLocalLocaleIdentifier = sessionLocale
+                activeTranslateRemote = willTranslate
+                activeTranslateLocal = false
+
+                let record = MeetingRecord(
+                    title: title,
+                    sourceName: sourceName,
+                    languageIdentifier: sessionLocale,
+                    translationTargetLanguage: willTranslate ? "en" : nil
+                )
                 meetings.insert(record, at: 0)
                 selectedMeetingID = record.id
                 activeMeetingID = record.id
@@ -475,6 +711,7 @@ final class MeetingController: ObservableObject {
                 let rTranscriber = LiveTranscriber()
                 self.remoteTranscriber = rTranscriber
                 try await rTranscriber.start(
+                    localeIdentifier: sessionLocale,
                     onEvent: { [weak self] event in
                         Task { @MainActor [weak self] in
                             self?.handleRemoteTranscriptionEvent(event, source: channelSource)
@@ -541,6 +778,7 @@ final class MeetingController: ObservableObject {
             stopLiveInputs()
             remoteTranscriber?.pause()
             localTranscriber?.pause()
+            cancelVolatileTranslations()
             liveCaptions.items = []
         case .liveDemo, .audioImport:
             fileStreamer.pause()
@@ -594,7 +832,9 @@ final class MeetingController: ObservableObject {
         phase = .finalizing
 
         Task {
+            cancelVolatileTranslations()
             await cleanupCaptureHardware()
+            await drainPendingTranslations()
             liveCaptions.items = []
             let unsaved = recognition.endCapture()
             if !unsaved.isEmpty {
@@ -633,7 +873,11 @@ final class MeetingController: ObservableObject {
 
         Task {
             do {
-                let text = try await summarizer.summarize(meeting: meeting, systemPrompt: systemPrompt) { partial in
+                let text = try await summarizer.summarize(
+                    meeting: meeting,
+                    systemPrompt: systemPrompt,
+                    preferEnglishTranslation: englishOnlyTranscript
+                ) { partial in
                     await MainActor.run { job.text = partial }
                 }
                 if let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
@@ -675,7 +919,8 @@ final class MeetingController: ObservableObject {
                     liveCaptions: currentCaptions,
                     isLive: isLive,
                     question: trimmed,
-                    recentQA: recentQA
+                    recentQA: recentQA,
+                    preferEnglishTranslation: englishOnlyTranscript
                 ) { partial in
                     await MainActor.run { job.answerText = partial }
                 }
@@ -724,7 +969,7 @@ final class MeetingController: ObservableObject {
                           let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
                     for piece in pieces {
                         self.upsertSpeaker(piece.speaker, inMeetingAt: curIdx)
-                        self.appendOrMergeSegment(
+                        if let res = self.appendOrMergeSegment(
                             speakerId: piece.speaker.id,
                             text: piece.text,
                             startTime: piece.startTime,
@@ -732,10 +977,19 @@ final class MeetingController: ObservableObject {
                             source: source,
                             confidence: event.confidence,
                             inMeetingAt: curIdx
-                        )
+                        ), self.activeTranslateRemote {
+                            self.enqueueSegmentTranslation(
+                                meetingID: meetingID,
+                                segmentID: res.segmentID,
+                                pieceText: piece.text,
+                                appendToExisting: res.appended,
+                                localeIdentifier: self.activeRemoteLocaleIdentifier
+                            )
+                        }
                     }
                     self.recognize(samples, inMeetingAt: curIdx)
                     if let last = pieces.last { self.cachedRemoteLiveSpeaker = last.speaker }
+                    self.cancelVolatileTranslation(id: "remote")
                     self.liveCaptions.remove(id: "remote")
                     self.store.save(self.meetings[curIdx])
                 }
@@ -745,6 +999,7 @@ final class MeetingController: ObservableObject {
             let displaySpeaker = cachedRemoteLiveSpeaker
                 ?? meetings[idx].speakers.first(where: { !$0.isLocalUser })
                 ?? SpeakerProfile(label: "Speaker 1", colorHex: SpeakerProfile.palette[0])
+            let existingTranslation = liveCaptions.items.first { $0.id == "remote" }?.translatedText
 
             let caption = VolatileCaption(
                 id: "remote",
@@ -752,10 +1007,19 @@ final class MeetingController: ObservableObject {
                 speakerLabel: meetings[idx].speaker(for: displaySpeaker.id)?.label ?? displaySpeaker.label,
                 colorHex: displaySpeaker.colorHex,
                 text: event.text,
+                translatedText: activeTranslateRemote ? existingTranslation : nil,
                 startTime: event.startTime,
                 source: source
             )
             liveCaptions.upsert(caption)
+            if activeTranslateRemote {
+                scheduleVolatileTranslation(
+                    captionID: "remote",
+                    text: event.text,
+                    localeIdentifier: activeRemoteLocaleIdentifier,
+                    hasExistingTranslation: existingTranslation != nil
+                )
+            }
 
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastRemoteSpeakerPredictAt >= 0.9 {
@@ -813,7 +1077,7 @@ final class MeetingController: ObservableObject {
                             let speaker = self.resolveMicSpeakerLabel(piece.speaker, hasRemoteSpeech: hasRemote, meeting: self.meetings[curIdx])
                             self.cachedMicLiveSpeaker = speaker
                             self.upsertSpeaker(speaker, inMeetingAt: curIdx)
-                            self.appendOrMergeSegment(
+                            if let res = self.appendOrMergeSegment(
                                 speakerId: speaker.id,
                                 text: piece.text,
                                 startTime: piece.startTime,
@@ -821,9 +1085,18 @@ final class MeetingController: ObservableObject {
                                 source: .localMicrophone,
                                 confidence: event.confidence,
                                 inMeetingAt: curIdx
-                            )
+                            ), self.activeTranslateLocal {
+                                self.enqueueSegmentTranslation(
+                                    meetingID: meetingID,
+                                    segmentID: res.segmentID,
+                                    pieceText: piece.text,
+                                    appendToExisting: res.appended,
+                                    localeIdentifier: self.activeLocalLocaleIdentifier
+                                )
+                            }
                         }
                         self.recognize(samples, inMeetingAt: curIdx)
+                        self.cancelVolatileTranslation(id: "local")
                         self.liveCaptions.remove(id: "local")
                         self.store.save(self.meetings[curIdx])
                     }
@@ -833,6 +1106,7 @@ final class MeetingController: ObservableObject {
                 let displaySpeaker = cachedMicLiveSpeaker
                     ?? meetings[idx].speakers.last
                     ?? SpeakerProfile(label: hasRemoteSpeech ? "You (Mic)" : "Speaker 1", colorHex: SpeakerProfile.palette[0])
+                let existingTranslation = liveCaptions.items.first { $0.id == "local" }?.translatedText
 
                 let caption = VolatileCaption(
                     id: "local",
@@ -840,10 +1114,19 @@ final class MeetingController: ObservableObject {
                     speakerLabel: meetings[idx].speaker(for: displaySpeaker.id)?.label ?? displaySpeaker.label,
                     colorHex: displaySpeaker.colorHex,
                     text: event.text,
+                    translatedText: activeTranslateLocal ? existingTranslation : nil,
                     startTime: event.startTime,
                     source: .localMicrophone
                 )
                 liveCaptions.upsert(caption)
+                if activeTranslateLocal {
+                    scheduleVolatileTranslation(
+                        captionID: "local",
+                        text: event.text,
+                        localeIdentifier: activeLocalLocaleIdentifier,
+                        hasExistingTranslation: existingTranslation != nil
+                    )
+                }
 
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - lastMicSpeakerPredictAt >= 0.9 {
@@ -889,7 +1172,7 @@ final class MeetingController: ObservableObject {
         upsertSpeaker(youProfile, inMeetingAt: idx)
 
         if event.isFinal {
-            appendOrMergeSegment(
+            if let res = appendOrMergeSegment(
                 speakerId: youProfile.id,
                 text: event.text,
                 startTime: event.startTime,
@@ -897,24 +1180,43 @@ final class MeetingController: ObservableObject {
                 source: .localMicrophone,
                 confidence: event.confidence,
                 inMeetingAt: idx
-            )
+            ), activeTranslateLocal {
+                enqueueSegmentTranslation(
+                    meetingID: meetingID,
+                    segmentID: res.segmentID,
+                    pieceText: event.text,
+                    appendToExisting: res.appended,
+                    localeIdentifier: activeLocalLocaleIdentifier
+                )
+            }
             if let spIdx = meetings[idx].speakers.firstIndex(where: { $0.id == youProfile.id }) {
                 meetings[idx].speakers[spIdx].segmentCount += 1
                 meetings[idx].speakers[spIdx].totalSpeakingSeconds += max(0.3, event.endTime - event.startTime)
             }
+            cancelVolatileTranslation(id: "local")
             liveCaptions.remove(id: "local")
             store.save(meetings[idx])
         } else {
+            let existingTranslation = liveCaptions.items.first { $0.id == "local" }?.translatedText
             let caption = VolatileCaption(
                 id: "local",
                 speakerId: youProfile.id,
                 speakerLabel: meetings[idx].speaker(for: youProfile.id)?.label ?? "You",
                 colorHex: youProfile.colorHex,
                 text: event.text,
+                translatedText: activeTranslateLocal ? existingTranslation : nil,
                 startTime: event.startTime,
                 source: .localMicrophone
             )
             liveCaptions.upsert(caption)
+            if activeTranslateLocal {
+                scheduleVolatileTranslation(
+                    captionID: "local",
+                    text: event.text,
+                    localeIdentifier: activeLocalLocaleIdentifier,
+                    hasExistingTranslation: existingTranslation != nil
+                )
+            }
         }
     }
 
@@ -1005,6 +1307,7 @@ final class MeetingController: ObservableObject {
         }
     }
 
+    @discardableResult
     private func appendOrMergeSegment(
         speakerId: UUID,
         text: String,
@@ -1013,10 +1316,11 @@ final class MeetingController: ObservableObject {
         source: AudioChannelSource,
         confidence: Double?,
         inMeetingAt idx: Int
-    ) {
+    ) -> (segmentID: UUID, appended: Bool)? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return nil }
 
+        let result: (UUID, Bool)
         // One bubble per speaker turn: keep appending while the same person (on the same channel) talks
         if var last = meetings[idx].segments.last,
            last.speakerId == speakerId,
@@ -1025,6 +1329,7 @@ final class MeetingController: ObservableObject {
             last.text += joiner + trimmed
             last.endTime = max(last.endTime, endTime)
             meetings[idx].segments[meetings[idx].segments.count - 1] = last
+            result = (last.id, true)
         } else {
             let seg = TranscriptSegment(
                 speakerId: speakerId,
@@ -1036,9 +1341,109 @@ final class MeetingController: ObservableObject {
                 confidence: confidence
             )
             meetings[idx].segments.append(seg)
+            result = (seg.id, false)
         }
 
         meetings[idx].durationSeconds = max(meetings[idx].durationSeconds, endTime)
+        return result
+    }
+
+    // MARK: - Live Translation Pipeline
+
+    private func enqueueSegmentTranslation(
+        meetingID: UUID,
+        segmentID: UUID,
+        pieceText: String,
+        appendToExisting: Bool,
+        localeIdentifier: String
+    ) {
+        let trimmed = pieceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let previous = segmentTranslationTail
+        let translator = self.translator
+        segmentTranslationTail = Task { @MainActor [weak self] in
+            if let previous { await previous.value }
+            guard let self else { return }
+            do {
+                let translated = try await translator.translate(trimmed, fromLocale: localeIdentifier)
+                guard !translated.isEmpty,
+                      let mIdx = self.meetings.firstIndex(where: { $0.id == meetingID }),
+                      let sIdx = self.meetings[mIdx].segments.firstIndex(where: { $0.id == segmentID }) else { return }
+
+                if appendToExisting,
+                   let existing = self.meetings[mIdx].segments[sIdx].translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !existing.isEmpty {
+                    let joiner = existing.hasSuffix(" ") ? "" : " "
+                    self.meetings[mIdx].segments[sIdx].translatedText = existing + joiner + translated
+                } else {
+                    self.meetings[mIdx].segments[sIdx].translatedText = translated
+                }
+                self.meetings[mIdx].translationTargetLanguage = "en"
+                self.store.save(self.meetings[mIdx])
+            } catch let err as LiveTranslationError {
+                if !self.hasNotifiedMissingPackThisSession {
+                    self.hasNotifiedMissingPackThisSession = true
+                    self.translationPackNotice = err.localizedDescription
+                }
+            } catch {
+                // Keep original transcript intact if translation transiently fails.
+            }
+        }
+    }
+
+    private func scheduleVolatileTranslation(
+        captionID: String,
+        text: String,
+        localeIdentifier: String,
+        hasExistingTranslation: Bool
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        volatileTranslationTasks[captionID]?.cancel()
+        let translator = self.translator
+        volatileTranslationTasks[captionID] = Task { @MainActor [weak self] in
+            if hasExistingTranslation {
+                try? await Task.sleep(for: .milliseconds(280))
+            }
+            guard !Task.isCancelled, let self else { return }
+            do {
+                let translated = try await translator.translate(trimmed, fromLocale: localeIdentifier)
+                guard !Task.isCancelled, !translated.isEmpty else { return }
+                self.liveCaptions.update(id: captionID) { caption in
+                    if caption.text == text {
+                        caption.translatedText = translated
+                    }
+                }
+            } catch let err as LiveTranslationError {
+                if !self.hasNotifiedMissingPackThisSession {
+                    self.hasNotifiedMissingPackThisSession = true
+                    self.translationPackNotice = err.localizedDescription
+                }
+            } catch {
+                // Ignore transient errors on volatile captions.
+            }
+        }
+    }
+
+    private func cancelVolatileTranslation(id: String) {
+        volatileTranslationTasks[id]?.cancel()
+        volatileTranslationTasks.removeValue(forKey: id)
+    }
+
+    private func cancelVolatileTranslations() {
+        for task in volatileTranslationTasks.values { task.cancel() }
+        volatileTranslationTasks.removeAll()
+    }
+
+    func drainPendingTranslations() async {
+        while let tail = segmentTranslationTail {
+            await tail.value
+            if segmentTranslationTail == tail {
+                segmentTranslationTail = nil
+                break
+            }
+        }
     }
 
     // MARK: - Speaker Profiles
@@ -1180,18 +1585,50 @@ final class MeetingController: ObservableObject {
     }
 
     func correctTranscript(meetingID: UUID, segmentID: UUID, replacing original: String,
-                           with draft: String, undoManager: UndoManager? = nil) {
+                           with draft: String, editingTranslation: Bool = false, undoManager: UndoManager? = nil) {
         guard let m = meetings.firstIndex(where: { $0.id == meetingID }),
-              let s = meetings[m].segments.firstIndex(where: { $0.id == segmentID }),
-              let corrected = meetings[m].segments[s].correctedText(replacing: original, with: draft) else { return }
+              let s = meetings[m].segments.firstIndex(where: { $0.id == segmentID }) else { return }
+
+        if editingTranslation {
+            let existing = meetings[m].segments[s].translatedText ?? ""
+            let correction = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !original.isEmpty, !correction.isEmpty, correction != original,
+                  existing == original || existing.hasPrefix(original + " ") else { return }
+            let corrected = correction + existing.dropFirst(original.count)
+            meetings[m].segments[s].translatedText = corrected
+            store.save(meetings[m])
+
+            undoManager?.registerUndo(withTarget: self) { [weak undoManager] controller in
+                controller.correctTranscript(meetingID: meetingID, segmentID: segmentID,
+                                             replacing: corrected, with: existing,
+                                             editingTranslation: true, undoManager: undoManager)
+            }
+            undoManager?.setActionName("Edit Translation")
+            return
+        }
+
+        guard let corrected = meetings[m].segments[s].correctedText(replacing: original, with: draft) else { return }
 
         let previous = meetings[m].segments[s].text
         meetings[m].segments[s].text = corrected
         store.save(meetings[m])
 
+        if meetings[m].translationTargetLanguage != nil || meetings[m].segments[s].hasTranslation,
+           let localeID = meetings[m].languageIdentifier,
+           !SupportedSpeechLanguage.isEnglishLocale(localeID) {
+            enqueueSegmentTranslation(
+                meetingID: meetingID,
+                segmentID: segmentID,
+                pieceText: corrected,
+                appendToExisting: false,
+                localeIdentifier: localeID
+            )
+        }
+
         undoManager?.registerUndo(withTarget: self) { [weak undoManager] controller in
             controller.correctTranscript(meetingID: meetingID, segmentID: segmentID,
-                                         replacing: corrected, with: previous, undoManager: undoManager)
+                                         replacing: corrected, with: previous,
+                                         editingTranslation: false, undoManager: undoManager)
         }
         undoManager?.setActionName("Edit Transcript")
     }
@@ -1261,7 +1698,7 @@ final class MeetingController: ObservableObject {
     // MARK: - Export
 
     func copyMarkdownToClipboard(meeting: MeetingRecord) {
-        let md = meeting.exportMarkdown()
+        let md = meeting.exportMarkdown(englishOnly: englishOnlyTranscript)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(md, forType: .string)
     }
@@ -1277,7 +1714,7 @@ final class MeetingController: ObservableObject {
 
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try meeting.exportMarkdown().write(to: url, atomically: true, encoding: .utf8)
+                try meeting.exportMarkdown(englishOnly: englishOnlyTranscript).write(to: url, atomically: true, encoding: .utf8)
             } catch {
                 errorBanner = "Couldn't export: \(error.localizedDescription)"
             }

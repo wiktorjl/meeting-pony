@@ -11,16 +11,27 @@ struct EditableTranscriptText: View {
     @Binding var editingSegmentID: UUID?
     var liveTail: LiveCaptions?
     var accentColor: Color = .accentColor
+    var englishOnly: Bool = false
+    var isTranslating: Bool = false
 
     private static let textSize: CGFloat = 14.5
     private static let lineSpacing: CGFloat = 4.5
     @Environment(\.undoManager) private var undoManager
     @State private var original: String?
+    @State private var editingTranslatedText = false
     @State private var clickPoint: CGPoint?
     @State private var textWidth: CGFloat = 0
     @State private var selection: TextSelection?
     @State private var draft = ""
     @FocusState private var focused: Bool
+
+    private var displayedText: String {
+        segment.displayText(englishOnly: englishOnly)
+    }
+
+    private var activeFieldSourceText: String {
+        editingTranslatedText ? (segment.translatedText ?? segment.text) : segment.text
+    }
 
     var body: some View {
         Group {
@@ -51,14 +62,14 @@ struct EditableTranscriptText: View {
                     .controlSize(.small)
                     .font(.callout)
 
-                    let added = String(segment.text.dropFirst(original.count)).trimmingCharacters(in: .whitespaces)
+                    let added = String(activeFieldSourceText.dropFirst(original.count)).trimmingCharacters(in: .whitespaces)
                     if liveTail != nil || !added.isEmpty {
                         transcript(added)
                     }
                 }
             } else {
                 Button(action: beginEditing) {
-                    transcript(segment.text)
+                    transcript(displayedText)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -84,15 +95,19 @@ struct EditableTranscriptText: View {
     private func transcript(_ text: String) -> some View {
         if let liveTail {
             LiveTailText(committed: text, captions: liveTail, speakerId: segment.speakerId,
-                         source: segment.source, accentColor: accentColor)
+                         source: segment.source, accentColor: accentColor,
+                         englishOnly: englishOnly, isTranslating: isTranslating)
         } else {
             HighlightedTranscriptText(source: text, query: query)
         }
     }
 
     private func beginEditing() {
-        original = segment.text
-        draft = segment.text
+        let editTranslation = englishOnly && segment.hasTranslation
+        editingTranslatedText = editTranslation
+        let source = editTranslation ? (segment.translatedText ?? segment.text) : segment.text
+        original = source
+        draft = source
         editingSegmentID = segment.id
     }
 
@@ -128,18 +143,21 @@ struct EditableTranscriptText: View {
 
     private func finish(save: Bool) {
         guard let original else { return }
+        let wasTranslation = editingTranslatedText
         self.original = nil
+        editingTranslatedText = false
         clickPoint = nil
         selection = nil
         if editingSegmentID == segment.id { editingSegmentID = nil }
         if save {
             controller.correctTranscript(meetingID: meetingID, segmentID: segment.id,
-                                         replacing: original, with: draft, undoManager: undoManager)
+                                         replacing: original, with: draft,
+                                         editingTranslation: wasTranslation, undoManager: undoManager)
         }
     }
 }
 
-private struct HighlightedTranscriptText: View {
+struct HighlightedTranscriptText: View {
     let source: String
     let query: String
     @Environment(\.colorScheme) private var colorScheme
@@ -170,11 +188,26 @@ private struct LiveTailText: View {
     let speakerId: UUID
     let source: AudioChannelSource
     let accentColor: Color
+    var englishOnly: Bool = false
+    var isTranslating: Bool = false
 
     var body: some View {
-        let live = captions.items.first { $0.speakerId == speakerId && $0.source == source }?.text ?? ""
+        let matching = captions.items.first { $0.speakerId == speakerId && $0.source == source }
+        let live: String = {
+            guard let matching else { return "" }
+            if englishOnly && isTranslating {
+                return matching.translatedText ?? ""
+            }
+            return matching.text
+        }()
         if live.isEmpty {
-            if !committed.isEmpty { Text(committed) }
+            if matching != nil && englishOnly && isTranslating {
+                let pending = Text(committed.isEmpty ? "Translating…" : " Translating…").italic().foregroundStyle(.tertiary)
+                let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(accentColor.opacity(0.6))
+                Text("\(committed)\(pending)\(dotSegment)")
+            } else if !committed.isEmpty {
+                Text(committed)
+            }
         } else {
             let liveSegment = Text(committed.isEmpty ? live : " " + live).foregroundStyle(.secondary)
             let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(accentColor.opacity(0.6))

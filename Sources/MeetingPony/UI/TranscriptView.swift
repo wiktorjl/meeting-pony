@@ -89,10 +89,21 @@ struct TranscriptView: View {
                                 },
                                 onCopy: {
                                     let name = meeting.speaker(for: segment.speakerId)?.label ?? "Speaker"
+                                    let copiedBody: String
+                                    if controller.englishOnlyTranscript {
+                                        copiedBody = segment.displayText(englishOnly: true)
+                                    } else if let translated = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                              !translated.isEmpty, translated != segment.text {
+                                        copiedBody = "\(segment.text)\n\(translated)"
+                                    } else {
+                                        copiedBody = segment.text
+                                    }
                                     NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString("[\(segment.formattedTime)] \(name): \(segment.text)", forType: .string)
+                                    NSPasteboard.general.setString("[\(segment.formattedTime)] \(name): \(copiedBody)", forType: .string)
                                     onToast("doc.on.doc", "Copied line")
-                                }
+                                },
+                                englishOnly: controller.englishOnlyTranscript,
+                                isTranslating: isLive && controller.isLiveTranslationEnabled
                             )
                             .id(segment.id)
                             .padding(.bottom, 6)
@@ -105,6 +116,8 @@ struct TranscriptView: View {
                                 sourceName: meeting.sourceName,
                                 showPlaceholder: meeting.segments.isEmpty,
                                 continuesLineOf: meeting.segments.last.map { ($0.speakerId, $0.source) },
+                                englishOnly: controller.englishOnlyTranscript,
+                                isTranslating: controller.isLiveTranslationEnabled,
                                 onChange: {
                                     scrollToBottomIfFollowing(proxy)
                                 }
@@ -343,14 +356,64 @@ private struct MeetingDocumentHeader: View {
                     .font(.title3.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 Rectangle().fill(AppTheme.hairline(colorScheme)).frame(height: 1)
+
+                if showEnglishOnlyControl {
+                    EnglishOnlyTogglePill(isOn: Binding(
+                        get: { controller.englishOnlyTranscript },
+                        set: { controller.englishOnlyTranscript = $0 }
+                    ))
+                }
+
+                if canOfferTranslateButton {
+                    Button {
+                        Task { await controller.translateUntranslatedSegments(in: meeting.id) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if controller.isTranslatingMeeting {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "translate")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            Text(controller.isTranslatingMeeting ? "Translating…" : "Translate to English")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(AppTheme.brandAccent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(AppTheme.brandAccent.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isTranslatingMeeting)
+                    .help("Translate this recording to English on-device")
+                }
             }
             .padding(.top, 8)
         }
     }
 
+    private var showEnglishOnlyControl: Bool {
+        meeting.hasTranslations
+            || meeting.translationTargetLanguage != nil
+            || (isLive && controller.isLiveTranslationEnabled)
+    }
+
+    private var canOfferTranslateButton: Bool {
+        guard !isLive,
+              let langID = meeting.languageIdentifier,
+              !SupportedSpeechLanguage.isEnglishLocale(langID),
+              !meeting.segments.isEmpty else { return false }
+        return meeting.segments.contains { !$0.hasTranslation }
+    }
+
     @ViewBuilder
     private var recordingDetails: some View {
         Text(meeting.createdAt.formatted(date: .abbreviated, time: .shortened))
+        if let langID = meeting.languageIdentifier, !SupportedSpeechLanguage.isEnglishLocale(langID) {
+            let short = SupportedSpeechLanguage.shortDisplayName(for: langID)
+            let translated = meeting.translationTargetLanguage != nil || meeting.hasTranslations || (isLive && controller.isLiveTranslationEnabled)
+            Label(translated ? "\(short) → English" : short, systemImage: translated ? "translate" : "globe")
+        }
         if isLive && controller.phase.isPaused {
             Label("Recording paused", systemImage: "pause.circle")
         } else if isLive && controller.isAutomaticZoomRecording {
@@ -791,6 +854,8 @@ private struct TranscriptRow: View {
     let onRename: (SpeakerProfile) -> Void
     let onReassign: (UUID) -> Void
     let onCopy: () -> Void
+    var englishOnly: Bool = false
+    var isTranslating: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
@@ -863,8 +928,27 @@ private struct TranscriptRow: View {
 
                 EditableTranscriptText(controller: controller, meetingID: meetingID, segment: segment,
                                        query: searchQuery, editingSegmentID: $editingSegmentID,
-                                       liveTail: liveTail, accentColor: speakerColor)
+                                       liveTail: liveTail, accentColor: speakerColor,
+                                       englishOnly: englishOnly, isTranslating: isTranslating)
                     .foregroundStyle(.primary.opacity(0.92))
+
+                if !englishOnly,
+                   let translated = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !translated.isEmpty,
+                   translated != segment.text {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "translate")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(AppTheme.brandAccent.opacity(0.75))
+                            .padding(.top, 3)
+                        HighlightedTranscriptText(source: translated, query: searchQuery)
+                            .font(.system(size: 13.5))
+                            .lineSpacing(3.5)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 2)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -892,6 +976,8 @@ private struct LiveCaptionsSection: View {
     let showPlaceholder: Bool
     /// Speaker/channel of the newest line; their live words render inside it instead of on a new line.
     let continuesLineOf: (speakerId: UUID, source: AudioChannelSource)?
+    var englishOnly: Bool = false
+    var isTranslating: Bool = false
     let onChange: () -> Void
 
     var body: some View {
@@ -915,12 +1001,46 @@ private struct LiveCaptionsSection: View {
                                 .textCase(.uppercase)
                                 .foregroundStyle(.tertiary)
                         }
-                        let liveSegment = Text(caption.text).foregroundStyle(.secondary)
-                        let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(color.opacity(0.6))
-                        Text("\(liveSegment)\(dotSegment)")
-                            .font(.system(size: 14.5))
-                            .lineSpacing(4.5)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if englishOnly && isTranslating {
+                            let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(color.opacity(0.6))
+                            if let translated = caption.translatedText, !translated.isEmpty {
+                                let liveSegment = Text(translated).foregroundStyle(.secondary)
+                                Text("\(liveSegment)\(dotSegment)")
+                                    .font(.system(size: 14.5))
+                                    .lineSpacing(4.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                let pending = Text("Translating…").italic().foregroundStyle(.tertiary)
+                                Text("\(pending)\(dotSegment)")
+                                    .font(.system(size: 14.5))
+                                    .lineSpacing(4.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else {
+                            let liveSegment = Text(caption.text).foregroundStyle(.secondary)
+                            let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(color.opacity(0.6))
+                            Text("\(liveSegment)\(dotSegment)")
+                                .font(.system(size: 14.5))
+                                .lineSpacing(4.5)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            if let translated = caption.translatedText,
+                               !translated.isEmpty,
+                               translated != caption.text {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "translate")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(AppTheme.brandAccent.opacity(0.75))
+                                        .padding(.top, 3)
+                                    Text(translated)
+                                        .font(.system(size: 13.5))
+                                        .lineSpacing(3.5)
+                                        .foregroundStyle(.secondary.opacity(0.85))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.top, 1)
+                            }
+                        }
                     }
                 }
                 .padding(.vertical, 10)
@@ -928,6 +1048,39 @@ private struct LiveCaptionsSection: View {
             }
         }
         .onChange(of: captions.items) { _, _ in onChange() }
+    }
+}
+
+private struct EnglishOnlyTogglePill: View {
+    @Binding var isOn: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.15)) {
+                isOn.toggle()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isOn ? "checkmark.circle.fill" : "translate")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text("English Only")
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(isOn ? .white : .secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                isOn ? AnyShapeStyle(AppTheme.brandAccent) : AnyShapeStyle(AppTheme.cardFill(colorScheme)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isOn ? Color.clear : AppTheme.hairline(colorScheme), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .help(isOn ? "Showing English translations only — click to also show original language" : "Show English translations only")
     }
 }
 

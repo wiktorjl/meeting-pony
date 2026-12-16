@@ -186,12 +186,14 @@ final class MeetingSummarizer: Sendable {
     func summarize(
         meeting: MeetingRecord,
         systemPrompt: String,
+        preferEnglishTranslation: Bool = false,
         onPartial: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
         if let reason = Self.unavailableReason { throw SummarizerError.unavailable(reason) }
         let prompt = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw SummarizerError.emptyPrompt }
-        var transcript = meeting.formattedTranscriptText()
+        let useEnglish = Self.shouldUseEnglishTranslations(for: meeting, requested: preferEnglishTranslation)
+        var transcript = meeting.formattedTranscriptText(englishOnly: useEnglish)
         guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw SummarizerError.emptyTranscript
         }
@@ -433,18 +435,21 @@ final class MeetingSummarizer: Sendable {
         isLive: Bool = false,
         question: String,
         recentQA: [MeetingQAEntry] = [],
+        preferEnglishTranslation: Bool = false,
         onPartial: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
         if let reason = Self.unavailableReason { throw SummarizerError.unavailable(reason) }
         let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanQuestion.isEmpty else { throw SummarizerError.emptyPrompt }
 
+        let useEnglish = Self.shouldUseEnglishTranslations(for: meeting, requested: preferEnglishTranslation)
         let initialBudget = qaCharacterLimit
         let (contextText, isExcerpt) = Self.selectQAContext(
             meeting: meeting,
             liveCaptions: liveCaptions,
             question: cleanQuestion,
-            budget: initialBudget
+            budget: initialBudget,
+            useEnglishTranslations: useEnglish
         )
         guard !contextText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw SummarizerError.emptyTranscript
@@ -466,7 +471,8 @@ final class MeetingSummarizer: Sendable {
                 meeting: meeting,
                 liveCaptions: liveCaptions,
                 question: cleanQuestion,
-                budget: Int(Double(initialBudget) * 0.58)
+                budget: Int(Double(initialBudget) * 0.58),
+                useEnglishTranslations: useEnglish
             )
             return try await runQA(
                 meeting: meeting,
@@ -594,25 +600,40 @@ final class MeetingSummarizer: Sendable {
             .filter { $0.count >= 2 && !qaStopWords.contains($0) }
     }
 
+    private static func shouldUseEnglishTranslations(for meeting: MeetingRecord, requested: Bool) -> Bool {
+        guard meeting.hasTranslations else { return false }
+        if requested { return true }
+        // Automatically prefer English translations when Apple Intelligence doesn't natively support the meeting language (e.g. Polish).
+        if let langID = meeting.languageIdentifier,
+           let code = Locale(identifier: langID).language.languageCode?.identifier,
+           !supportedLanguageCodes().contains(code) {
+            return true
+        }
+        return false
+    }
+
     /// Selects the full transcript when it fits in `budget`, or a chronological mix of the
     /// highest-relevance earlier turns + the full recent tail for long calls.
     private static func selectQAContext(
         meeting: MeetingRecord,
         liveCaptions: [VolatileCaption],
         question: String,
-        budget: Int
+        budget: Int,
+        useEnglishTranslations: Bool = false
     ) -> (text: String, isExcerpt: Bool) {
         var lines: [QALine] = meeting.segments.map { seg in
             let name = meeting.speaker(for: seg.speakerId)?.label ?? "Speaker"
+            let body = seg.displayText(englishOnly: useEnglishTranslations)
             return QALine(
                 speaker: name,
-                formatted: "[\(seg.formattedTime)] \(name): \(seg.text)",
-                text: seg.text,
+                formatted: "[\(seg.formattedTime)] \(name): \(body)",
+                text: body,
                 isLiveCaption: false
             )
         }
         for cap in liveCaptions.sorted(by: { $0.startTime < $1.startTime }) {
-            let trimmed = cap.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = (useEnglishTranslations ? (cap.translatedText ?? cap.text) : cap.text)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             lines.append(QALine(
                 speaker: cap.speakerLabel,

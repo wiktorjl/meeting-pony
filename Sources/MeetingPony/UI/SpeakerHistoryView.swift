@@ -200,8 +200,20 @@ private struct SpeakerHistoryTurn: View {
             .help("Show this line in the full transcript")
             .accessibilityLabel("Open transcript at \(turn.formattedTime)")
 
-            EditableTranscriptText(controller: controller, meetingID: meetingID, segment: turn,
-                                   query: query, editingSegmentID: $editingSegmentID)
+            VStack(alignment: .leading, spacing: 3) {
+                EditableTranscriptText(controller: controller, meetingID: meetingID, segment: turn,
+                                       query: query, editingSegmentID: $editingSegmentID,
+                                       englishOnly: controller.englishOnlyTranscript)
+                if !controller.englishOnlyTranscript,
+                   let translated = turn.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !translated.isEmpty,
+                   translated != turn.text {
+                    HighlightedTranscriptText(source: translated, query: query)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
             Button(action: open) {
                 Image(systemName: "arrow.up.right").foregroundStyle(.secondary)

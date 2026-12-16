@@ -65,7 +65,7 @@ struct SpeakerHistory {
         return all.compactMap { recording in
             if recording.title.localizedStandardContains(term) { return recording }
             var result = recording
-            result.turns = recording.turns.filter { $0.text.localizedStandardContains(term) }
+            result.turns = recording.turns.filter { $0.matchesSearch(term) }
             return result.turns.isEmpty ? nil : result
         }
     }

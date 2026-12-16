@@ -21,8 +21,10 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
 - **Conference Call Audio Capture (`CoreAudioProcessTap` + `MicrophoneCapture`)**:
   - Uses macOS Core Audio Process Taps (`AudioHardwareCreateProcessTap` + `CATapDescription`) to capture system or per-app call audio directly — no Screen Recording permission or third-party virtual audio drivers (like BlackHole) required.
   - Simultaneously captures your local microphone and attributes your voice to **You** while separating remote call participants.
-- **Real-Time On-Device Transcription (`SpeechAnalyzer`)**:
-  - `DictationTranscriber` (its own analyzer) streams live words every ~0.25 s, ~0.1 s behind the speaker; `SpeechTranscriber` commits clean punctuated sentences ~1 s behind. After each committed sentence the dictation analyzer is re-aligned so live text never repeats committed text.
+- **Real-Time On-Device Transcription & Live Translation (`SpeechAnalyzer` + `Translation`)**:
+  - Supports all macOS on-device speech recognition languages (54 locales across `SpeechTranscriber` and `DictationTranscriber`, including Korean, Polish, Japanese, Chinese, Spanish, French, German, and more).
+  - `DictationTranscriber` (its own analyzer) streams live words every ~0.25 s, ~0.1 s behind the speaker; `SpeechTranscriber` commits clean punctuated sentences ~1 s behind (automatically falling back to `DictationTranscriber` for locales it covers exclusively, such as Polish). After each committed sentence the dictation analyzer is re-aligned so live text never repeats committed text.
+  - On-device **Live Translate to English** translates non-English live captions and finalized turns using Apple's `Translation` framework, with an **English Only** toggle in the language menu and transcript header (also applied to copy, export, Ask, and Summary).
   - Meters, clock and live captions live in small isolated observable objects (`LiveMeters`, `LiveCaptions`) updated at 20 Hz, so live updates never re-render the whole window.
 - **Speaker Recognition (`VoiceDiarizer` + `SpeakerActivityStream`)**:
   - NVIDIA Nemotron 3 Diarization (CoreML via [FluidAudio](https://github.com/FluidInference/FluidAudio); ~190 MB downloaded once on first launch) reports who is speaking every 10 ms, ~1 s behind the audio, for up to 8 speakers per audio channel. Each committed sentence is attributed word by word and split where the speaker changes.

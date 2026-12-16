@@ -84,6 +84,7 @@ struct TranscriptSegment: Identifiable, Codable, Hashable {
     let id: UUID
     var speakerId: UUID
     var text: String
+    var translatedText: String?
     var startTime: TimeInterval
     var endTime: TimeInterval
     var timestamp: Date
@@ -94,6 +95,7 @@ struct TranscriptSegment: Identifiable, Codable, Hashable {
         id: UUID = UUID(),
         speakerId: UUID,
         text: String,
+        translatedText: String? = nil,
         startTime: TimeInterval,
         endTime: TimeInterval,
         timestamp: Date = Date(),
@@ -103,11 +105,30 @@ struct TranscriptSegment: Identifiable, Codable, Hashable {
         self.id = id
         self.speakerId = speakerId
         self.text = text
+        self.translatedText = translatedText
         self.startTime = startTime
         self.endTime = endTime
         self.timestamp = timestamp
         self.source = source
         self.confidence = confidence
+    }
+
+    var hasTranslation: Bool {
+        guard let translatedText else { return false }
+        return !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func displayText(englishOnly: Bool) -> String {
+        if englishOnly, let translatedText, !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return translatedText
+        }
+        return text
+    }
+
+    func matchesSearch(_ query: String) -> Bool {
+        if text.localizedStandardContains(query) { return true }
+        if let translatedText, translatedText.localizedStandardContains(query) { return true }
+        return false
     }
 
     var duration: TimeInterval {
@@ -138,6 +159,7 @@ struct VolatileCaption: Identifiable, Equatable {
     var speakerLabel: String
     var colorHex: String
     var text: String
+    var translatedText: String? = nil
     var startTime: TimeInterval
     var source: AudioChannelSource
 }
@@ -264,6 +286,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var summary: MeetingSummary?
     var qaHistory: [MeetingQAEntry]
     var tags: [String]
+    var languageIdentifier: String?
+    var translationTargetLanguage: String?
 
     init(
         id: UUID = UUID(),
@@ -276,7 +300,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         segments: [TranscriptSegment] = [],
         summary: MeetingSummary? = nil,
         qaHistory: [MeetingQAEntry] = [],
-        tags: [String] = []
+        tags: [String] = [],
+        languageIdentifier: String? = nil,
+        translationTargetLanguage: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -289,10 +315,13 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.summary = summary
         self.qaHistory = qaHistory
         self.tags = tags
+        self.languageIdentifier = languageIdentifier
+        self.translationTargetLanguage = translationTargetLanguage
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory, tags
+        case languageIdentifier, translationTargetLanguage
     }
 
     init(from decoder: Decoder) throws {
@@ -308,6 +337,12 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         summary = try c.decodeIfPresent(MeetingSummary.self, forKey: .summary)
         qaHistory = try c.decodeIfPresent([MeetingQAEntry].self, forKey: .qaHistory) ?? []
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        languageIdentifier = try c.decodeIfPresent(String.self, forKey: .languageIdentifier)
+        translationTargetLanguage = try c.decodeIfPresent(String.self, forKey: .translationTargetLanguage)
+    }
+
+    var hasTranslations: Bool {
+        segments.contains(where: \.hasTranslation)
     }
 
     func speaker(for id: UUID) -> SpeakerProfile? {
@@ -331,6 +366,13 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         for seg in segments {
             if var last = merged.last, last.speakerId == seg.speakerId, last.source == seg.source {
                 last.text += (last.text.hasSuffix(" ") ? "" : " ") + seg.text
+                if let nextTr = seg.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines), !nextTr.isEmpty {
+                    if let prevTr = last.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines), !prevTr.isEmpty {
+                        last.translatedText = prevTr + (prevTr.hasSuffix(" ") ? "" : " ") + nextTr
+                    } else {
+                        last.translatedText = nextTr
+                    }
+                }
                 last.endTime = max(last.endTime, seg.endTime)
                 merged[merged.count - 1] = last
             } else {
@@ -340,14 +382,21 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         if merged.count != segments.count { segments = merged }
     }
 
-    func formattedTranscriptText() -> String {
+    func formattedTranscriptText(englishOnly: Bool = false) -> String {
         segments.map { seg in
             let name = speaker(for: seg.speakerId)?.label ?? "Speaker"
+            if englishOnly {
+                return "[\(seg.formattedTime)] \(name): \(seg.displayText(englishOnly: true))"
+            }
+            if let translated = seg.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !translated.isEmpty, translated != seg.text {
+                return "[\(seg.formattedTime)] \(name): \(seg.text)\n[\(seg.formattedTime)] \(name) (EN): \(translated)"
+            }
             return "[\(seg.formattedTime)] \(name): \(seg.text)"
         }.joined(separator: "\n")
     }
 
-    func exportMarkdown() -> String {
+    func exportMarkdown(englishOnly: Bool = false) -> String {
         var lines: [String] = []
         lines.append("# \(title)")
         let df = DateFormatter()
@@ -357,6 +406,14 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         lines.append("- **Date:** \(df.string(from: createdAt))")
         lines.append("- **Duration:** \(formattedDuration)")
         lines.append("- **Source:** \(sourceName)")
+        if let langID = languageIdentifier {
+            let langName = SupportedSpeechLanguage.fullDisplayName(for: langID)
+            if translationTargetLanguage != nil || hasTranslations {
+                lines.append("- **Language:** \(langName) → English")
+            } else {
+                lines.append("- **Language:** \(langName)")
+            }
+        }
         if !speakers.isEmpty {
             lines.append("- **Participants:** \(speakers.map(\.label).joined(separator: ", "))")
         }
@@ -376,7 +433,15 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         lines.append("")
         for seg in segments {
             let name = speaker(for: seg.speakerId)?.label ?? "Speaker"
-            lines.append("**[\(seg.formattedTime)] \(name):** \(seg.text)")
+            if englishOnly {
+                lines.append("**[\(seg.formattedTime)] \(name):** \(seg.displayText(englishOnly: true))")
+            } else {
+                lines.append("**[\(seg.formattedTime)] \(name):** \(seg.text)")
+                if let translated = seg.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !translated.isEmpty, translated != seg.text {
+                    lines.append("> \(translated)")
+                }
+            }
             lines.append("")
         }
         return lines.joined(separator: "\n")
