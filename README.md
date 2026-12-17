@@ -45,7 +45,7 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
 2. Press **Record** (⌘R). Speakers and their words appear live, and you can query the call in real time from the **Ask** tab. Press **Stop** when done.
 3. Ask follow-up questions or generate a structured recap from the **Summary** tab.
 
-Meeting Pony remembers your source and microphone choices, and only you change them. An app you picked stays selected after it quits or restarts (it shows as *not running*), so a recording never widens to all system audio by itself. Every **Start Recording** command names what it will capture, such as *Zoom + My Mic*. **Also Transcribe My Microphone records your mic even when you’re muted in the call.**
+Meeting Pony remembers your source and microphone choices, and only you change them. An app you picked stays selected after it quits or restarts (it shows as *not running*), so a recording never widens to all system audio by itself. Every **Start Recording** command names what it will capture, such as *Zoom + My Mic*. **Also Transcribe My Microphone records your mic even when you’re muted in the call.** While a recording is starting, **Cancel** (⌘R) stops it before any audio is captured.
 
 **File** menu: *Transcribe Audio File…* (⌘O) and *Run Demo Call*. Right-click a recording to rename it, copy/export Markdown, or delete it.
 

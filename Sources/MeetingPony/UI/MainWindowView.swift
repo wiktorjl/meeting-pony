@@ -452,6 +452,10 @@ struct MainWindowView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 8)
+                if controller.canCancelStart {
+                    Button("Cancel") { controller.cancelStart() }
+                        .help("Cancel before recording starts (⌘R)")
+                }
 
             case .finalizing:
                 HStack(spacing: 6) {

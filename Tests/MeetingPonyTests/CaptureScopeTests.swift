@@ -74,6 +74,29 @@ struct CaptureScopeTests {
 
     @MainActor
     @Test(.enabled(if: modelsEnabled))
+    func cancellingWhileStartingOpensNoInput() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MeetingStore(directoryURL: directory)
+        let tap = RecordingTap()
+        let controller = MeetingController(store: store, systemTap: tap, zoomChanges: { AsyncStream { $0.finish() } },
+                                           sourceDiscovery: { [.allSystemAudio, .microphoneOnly] })
+        controller.captureMicrophone = false
+        controller.startLiveConferenceCall()
+        #expect(controller.phase == .starting && controller.canCancelStart)
+        controller.cancelStart()
+        let deadline = Date().addingTimeInterval(20)
+        while controller.phase != .idle && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(controller.phase == .idle && tap.started.isEmpty)
+        #expect(controller.meetings.isEmpty && controller.errorBanner == nil)
+        store.flushNow()
+        #expect(store.loadAll().isEmpty)
+    }
+
+    @MainActor
+    @Test(.enabled(if: modelsEnabled))
     func failedDeleteKeepsTheMeetingAndSaysSo() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = MeetingStore(directoryURL: directory)

@@ -515,6 +515,14 @@ final class MeetingController: ObservableObject {
         startLiveConferenceCall(source: selectedSource, includeMic: captureMicrophone, automatic: false)
     }
 
+    /// A live recording that is still starting can be cancelled. No input is open yet.
+    var canCancelStart: Bool { phase == .starting && startTask != nil }
+
+    func cancelStart() {
+        guard canCancelStart else { return }
+        startTask?.cancel()
+    }
+
     private func startLiveConferenceCall(source: AudioCaptureSource, includeMic: Bool, automatic: Bool) {
         guard phase == .idle else { return }
         errorBanner = nil
@@ -560,29 +568,10 @@ final class MeetingController: ObservableObject {
                 micDiarizer.paletteOffset = 0
                 meters.demoProgress = nil
 
-                // Start remote call tap unless user chose Microphone-Only (Room / External Speakers)
-                if !source.isMicrophoneOnly {
-                    let rTranscriber = LiveTranscriber()
-                    self.remoteTranscriber = rTranscriber
-                    try await rTranscriber.start(
-                        localeIdentifier: remoteLocale,
-                        onEvent: { [weak self] event in
-                            Task { @MainActor [weak self] in
-                                self?.handleRemoteTranscriptionEvent(event, source: .remoteCall)
-                            }
-                        },
-                        onError: { [weak self] error in
-                            Task { @MainActor [weak self] in
-                                self?.errorBanner = "Remote transcription error: \(error.localizedDescription)"
-                            }
-                        }
-                    )
-
-                    try Task.checkCancellation()
-                    try startRemoteTap(source: source, transcriber: rTranscriber)
-                }
-
-                // Start Microphone capture (always on in Mic-Only mode, or when Mic toggle is enabled)
+                // Ask for permission and prepare speech recognition before opening any input.
+                // While the toolbar shows Starting… there is only Cancel, so nothing may be
+                // captured yet; inputs open below with no suspension point before `.recording`.
+                var micTranscriber: LiveTranscriber?
                 if source.isMicrophoneOnly || includeMic {
                     let granted = await MicrophoneCapture.requestPermission()
                     try Task.checkCancellation()
@@ -603,18 +592,7 @@ final class MeetingController: ObservableObject {
                                 }
                             }
                         )
-                        try Task.checkCancellation()
-                        do {
-                            try startMicrophone(transcriber: lTranscriber)
-                        } catch {
-                            await lTranscriber.stopAndFinalize()
-                            self.localTranscriber = nil
-                            if source.isMicrophoneOnly {
-                                throw error
-                            } else {
-                                errorBanner = "Microphone couldn't start (\(error.localizedDescription)); transcribing \(source.name) only."
-                            }
-                        }
+                        micTranscriber = lTranscriber
                     } else if source.isMicrophoneOnly {
                         throw NSError(
                             domain: "MicrophoneCapture",
@@ -626,7 +604,43 @@ final class MeetingController: ObservableObject {
                     }
                 }
 
+                // Remote call audio, unless the user chose Microphone-Only (Room / External Speakers)
+                var callTranscriber: LiveTranscriber?
+                if !source.isMicrophoneOnly {
+                    let rTranscriber = LiveTranscriber()
+                    self.remoteTranscriber = rTranscriber
+                    try await rTranscriber.start(
+                        localeIdentifier: remoteLocale,
+                        onEvent: { [weak self] event in
+                            Task { @MainActor [weak self] in
+                                self?.handleRemoteTranscriptionEvent(event, source: .remoteCall)
+                            }
+                        },
+                        onError: { [weak self] error in
+                            Task { @MainActor [weak self] in
+                                self?.errorBanner = "Remote transcription error: \(error.localizedDescription)"
+                            }
+                        }
+                    )
+                    callTranscriber = rTranscriber
+                }
+
                 try Task.checkCancellation()
+                if let callTranscriber {
+                    try startRemoteTap(source: source, transcriber: callTranscriber)
+                }
+                if let micTranscriber {
+                    do {
+                        try startMicrophone(transcriber: micTranscriber)
+                    } catch {
+                        if source.isMicrophoneOnly { throw error }
+                        // Finish the unused transcriber in the background: awaiting it here
+                        // would leave the call tap running before Stop is available.
+                        self.localTranscriber = nil
+                        Task { await micTranscriber.stopAndFinalize() }
+                        errorBanner = "Microphone couldn't start (\(error.localizedDescription)); transcribing \(source.name) only."
+                    }
+                }
                 meters.start(wallClock: true)
                 phase = .recording(.liveCall(sourceName: source.name))
             } catch {
