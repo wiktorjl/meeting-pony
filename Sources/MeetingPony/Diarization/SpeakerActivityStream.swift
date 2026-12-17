@@ -1,5 +1,63 @@
+import CryptoKit
 import FluidAudio
 import Foundation
+
+/// The Nemotron 3 files Meeting Pony loads, pinned to one reviewed Hugging Face commit.
+/// FluidAudio would otherwise follow the repository's moving `main` branch, so a new
+/// install could receive different weights without an app update.
+enum SpeakerActivityModelPin {
+    static let repo = Repo.nemotron3Diarization
+    static let revision = "25a90f97f254428d4b30374b76af9c74fdee8327"
+    /// SHA-256 of every file the `.fast` preset reads, checked against the commit's object IDs.
+    static let files: [String: String] = [
+        "learnable_sil_emb.bin": "d4417b3c0eabdf7c47032fac2b5b5a7ee83d819a6ddda8fd8eaf74e2b5cc4ac7",
+        "monolithic/v2/Nemotron3Diarizer_fast.mlmodelc/analytics/coremldata.bin":
+            "f874278778095b9abfc07106fcbd0e877a8fd5dc34444c7a74331735b41eee68",
+        "monolithic/v2/Nemotron3Diarizer_fast.mlmodelc/coremldata.bin":
+            "cc3b262b0ac3028a749943bfe5b2502bd0e5d12c057b0d4d1fd2a2bbf9e4f1b2",
+        "monolithic/v2/Nemotron3Diarizer_fast.mlmodelc/model.mil":
+            "0ead6160e1152656f8c545b113c65d0ee3b73cb88dd96b8050039cdc58904ebf",
+        "monolithic/v2/Nemotron3Diarizer_fast.mlmodelc/weights/weight.bin":
+            "5efb213341eb1d772d662d852a9a9cf9f45372a599862e16035880742c491967",
+    ]
+
+    struct Mismatch: LocalizedError {
+        let errorDescription: String?
+    }
+
+    /// Point FluidAudio's downloads of this repository at the pinned commit.
+    static func apply() {
+        ModelRegistry.revisionOverrides[repo.remotePath] = revision
+    }
+
+    /// FluidAudio's default cache folder for this repository.
+    static var cacheDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("FluidAudio/Models", isDirectory: true)
+            .appendingPathComponent(repo.folderName, isDirectory: true)
+    }
+
+    /// Nil when every pinned file is present and unchanged, otherwise what is wrong.
+    static func problem(in directory: URL = cacheDirectory) -> String? {
+        for (path, expected) in files.sorted(by: { $0.key < $1.key }) {
+            guard let actual = try? sha256(of: directory.appendingPathComponent(path)) else {
+                return "\(path) is missing"
+            }
+            guard actual == expected else { return "\(path) doesn't match the pinned model" }
+        }
+        return nil
+    }
+
+    private static func sha256(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
 
 /// Loads NVIDIA Nemotron 3 Diarization (CoreML, via FluidAudio) once and shares it.
 /// Nemotron 3 is an end-to-end streaming diarizer (the successor to Streaming Sortformer): every
@@ -29,9 +87,21 @@ final class SpeakerActivityModelStore: @unchecked Sendable {
     func loadIfNeeded() -> Task<Bool, Never> {
         lock.lock(); defer { lock.unlock() }
         if let loadTask { return loadTask }
+        SpeakerActivityModelPin.apply()
         let task = Task.detached(priority: .utility) { [weak self] () -> Bool in
             do {
+                let directory = SpeakerActivityModelPin.cacheDirectory
+                let files = FileManager.default
+                if files.fileExists(atPath: directory.path), let problem = SpeakerActivityModelPin.problem(in: directory) {
+                    // Never load files that differ from the pinned commit; fetch that commit instead.
+                    NSLog("MeetingPony: discarding cached speaker activity model (\(problem))")
+                    try files.removeItem(at: directory)
+                }
                 let m = try await Nemotron3Models.loadFromHuggingFace(config: Self.config)
+                if let problem = SpeakerActivityModelPin.problem(in: directory) {
+                    try? files.removeItem(at: directory)
+                    throw SpeakerActivityModelPin.Mismatch(errorDescription: problem)
+                }
                 self?.lock.lock()
                 self?.models = m
                 self?.lock.unlock()

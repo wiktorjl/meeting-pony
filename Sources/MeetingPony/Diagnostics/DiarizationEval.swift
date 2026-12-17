@@ -26,6 +26,7 @@ enum DiarizationEval {
     }
 
     static func run(path: String, engine: String) async throws {
+        SpeakerActivityModelPin.apply()
         let audio = try loadMono16k(path)
         let t0 = Date()
         var lines: [(Float, Float, String)] = []
