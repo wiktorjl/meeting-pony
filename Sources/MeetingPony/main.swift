@@ -38,7 +38,7 @@ struct MeetingPonyApp: App {
                     Button("Stop Recording") { controller.stopRecording() }
                         .keyboardShortcut("r", modifiers: .command)
                 } else {
-                    Button("Start Recording") { controller.startLiveConferenceCall() }
+                    Button("Start Recording (\(controller.captureScopeDescription))") { controller.startLiveConferenceCall() }
                         .keyboardShortcut("r", modifiers: .command)
                         .disabled(controller.phase.isBusy)
                 }
@@ -60,7 +60,7 @@ struct MeetingPonyApp: App {
                 }
                 Button("Stop Recording") { controller.stopRecording() }
             } else {
-                Button("Start Recording") {
+                Button("Start Recording (\(controller.captureScopeDescription))") {
                     NSApp.activate(ignoringOtherApps: true)
                     controller.startLiveConferenceCall()
                 }

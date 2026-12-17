@@ -377,6 +377,7 @@ struct MainWindowView: View {
                 } else {
                     StudioEmptyView(
                         selectedSource: controller.selectedSource,
+                        scope: controller.captureScopeDescription,
                         isBusy: controller.phase.isBusy,
                         onRecord: { controller.startLiveConferenceCall() },
                         onImport: { controller.importAudioFile() },
@@ -477,7 +478,7 @@ struct MainWindowView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(AppTheme.recordingRed)
-                .help("Start transcribing \(controller.selectedSource.name) (⌘R)")
+                .help("Start transcribing \(controller.captureScopeDescription) (⌘R)")
             }
 
             if !showSpeakers, let meeting = selectedMeeting {
@@ -535,7 +536,7 @@ struct MainWindowView: View {
         Menu {
             Picker("Listen To", selection: $controller.selectedSource) {
                 ForEach(controller.availableSources) { src in
-                    Label(src.name, systemImage: src.iconName).tag(src)
+                    Label(src.isRunning ? src.name : "\(src.name) (not running)", systemImage: src.iconName).tag(src)
                 }
             }
             .pickerStyle(.inline)
@@ -544,6 +545,8 @@ struct MainWindowView: View {
                 Divider()
                 Toggle("Also Transcribe My Microphone", isOn: $controller.captureMicrophone)
                 if controller.captureMicrophone {
+                    Text("Records your mic even when you’re muted in the call.")
+                        .font(.caption)
                     Picker("Microphone Picks Up", selection: $controller.micSpeakerMode) {
                         Text("Only Me (Headset)").tag(MicSpeakerMode.onlyYou)
                         Text("Several People (Room)").tag(MicSpeakerMode.recognizeMultiple)
@@ -965,6 +968,7 @@ private struct RecordingStatusPill: View {
 
 private struct StudioEmptyView: View {
     let selectedSource: AudioCaptureSource
+    let scope: String
     let isBusy: Bool
     let onRecord: () -> Void
     let onImport: () -> Void
@@ -980,7 +984,7 @@ private struct StudioEmptyView: View {
                     Text("Start a recording")
                         .font(.system(size: 36, weight: .medium, design: .serif))
 
-                    Label(selectedSource.name, systemImage: selectedSource.iconName)
+                    Label(scope, systemImage: selectedSource.iconName)
                         .font(.callout)
                         .foregroundStyle(.white.opacity(0.84))
 

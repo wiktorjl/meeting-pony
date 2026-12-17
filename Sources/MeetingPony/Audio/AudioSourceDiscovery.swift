@@ -3,20 +3,26 @@ import CoreAudio
 import Foundation
 
 struct AudioCaptureSource: Identifiable, Hashable {
+    /// Stable across restarts and audio-state changes: "system-all", "mic-room" or "app-<bundle ID>".
     let id: String
     let name: String
     let subtitle: String
     let iconName: String
     let bundleIdentifier: String?
-    let pid: pid_t?
-    let audioProcessObjectID: AudioObjectID?
     let isAllSystemAudio: Bool
     let isMicrophoneOnly: Bool
     let isKnownConferencingApp: Bool
+    /// False for a chosen app that isn't running. It stays chosen and is tapped by bundle ID.
+    var isRunning = true
+
+    // A choice is its `id` alone, so a fresh listing (new process, different audio
+    // state) still matches what someone picked instead of looking like a new source.
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 
     static let zoom = AudioCaptureSource(
         id: "zoom-call", name: "Zoom", subtitle: "Zoom call audio", iconName: "video.fill",
-        bundleIdentifier: ZoomAudioActivity.client, pid: nil, audioProcessObjectID: nil,
+        bundleIdentifier: ZoomAudioActivity.client,
         isAllSystemAudio: false, isMicrophoneOnly: false, isKnownConferencingApp: true
     )
 
@@ -26,8 +32,6 @@ struct AudioCaptureSource: Identifiable, Hashable {
         subtitle: "Zoom, Google Meet, Teams, Browser & System Calls",
         iconName: "speaker.wave.3.fill",
         bundleIdentifier: nil,
-        pid: nil,
-        audioProcessObjectID: nil,
         isAllSystemAudio: true,
         isMicrophoneOnly: false,
         isKnownConferencingApp: true
@@ -39,12 +43,40 @@ struct AudioCaptureSource: Identifiable, Hashable {
         subtitle: "Recognizes multiple speakers from another laptop or in-person",
         iconName: "mic.and.signal.meter.fill",
         bundleIdentifier: nil,
-        pid: nil,
-        audioProcessObjectID: nil,
         isAllSystemAudio: false,
         isMicrophoneOnly: true,
         isKnownConferencingApp: true
     )
+
+    /// One app's audio. The tap finds the app's processes by bundle ID when recording starts.
+    static func app(bundleID: String, name: String, subtitle: String) -> AudioCaptureSource {
+        let known = AudioSourceDiscovery.knownApp(bundleID)
+        return AudioCaptureSource(
+            id: "app-\(bundleID)", name: known?.label ?? name, subtitle: subtitle,
+            iconName: known?.icon ?? "waveform", bundleIdentifier: bundleID,
+            isAllSystemAudio: false, isMicrophoneOnly: false, isKnownConferencingApp: known != nil
+        )
+    }
+
+    /// A choice saved by an earlier launch, before discovery has run.
+    static func saved(id: String, name: String?) -> AudioCaptureSource? {
+        switch id {
+        case allSystemAudio.id: return .allSystemAudio
+        case microphoneOnly.id: return .microphoneOnly
+        default:
+            guard id.hasPrefix("app-"), id.count > 4 else { return nil }
+            let bundleID = String(id.dropFirst(4))
+            return app(bundleID: bundleID, name: name ?? bundleID, subtitle: "").notRunning
+        }
+    }
+
+    /// The same choice while its app isn't running.
+    var notRunning: AudioCaptureSource {
+        guard let bundleIdentifier else { return self }
+        var source = Self.app(bundleID: bundleIdentifier, name: name, subtitle: "Not running")
+        source.isRunning = false
+        return source
+    }
 }
 
 enum AudioSourceDiscovery {
@@ -64,16 +96,18 @@ enum AudioSourceDiscovery {
         "com.hnc.Discord": ("Discord", "headphones")
     ]
 
+    static func knownApp(_ bundleID: String) -> (label: String, icon: String)? {
+        conferencingBundles[bundleID]
+    }
+
     static func discoverSources() -> [AudioCaptureSource] {
         var result: [AudioCaptureSource] = [.allSystemAudio, .microphoneOnly]
 
         let myPID = ProcessInfo.processInfo.processIdentifier
-        let processObjects = fetchCoreAudioProcessObjects()
-
-        var pidToObjectID: [pid_t: AudioObjectID] = [:]
-        for objID in processObjects {
+        var audioPIDs = Set<pid_t>()
+        for objID in fetchCoreAudioProcessObjects() {
             if let pid = fetchPID(for: objID), pid != myPID {
-                pidToObjectID[pid] = objID
+                audioPIDs.insert(pid)
             }
         }
 
@@ -88,40 +122,15 @@ enum AudioSourceDiscovery {
                   app.activationPolicy == .regular || conferencingBundles[bundleID] != nil
             else { continue }
 
-            let objID = pidToObjectID[app.processIdentifier]
-            if let known = conferencingBundles[bundleID] {
+            let hasAudio = audioPIDs.contains(app.processIdentifier)
+            if conferencingBundles[bundleID] != nil {
                 if seenBundleIDs.insert(bundleID).inserted {
-                    conferencingApps.append(
-                        AudioCaptureSource(
-                            id: "app-\(bundleID)-\(app.processIdentifier)",
-                            name: known.label,
-                            subtitle: objID != nil ? "Active audio session" : "Running — tap ready",
-                            iconName: known.icon,
-                            bundleIdentifier: bundleID,
-                            pid: app.processIdentifier,
-                            audioProcessObjectID: objID,
-                            isAllSystemAudio: false,
-                            isMicrophoneOnly: false,
-                            isKnownConferencingApp: true
-                        )
-                    )
+                    conferencingApps.append(.app(bundleID: bundleID, name: bundleID,
+                                                 subtitle: hasAudio ? "Active audio session" : "Running — tap ready"))
                 }
-            } else if let objID, let localizedName = app.localizedName {
+            } else if hasAudio, let localizedName = app.localizedName {
                 if seenBundleIDs.insert(bundleID).inserted {
-                    otherAudioApps.append(
-                        AudioCaptureSource(
-                            id: "app-\(bundleID)-\(app.processIdentifier)",
-                            name: localizedName,
-                            subtitle: "Active audio process",
-                            iconName: "waveform",
-                            bundleIdentifier: bundleID,
-                            pid: app.processIdentifier,
-                            audioProcessObjectID: objID,
-                            isAllSystemAudio: false,
-                            isMicrophoneOnly: false,
-                            isKnownConferencingApp: false
-                        )
-                    )
+                    otherAudioApps.append(.app(bundleID: bundleID, name: localizedName, subtitle: "Active audio process"))
                 }
             }
         }
@@ -131,6 +140,16 @@ enum AudioSourceDiscovery {
         result.append(contentsOf: conferencingApps)
         result.append(contentsOf: otherAudioApps)
         return result
+    }
+
+    /// The Core Audio process objects running these bundle IDs right now. Taps resolve them
+    /// at every start: a saved process ID goes stale when an app restarts and can be reused
+    /// by a different process.
+    static func processObjects(bundleIDs: [String]) -> [AudioObjectID] {
+        ((try? AudioHardwareSystem.shared.processes) ?? []).compactMap { process in
+            guard let id = try? process.bundleID, bundleIDs.contains(id) else { return nil }
+            return process.id
+        }
     }
 
     static func fetchCoreAudioProcessObjects() -> [AudioObjectID] {

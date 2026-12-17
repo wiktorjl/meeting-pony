@@ -52,8 +52,16 @@ final class MeetingController: ObservableObject {
     }
     @Published var selectedMeetingID: UUID?
     @Published var availableSources: [AudioCaptureSource] = [.allSystemAudio, .microphoneOnly]
-    @Published var selectedSource: AudioCaptureSource = .allSystemAudio
-    @Published var captureMicrophone: Bool = true
+    /// What a manual recording captures. Saved, and only ever changed by the person using the app.
+    @Published var selectedSource: AudioCaptureSource = .allSystemAudio {
+        didSet {
+            zoomDefaults?.set(selectedSource.id, forKey: "captureSourceID")
+            zoomDefaults?.set(selectedSource.name, forKey: "captureSourceName")
+        }
+    }
+    @Published var captureMicrophone: Bool = true {
+        didSet { zoomDefaults?.set(captureMicrophone, forKey: "captureMicrophone") }
+    }
     @Published var micSpeakerMode: MicSpeakerMode = .recognizeMultiple
     @Published var autoRecordZoom: Bool {
         didSet {
@@ -136,6 +144,7 @@ final class MeetingController: ObservableObject {
     private let micDiarizationQueue = DispatchQueue(label: "com.meetingpony.diarization.mic", qos: .userInitiated)
 
     private let systemTap: any SystemAudioTapping
+    private let sourceDiscovery: () -> [AudioCaptureSource]
     private let micCapture = MicrophoneCapture()
     private let fileStreamer = AudioFileStreamer()
     private var activeSource: AudioCaptureSource?
@@ -164,9 +173,11 @@ final class MeetingController: ObservableObject {
     init(store: MeetingStore = MeetingStore(), zoomDefaults: UserDefaults? = nil,
          systemTap: any SystemAudioTapping = CoreAudioProcessTap(),
          zoomChanges: @escaping () -> AsyncStream<ZoomCallDetector.Change> = ZoomCallDetector.changes,
-         translator: any LiveTextTranslating = AppleLiveTranslator()) {
+         translator: any LiveTextTranslating = AppleLiveTranslator(),
+         sourceDiscovery: @escaping () -> [AudioCaptureSource] = AudioSourceDiscovery.discoverSources) {
         self.store = store
         self.systemTap = systemTap
+        self.sourceDiscovery = sourceDiscovery
         self.zoomChanges = zoomChanges
         self.zoomDefaults = zoomDefaults
         self.translator = translator
@@ -180,6 +191,15 @@ final class MeetingController: ObservableObject {
         }
         englishOnlyTranscript = zoomDefaults?.bool(forKey: "englishOnlyTranscript") ?? false
         micUsesEnglish = zoomDefaults?.bool(forKey: "micUsesEnglish") ?? false
+        if let defaults = zoomDefaults {
+            if defaults.object(forKey: "captureMicrophone") != nil {
+                captureMicrophone = defaults.bool(forKey: "captureMicrophone")
+            }
+            if let savedID = defaults.string(forKey: "captureSourceID"),
+               let saved = AudioCaptureSource.saved(id: savedID, name: defaults.string(forKey: "captureSourceName")) {
+                selectedSource = saved
+            }
+        }
         recognition = SpeakerRecognition(store: store.voiceProfileStore)
         errorBanner = recognition.loadError
         PerfLog.shared.startMainThreadHeartbeat()
@@ -368,11 +388,23 @@ final class MeetingController: ObservableObject {
     // MARK: - Sources & Navigation
 
     func refreshSources() {
-        let discovered = AudioSourceDiscovery.discoverSources()
-        availableSources = discovered
-        if !discovered.contains(selectedSource) {
-            selectedSource = .allSystemAudio
+        var discovered = sourceDiscovery()
+        if let current = discovered.first(where: { $0.id == selectedSource.id }) {
+            selectedSource = current
+        } else {
+            // Never widen a choice. An app that has quit or restarted stays selected and is
+            // tapped by bundle ID; falling back to All System Audio would record other apps.
+            let kept = selectedSource.notRunning
+            discovered.append(kept)
+            selectedSource = kept
         }
+        availableSources = discovered
+    }
+
+    /// What a manual Start Recording captures, shown wherever one can be started.
+    var captureScopeDescription: String {
+        if selectedSource.isMicrophoneOnly { return "Microphone (Room)" }
+        return captureMicrophone ? "\(selectedSource.name) + My Mic" : selectedSource.name
     }
 
     @discardableResult

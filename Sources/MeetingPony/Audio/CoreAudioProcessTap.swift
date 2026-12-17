@@ -66,18 +66,13 @@ final class CoreAudioProcessTap: SystemAudioTapping {
             tapDescription = CATapDescription(monoGlobalTapButExcludeProcesses: excludeList)
         } else if let bundleID = source.bundleIdentifier {
             // macOS 26 supports bundleIDs directly so taps survive process restarts & capture helper processes (e.g. Chrome Audio Service)
+            let bundleIDs = bundleID == ZoomAudioActivity.client ? ZoomAudioActivity.bundleIDs : [bundleID]
             tapDescription = CATapDescription(monoMixdownOfProcesses: [])
-            tapDescription.bundleIDs = bundleID == ZoomAudioActivity.client ? ZoomAudioActivity.bundleIDs : [bundleID]
+            tapDescription.bundleIDs = bundleIDs
             tapDescription.isProcessRestoreEnabled = true
-            if bundleID == ZoomAudioActivity.client {
-                // Zoom can hand the call to a separate process. Resolve current
-                // IDs on every start/resume and retain the bundle IDs for restarts.
-                tapDescription.processes = ZoomAudioActivity.processes().map { $0.0.id }
-            } else if let objID = source.audioProcessObjectID ?? (source.pid.flatMap { AudioSourceDiscovery.processObjectID(forPID: $0) }) {
-                tapDescription.processes = [objID]
-            }
-        } else if let objID = source.audioProcessObjectID {
-            tapDescription = CATapDescription(monoMixdownOfProcesses: [objID])
+            // Zoom can hand the call to a separate process, and any app may have restarted since
+            // it was chosen. Resolve current processes on every start/resume, never a saved ID.
+            tapDescription.processes = AudioSourceDiscovery.processObjects(bundleIDs: bundleIDs)
         } else {
             throw CoreAudioTapError.processNotProducingAudio(source.name)
         }
