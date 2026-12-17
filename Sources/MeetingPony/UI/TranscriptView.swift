@@ -102,8 +102,7 @@ struct TranscriptView: View {
                                     NSPasteboard.general.setString("[\(segment.formattedTime)] \(name): \(copiedBody)", forType: .string)
                                     onToast("doc.on.doc", "Copied line")
                                 },
-                                englishOnly: controller.englishOnlyTranscript,
-                                isTranslating: isLive && controller.isLiveTranslationEnabled
+                                englishOnly: controller.englishOnlyTranscript
                             )
                             .id(segment.id)
                             .padding(.bottom, 6)
@@ -117,7 +116,6 @@ struct TranscriptView: View {
                                 showPlaceholder: meeting.segments.isEmpty,
                                 continuesLineOf: meeting.segments.last.map { ($0.speakerId, $0.source) },
                                 englishOnly: controller.englishOnlyTranscript,
-                                isTranslating: controller.isLiveTranslationEnabled,
                                 onChange: {
                                     scrollToBottomIfFollowing(proxy)
                                 }
@@ -855,7 +853,6 @@ private struct TranscriptRow: View {
     let onReassign: (UUID) -> Void
     let onCopy: () -> Void
     var englishOnly: Bool = false
-    var isTranslating: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
@@ -929,7 +926,7 @@ private struct TranscriptRow: View {
                 EditableTranscriptText(controller: controller, meetingID: meetingID, segment: segment,
                                        query: searchQuery, editingSegmentID: $editingSegmentID,
                                        liveTail: liveTail, accentColor: speakerColor,
-                                       englishOnly: englishOnly, isTranslating: isTranslating)
+                                       englishOnly: englishOnly)
                     .foregroundStyle(.primary.opacity(0.92))
 
                 if !englishOnly,
@@ -977,7 +974,6 @@ private struct LiveCaptionsSection: View {
     /// Speaker/channel of the newest line; their live words render inside it instead of on a new line.
     let continuesLineOf: (speakerId: UUID, source: AudioChannelSource)?
     var englishOnly: Bool = false
-    var isTranslating: Bool = false
     let onChange: () -> Void
 
     var body: some View {
@@ -991,40 +987,27 @@ private struct LiveCaptionsSection: View {
             }) { caption in
                 let color = Color(hex: caption.colorHex)
                 HStack(alignment: .top, spacing: 12) {
-                    SpeakerAvatar(initials: SpeakerProfile.initials(for: caption.speakerLabel), color: color)
+                    // Until the speaker model has heard this sentence, don't suggest who it is.
+                    SpeakerAvatar(initials: caption.isProvisional ? "…" : SpeakerProfile.initials(for: caption.speakerLabel),
+                                  color: color)
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            SpeakerHeader(name: caption.speakerLabel, time: nil)
+                            SpeakerHeader(name: caption.isProvisional ? "Identifying speaker" : caption.speakerLabel, time: nil)
                             Text("live")
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .textCase(.uppercase)
                                 .foregroundStyle(.tertiary)
                         }
-                        if englishOnly && isTranslating {
-                            let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(color.opacity(0.6))
-                            if let translated = caption.translatedText, !translated.isEmpty {
-                                let liveSegment = Text(translated).foregroundStyle(.secondary)
-                                Text("\(liveSegment)\(dotSegment)")
-                                    .font(.system(size: 14.5))
-                                    .lineSpacing(4.5)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                let pending = Text("Translating…").italic().foregroundStyle(.tertiary)
-                                Text("\(pending)\(dotSegment)")
-                                    .font(.system(size: 14.5))
-                                    .lineSpacing(4.5)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        } else {
-                            let liveSegment = Text(caption.text).foregroundStyle(.secondary)
-                            let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(color.opacity(0.6))
+                        let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(color.opacity(0.6))
+                        if let text = caption.displayText(englishOnly: englishOnly) {
+                            let liveSegment = Text(text).foregroundStyle(.secondary)
                             Text("\(liveSegment)\(dotSegment)")
                                 .font(.system(size: 14.5))
                                 .lineSpacing(4.5)
                                 .fixedSize(horizontal: false, vertical: true)
 
-                            if let translated = caption.translatedText,
+                            if !englishOnly, let translated = caption.translatedText,
                                !translated.isEmpty,
                                translated != caption.text {
                                 HStack(alignment: .top, spacing: 6) {
@@ -1040,6 +1023,12 @@ private struct LiveCaptionsSection: View {
                                 }
                                 .padding(.top, 1)
                             }
+                        } else {
+                            let pending = Text("Translating…").italic().foregroundStyle(.tertiary)
+                            Text("\(pending)\(dotSegment)")
+                                .font(.system(size: 14.5))
+                                .lineSpacing(4.5)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }

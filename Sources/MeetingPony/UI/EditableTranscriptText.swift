@@ -12,7 +12,6 @@ struct EditableTranscriptText: View {
     var liveTail: LiveCaptions?
     var accentColor: Color = .accentColor
     var englishOnly: Bool = false
-    var isTranslating: Bool = false
 
     private static let textSize: CGFloat = 14.5
     private static let lineSpacing: CGFloat = 4.5
@@ -102,7 +101,7 @@ struct EditableTranscriptText: View {
         if let liveTail {
             LiveTailText(committed: text, captions: liveTail, speakerId: segment.speakerId,
                          source: segment.source, accentColor: accentColor,
-                         englishOnly: englishOnly, isTranslating: isTranslating)
+                         englishOnly: englishOnly)
         } else {
             HighlightedTranscriptText(source: text, query: query)
         }
@@ -195,29 +194,20 @@ private struct LiveTailText: View {
     let source: AudioChannelSource
     let accentColor: Color
     var englishOnly: Bool = false
-    var isTranslating: Bool = false
 
     var body: some View {
         let matching = captions.items.first { $0.speakerId == speakerId && $0.source == source }
-        let live: String = {
-            guard let matching else { return "" }
-            if englishOnly && isTranslating {
-                return matching.translatedText ?? ""
-            }
-            return matching.text
-        }()
-        if live.isEmpty {
-            if matching != nil && englishOnly && isTranslating {
-                let pending = Text(committed.isEmpty ? "Translating…" : " Translating…").italic().foregroundStyle(.tertiary)
-                let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(accentColor.opacity(0.6))
-                Text("\(committed)\(pending)\(dotSegment)")
-            } else if !committed.isEmpty {
-                Text(committed)
-            }
-        } else {
-            let liveSegment = Text(committed.isEmpty ? live : " " + live).foregroundStyle(.secondary)
+        if let matching {
             let dotSegment = Text(" ●").font(.system(size: 7)).foregroundStyle(accentColor.opacity(0.6))
-            Text("\(committed)\(liveSegment)\(dotSegment)")
+            if let live = matching.displayText(englishOnly: englishOnly) {
+                let liveSegment = Text(committed.isEmpty ? live : " " + live).foregroundStyle(.secondary)
+                Text("\(committed)\(liveSegment)\(dotSegment)")
+            } else {
+                let pending = Text(committed.isEmpty ? "Translating…" : " Translating…").italic().foregroundStyle(.tertiary)
+                Text("\(committed)\(pending)\(dotSegment)")
+            }
+        } else if !committed.isEmpty {
+            Text(committed)
         }
     }
 }

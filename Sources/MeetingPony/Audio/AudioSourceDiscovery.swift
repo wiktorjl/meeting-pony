@@ -20,11 +20,14 @@ struct AudioCaptureSource: Identifiable, Hashable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 
-    static let zoom = AudioCaptureSource(
-        id: "zoom-call", name: "Zoom", subtitle: "Zoom call audio", iconName: "video.fill",
-        bundleIdentifier: ZoomAudioActivity.client,
-        isAllSystemAudio: false, isMicrophoneOnly: false, isKnownConferencingApp: true
-    )
+    static let zoom = app(bundleID: ZoomAudioActivity.client, name: "Zoom", subtitle: "Zoom call audio")
+
+    var isZoom: Bool { bundleIdentifier == ZoomAudioActivity.client }
+
+    var tapBundleIDs: [String] {
+        guard let bundleIdentifier else { return [] }
+        return isZoom ? ZoomAudioActivity.bundleIDs : [bundleIdentifier]
+    }
 
     static let allSystemAudio = AudioCaptureSource(
         id: "system-all",
@@ -76,6 +79,35 @@ struct AudioCaptureSource: Identifiable, Hashable {
         var source = Self.app(bundleID: bundleIdentifier, name: name, subtitle: "Not running")
         source.isRunning = false
         return source
+    }
+
+    /// System processes that play an app's call audio on its behalf.
+    /// FaceTime calls play from avconferenced, and Safari plays web audio from WebKit's GPU
+    /// process (which may include other WebKit apps' sound; there is no narrower way).
+    static let sharedAudioProcesses: [String: Set<String>] = [
+        "com.apple.FaceTime": ["com.apple.avconferenced"],
+        "com.apple.Safari": ["com.apple.WebKit.GPU"]
+    ]
+
+    /// Whether a process plays this app's audio. Chromium browsers and Electron apps (Meet,
+    /// Teams, Slack, Discord) play calls from `<app>.helper` processes, and Zoom can run a
+    /// call in one of the helper apps inside its bundle, so the app's own process is often silent.
+    /// - Parameters:
+    ///   - reportedBundleID: Core Audio's bundle ID for the process, which can be empty.
+    ///   - executablePath: The process's executable, if it could be read.
+    ///   - appBundlePaths: Where the chosen app is installed or running from.
+    func ownsProcess(reportedBundleID: String, executablePath: String?, appBundlePaths: [String]) -> Bool {
+        guard let bundleIdentifier else { return false }
+        if tapBundleIDs.contains(reportedBundleID)
+            || reportedBundleID == bundleIdentifier + ".helper"
+            || reportedBundleID.hasPrefix(bundleIdentifier + ".helper.")
+            || Self.sharedAudioProcesses[bundleIdentifier]?.contains(reportedBundleID) == true {
+            return true
+        }
+        guard let executablePath else { return false }
+        return appBundlePaths.contains { bundle in
+            !bundle.isEmpty && executablePath.hasPrefix(bundle.hasSuffix("/") ? bundle : bundle + "/")
+        }
     }
 }
 
@@ -142,14 +174,33 @@ enum AudioSourceDiscovery {
         return result
     }
 
-    /// The Core Audio process objects running these bundle IDs right now. Taps resolve them
-    /// at every start: a saved process ID goes stale when an app restarts and can be reused
-    /// by a different process.
-    static func processObjects(bundleIDs: [String]) -> [AudioObjectID] {
-        ((try? AudioHardwareSystem.shared.processes) ?? []).compactMap { process in
-            guard let id = try? process.bundleID, bundleIDs.contains(id) else { return nil }
-            return process.id
+    /// The Core Audio process objects playing this source's audio right now: the app and its
+    /// helpers (see `AudioCaptureSource.ownsProcess`). A process only gets an audio object once
+    /// it first uses audio, and a saved process ID goes stale when an app restarts and can be
+    /// reused by a different process, so taps resolve this at every start and while recording.
+    static func processObjects(for source: AudioCaptureSource, appBundlePaths: [String]) -> [AudioObjectID] {
+        guard source.bundleIdentifier != nil else { return [] }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        return ((try? AudioHardwareSystem.shared.processes) ?? []).compactMap { process in
+            guard let pid = try? process.pid, pid != myPID else { return nil }
+            let reported = (try? process.bundleID) ?? ""
+            return source.ownsProcess(reportedBundleID: reported, executablePath: executablePath(of: pid),
+                                      appBundlePaths: appBundlePaths) ? process.id : nil
         }
+    }
+
+    /// Where an app is installed, plus where its running copies launched from.
+    static func appBundlePaths(for source: AudioCaptureSource) -> [String] {
+        guard let bundleID = source.bundleIdentifier else { return [] }
+        let urls = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).compactMap(\.bundleURL)
+            + NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID)
+        return Array(Set(urls.map { $0.resolvingSymlinksInPath().path }))
+    }
+
+    static func executablePath(of pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(cString: buffer)
     }
 
     static func fetchCoreAudioProcessObjects() -> [AudioObjectID] {

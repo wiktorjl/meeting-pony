@@ -20,17 +20,19 @@ A native macOS desktop app (macOS 26+, Apple Silicon) that listens to conference
 
 - **Conference Call Audio Capture (`CoreAudioProcessTap` + `MicrophoneCapture`)**:
   - Uses macOS Core Audio Process Taps (`AudioHardwareCreateProcessTap` + `CATapDescription`) to capture system or per-app call audio directly — no Screen Recording permission or third-party virtual audio drivers (like BlackHole) required.
+  - Capturing one app includes the processes that actually play its calls: helpers inside the app (browsers and Electron apps such as Chrome, Teams, Slack and Discord, and Zoom's meeting helpers), FaceTime's `avconferenced`, and Safari's WebKit GPU process (shared with other WebKit apps). Helpers that start playing after recording begins are added within a second.
+  - If no call audio arrives in the first 15 seconds, Meeting Pony says so. macOS gives a tap without **System Audio Recording** permission silence rather than an error, which would leave only your microphone in the transcript.
   - Simultaneously captures your local microphone and attributes your voice to **You** while separating remote call participants.
 - **Real-Time On-Device Transcription & Live Translation (`SpeechAnalyzer` + `Translation`)**:
   - Supports all macOS on-device speech recognition languages (54 locales across `SpeechTranscriber` and `DictationTranscriber`, including Korean, Polish, Japanese, Chinese, Spanish, French, German, and more).
-  - `DictationTranscriber` (its own analyzer) streams live words every ~0.25 s, ~0.1 s behind the speaker; `SpeechTranscriber` commits clean punctuated sentences ~1 s behind (automatically falling back to `DictationTranscriber` for locales it covers exclusively, such as Polish). After each committed sentence the dictation analyzer is re-aligned so live text never repeats committed text.
+  - `DictationTranscriber` (its own analyzer) streams live words every ~0.25 s, ~0.1 s behind the speaker; `SpeechTranscriber` commits clean punctuated sentences ~1 s behind (automatically falling back to `DictationTranscriber` for locales it covers exclusively, such as Polish). After each committed sentence the dictation analyzer is re-aligned so live text never repeats committed text. If dictation stalls or falls half a second behind, `SpeechTranscriber`'s in-progress words fill in, so live text keeps streaming.
   - On-device **Live Translate to English** translates non-English live captions and finalized turns using Apple's `Translation` framework, with an **English Only** toggle in the language menu and transcript header (also applied to copy, export, Ask, and Summary).
   - Meters, clock and live captions live in small isolated observable objects (`LiveMeters`, `LiveCaptions`) updated at 20 Hz, so live updates never re-render the whole window.
 - **Speaker Recognition (`VoiceDiarizer` + `SpeakerActivityStream`)**:
   - NVIDIA Nemotron 3 Diarization (CoreML via [FluidAudio](https://github.com/FluidInference/FluidAudio); ~190 MB downloaded once on first launch) reports who is speaking every 10 ms, ~1 s behind the audio, for up to 8 speakers per audio channel. Each committed sentence is attributed word by word and split where the speaker changes.
   - Measured on real meeting audio (AMI), share of transcribed speech credited to the wrong person: 2.9 % for a 4-person meeting (per-sentence voiceprints: ~30 %) and 5.2 % for an 8-person mix (Streaming Sortformer, limited to 4 speakers, put ~25 % of that speech on the wrong person).
   - Falls back to per-sentence WeSpeaker embeddings, then MFCC/pitch voiceprints, if the model can't be loaded.
-  - One bubble per speaker turn: consecutive sentences from the same person merge, and their live words continue inside that bubble.
+  - One bubble per speaker turn: consecutive sentences from the same person merge, and their live words continue inside that bubble. Each new sentence starts in its own *Identifying speaker* row until the model has heard it, so a new person's first words never land in the previous speaker's bubble.
   - Mic echo gating: mic speech that overlaps voice on the system-audio channel is treated as your speakers being picked up, not a new person.
   - Click a speaker's name in the transcript to rename them or reassign that line.
   - **Remember this voice** saves a speaker profile on this Mac so Meeting Pony can recognize them in later calls, multi-speaker mic recordings, and imported audio.
@@ -160,5 +162,5 @@ MEETINGPONY_STALL_SAMPLE_DIR="$TMPDIR/stalls" MEETINGPONY_PERF_LOG="$TMPDIR/perf
 ## macOS Permissions
 
 When listening to a live conference call for the first time, macOS will prompt for:
-1. **System Audio Recording** (System Settings → Privacy & Security → Screen & System Audio Recording) — to capture audio from Zoom, Chrome/Google Meet, Teams, or Slack.
+1. **System Audio Recording** (System Settings → Privacy & Security → Screen & System Audio Recording) — to capture audio from Zoom, Chrome/Google Meet, Teams, or Slack. Without `SIGN_IDENTITY`, builds are ad-hoc signed, so macOS may treat each rebuild as a new app and give it silence even though the old entry still looks allowed. If a recording warns that no call audio arrived, remove Meeting Pony from that list and allow it again.
 2. **Microphone** — optional, to transcribe your own voice as **You**.

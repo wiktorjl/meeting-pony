@@ -45,6 +45,11 @@ final class LiveMeters: ObservableObject {
 
     private var timer: Timer?
     private var clockStart: TimeInterval?
+    private var waitingForRemoteSince: TimeInterval?
+    var waitingForRemoteAudio: Bool {
+        guard let waitingForRemoteSince else { return false }
+        return elapsedSeconds - waitingForRemoteSince >= 15
+    }
     /// When false, `elapsedSeconds` is driven externally (e.g. by file playback progress).
     private var wallClockDriven = true
 
@@ -59,6 +64,7 @@ final class LiveMeters: ObservableObject {
         guard timer == nil else { return }
         remoteAccumulator.reset()
         micAccumulator.reset()
+        waitingForRemoteSince = elapsedSeconds
         if wallClockDriven { clockStart = ProcessInfo.processInfo.systemUptime - elapsedSeconds }
         let t = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -74,6 +80,7 @@ final class LiveMeters: ObservableObject {
         }
         timer?.invalidate()
         timer = nil
+        waitingForRemoteSince = nil
         remoteLevel = 0
         micLevel = 0
         waveform = Array(repeating: 0.05, count: Self.waveformLength)
@@ -82,6 +89,7 @@ final class LiveMeters: ObservableObject {
     private func tick() {
         let r = remoteAccumulator.take()
         let m = micAccumulator.take()
+        if r > 0 { waitingForRemoteSince = nil }
         // Fast attack, ~150 ms release
         remoteLevel = r >= remoteLevel ? r : max(r, remoteLevel * 0.6)
         micLevel = m >= micLevel ? m : max(m, micLevel * 0.6)
@@ -110,10 +118,13 @@ final class LiveCaptions: ObservableObject {
         }
     }
 
-    func remove(id: String) {
-        if items.contains(where: { $0.id == id }) {
-            items.removeAll { $0.id == id }
-        }
+    /// Removes this input's caption if it belongs to `utterance` or an earlier sentence.
+    /// Speaker attribution can finish after the next sentence has started: never clear
+    /// that sentence or cancel its pending translation.
+    func remove(id: String, through utterance: Int) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id && $0.utterance <= utterance }) else { return false }
+        items.remove(at: index)
+        return true
     }
 
     func update(id: String, _ body: (inout VolatileCaption) -> Void) {

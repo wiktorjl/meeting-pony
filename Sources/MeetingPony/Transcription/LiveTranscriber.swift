@@ -19,6 +19,47 @@ struct LiveTranscriptionEvent: Sendable {
     /// Word timings (finalized sentences only), used to split a sentence between speakers.
     var words: [TimedWord] = []
     var emittedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
+    /// Numbers the sentences on this input. Live text carries the sentence it belongs to,
+    /// and a final carries the sentence it completes, whichever recognizer produced it.
+    var utterance = 0
+}
+
+/// Dictation normally leads Speech by several words. Compare their audio positions so
+/// Speech can fill in when dictation is missing, stalled or still on the last sentence.
+struct LiveResultFilter {
+    enum Engine { case dictation, speech }
+
+    private(set) var finalizedThrough: TimeInterval = 0
+    /// The sentence that live text currently belongs to.
+    private(set) var utterance = 0
+    private var dictationEnd: TimeInterval?
+    private var lastEnd: TimeInterval = 0
+    private var lastText = ""
+
+    /// Commits a sentence and returns its number. Later live text belongs to the next one.
+    @discardableResult
+    mutating func finalize(through end: TimeInterval) -> Int {
+        finalizedThrough = max(finalizedThrough, end)
+        // Dictation may already be almost a second into the next sentence.
+        // Keep its progress so Speech doesn't replay that sentence word by word.
+        lastEnd = finalizedThrough
+        lastText = ""
+        utterance += 1
+        return utterance - 1
+    }
+
+    mutating func accept(_ text: String, from engine: Engine, start: TimeInterval, end: TimeInterval) -> Bool {
+        // The two recognizers can disagree slightly on the boundary. Reject old
+        // dictation spanning a committed sentence until its analyzer has realigned.
+        guard !text.isEmpty, end > finalizedThrough, end >= lastEnd,
+              start >= finalizedThrough - 0.35 else { return false }
+        if engine == .speech, let dictationEnd, end < dictationEnd + 0.5 { return false }
+        if engine == .dictation { dictationEnd = end }
+        guard text != lastText else { return false }
+        lastEnd = end
+        lastText = text
+        return true
+    }
 }
 
 enum LiveTranscriberError: LocalizedError {
@@ -60,10 +101,7 @@ final class LiveTranscriber: @unchecked Sendable {
     private var streamStartUptime: TimeInterval?
     private var receivedFrames: Int64 = 0
 
-    // Tracks finalized watermark from SpeechTranscriber so live DictationTranscriber captions
-    // only display the fresh, unfinalized words currently being spoken.
-    private var finalizedEndTime: TimeInterval = 0
-    private var lastEmittedLiveText: String = ""
+    private var liveResults = LiveResultFilter()
 
     func start(
         localeIdentifier: String = "en_US",
@@ -109,28 +147,21 @@ final class LiveTranscriber: @unchecked Sendable {
             .unsupported
         }
 
-        let useSpeech = (speechStatus == .installed || speechStatus == .supported)
-        let useDictation = (dictStatus == .installed || dictStatus == .supported)
+        let useSpeech = speechStatus != .unsupported
+        let useDictation = dictStatus != .unsupported
 
         guard useSpeech || useDictation else {
             throw LiveTranscriberError.unsupportedLocale(localeIdentifier)
         }
 
         if useSpeech, let sTranscriber = candidateSpeech {
-            if speechStatus == .supported {
+            if speechStatus != .installed {
                 if let req = try await AssetInventory.assetInstallationRequest(supporting: [sTranscriber]) {
                     try await req.downloadAndInstall()
                 }
             }
-            if useDictation, let dTranscriber = candidateDict, dictStatus == .supported {
-                if let req = try? await AssetInventory.assetInstallationRequest(supporting: [dTranscriber]) {
-                    try? await req.downloadAndInstall()
-                }
-            }
-
-            let useDictationForLive = useDictation && candidateDict != nil
             var activeModules: [any SpeechModule] = [sTranscriber]
-            if useDictationForLive, let dTranscriber = candidateDict {
+            if useDictation, let dTranscriber = candidateDict {
                 activeModules.insert(dTranscriber, at: 0)
             }
 
@@ -141,54 +172,28 @@ final class LiveTranscriber: @unchecked Sendable {
             let speechAnalyzer = SpeechAnalyzer(modules: [sTranscriber])
             try await speechAnalyzer.prepareToAnalyze(in: bestFormat)
 
-            var dictAnalyzer: SpeechAnalyzer?
-            var dictStream: AsyncStream<AnalyzerInput>?
-            if useDictationForLive, let dTranscriber = candidateDict {
-                let da = SpeechAnalyzer(modules: [dTranscriber])
-                try await da.prepareToAnalyze(in: bestFormat)
-                let (ds, dc) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
-                dictAnalyzer = da
-                dictStream = ds
-                self.dictationAnalyzer = da
-                self.dictationContinuation = dc
-            }
-
             let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
             self.speechTranscriber = sTranscriber
-            self.dictationTranscriber = useDictationForLive ? candidateDict : nil
             self.analyzer = speechAnalyzer
             self.inputContinuation = continuation
 
-            // Stream 1: ~250 ms word-by-word live captions from DictationTranscriber.
-            if useDictationForLive, let dTranscriber = candidateDict {
-                self.dictationResultsTask = Task { [weak self] in
-                    do {
-                        for try await result in dTranscriber.results {
-                            guard let self else { break }
-                            let startSec = max(0, CMTimeGetSeconds(result.range.start))
-                            let endSec = CMTimeGetSeconds(CMTimeRangeGetEnd(result.range))
-                            if result.isFinal { continue }
-                            guard self.isFreshDictationResult(startTime: startSec) else { continue }
-
-                            let liveText = Self.cleanLiveText(String(result.text.characters))
-                            guard !liveText.isEmpty, self.recordLiveTextIfChanged(liveText) else { continue }
-                            onEvent(
-                                LiveTranscriptionEvent(
-                                    text: liveText,
-                                    startTime: startSec.isFinite ? startSec : 0,
-                                    endTime: endSec.isFinite ? max(endSec, startSec + 0.25) : startSec + 0.5,
-                                    isFinal: false,
-                                    confidence: nil
-                                )
-                            )
-                        }
-                    } catch {
-                        // Non-fatal: SpeechTranscriber stream still runs as authoritative backup
+            // This second analyzer is an optimization. Its assets or startup can
+            // fail independently of the primary recognizer (e.g. on a second input).
+            if useDictation, let dTranscriber = candidateDict {
+                do {
+                    if dictStatus != .installed,
+                       let request = try await AssetInventory.assetInstallationRequest(supporting: [dTranscriber]) {
+                        try await request.downloadAndInstall()
                     }
+                    try await startLiveDictation(dTranscriber, format: bestFormat, onEvent: onEvent)
+                } catch {
+                    try Task.checkCancellation()
+                    PerfLog.shared.log("LIVE_DICTATION_UNAVAILABLE")
                 }
             }
 
-            // Stream 2: Clean, punctuated finalized turns (and fallback volatile results) from SpeechTranscriber
+            // Speech is the only source of committed text when both engines run.
+            let dictAnalyzer = dictationAnalyzer
             self.speechResultsTask = Task { [weak self] in
                 do {
                     for try await result in sTranscriber.results {
@@ -205,13 +210,11 @@ final class LiveTranscriber: @unchecked Sendable {
                         if result.isFinal {
                             let (words, avgConf) = Self.extractTimedWords(from: result.text, fallbackStart: startSec)
 
-                            self.advanceFinalizedWatermark(endTime: endSec, text: rawText)
-                            if useDictationForLive, endSec.isFinite {
+                            let utterance = self.stateLock.withLock { self.liveResults.finalize(through: endSec) }
+                            if let dictAnalyzer, endSec.isFinite {
                                 // Re-align DictationTranscriber so its live text restarts after this sentence
                                 let through = CMTime(seconds: endSec, preferredTimescale: 16_000)
-                                if let dictAnalyzer {
-                                    Task { try? await dictAnalyzer.finalize(through: through) }
-                                }
+                                Task { try? await dictAnalyzer.finalize(through: through) }
                             }
                             onEvent(
                                 LiveTranscriptionEvent(
@@ -220,19 +223,12 @@ final class LiveTranscriber: @unchecked Sendable {
                                     endTime: endSec.isFinite ? endSec : 0.5,
                                     isFinal: true,
                                     confidence: avgConf,
-                                    words: words
+                                    words: words,
+                                    utterance: utterance
                                 )
                             )
-                        } else if !useDictationForLive {
-                            onEvent(
-                                LiveTranscriptionEvent(
-                                    text: rawText,
-                                    startTime: startSec.isFinite ? startSec : 0,
-                                    endTime: endSec.isFinite ? endSec : 0.5,
-                                    isFinal: false,
-                                    confidence: nil
-                                )
-                            )
+                        } else {
+                            self.emitLive(rawText, from: .speech, start: startSec, end: endSec, onEvent: onEvent)
                         }
                     }
                 } catch {
@@ -243,12 +239,9 @@ final class LiveTranscriber: @unchecked Sendable {
             }
 
             try await speechAnalyzer.start(inputSequence: stream)
-            if let dictAnalyzer, let dictStream {
-                try await dictAnalyzer.start(inputSequence: dictStream)
-            }
         } else if let dTranscriber = candidateDict {
             // DictationTranscriber-only path (e.g. Polish, Dutch, Russian, Turkish, etc.)
-            if dictStatus == .supported {
+            if dictStatus != .installed {
                 if let req = try await AssetInventory.assetInstallationRequest(supporting: [dTranscriber]) {
                     try await req.downloadAndInstall()
                 }
@@ -284,7 +277,7 @@ final class LiveTranscriber: @unchecked Sendable {
 
                         if result.isFinal {
                             let (words, avgConf) = Self.extractTimedWords(from: result.text, fallbackStart: startSec)
-                            self.advanceFinalizedWatermark(endTime: endSec, text: rawText)
+                            let utterance = self.stateLock.withLock { self.liveResults.finalize(through: endSec) }
                             onEvent(
                                 LiveTranscriptionEvent(
                                     text: rawText,
@@ -292,21 +285,12 @@ final class LiveTranscriber: @unchecked Sendable {
                                     endTime: endSec.isFinite ? endSec : 0.5,
                                     isFinal: true,
                                     confidence: avgConf,
-                                    words: words
+                                    words: words,
+                                    utterance: utterance
                                 )
                             )
                         } else {
-                            let liveText = Self.cleanLiveText(rawText)
-                            guard !liveText.isEmpty, self.recordLiveTextIfChanged(liveText) else { continue }
-                            onEvent(
-                                LiveTranscriptionEvent(
-                                    text: liveText,
-                                    startTime: startSec.isFinite ? startSec : 0,
-                                    endTime: endSec.isFinite ? endSec : startSec + 0.5,
-                                    isFinal: false,
-                                    confidence: nil
-                                )
-                            )
+                            self.emitLive(rawText, from: .dictation, start: startSec, end: endSec, onEvent: onEvent)
                         }
                     }
                 } catch {
@@ -317,6 +301,35 @@ final class LiveTranscriber: @unchecked Sendable {
             }
 
             try await primaryAnalyzer.start(inputSequence: stream)
+        }
+    }
+
+    private func startLiveDictation(
+        _ transcriber: DictationTranscriber,
+        format: AVAudioFormat,
+        onEvent: @escaping @Sendable (LiveTranscriptionEvent) -> Void
+    ) async throws {
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        try await analyzer.prepareToAnalyze(in: format)
+        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        try await analyzer.start(inputSequence: stream)
+        dictationAnalyzer = analyzer
+        dictationTranscriber = transcriber
+        dictationContinuation = continuation
+        dictationResultsTask = Task { [weak self] in
+            defer { continuation.finish() }
+            do {
+                for try await result in transcriber.results where !result.isFinal {
+                    guard let self else { break }
+                    self.emitLive(String(result.text.characters), from: .dictation,
+                                  start: CMTimeGetSeconds(result.range.start),
+                                  end: CMTimeGetSeconds(CMTimeRangeGetEnd(result.range)), onEvent: onEvent)
+                }
+            } catch {
+                if !Task.isCancelled && !(error is CancellationError) {
+                    PerfLog.shared.log("LIVE_DICTATION_ENDED")
+                }
+            }
         }
     }
 
@@ -381,12 +394,13 @@ final class LiveTranscriber: @unchecked Sendable {
         }
 
         continuation?.finish()
-        stateLock.lock()
-        let dictContinuation = dictationContinuation
-        dictationContinuation = nil
-        let dictAnalyzer = dictationAnalyzer
-        dictationAnalyzer = nil
-        stateLock.unlock()
+        let (dictContinuation, dictAnalyzer) = stateLock.withLock {
+            defer {
+                dictationContinuation = nil
+                dictationAnalyzer = nil
+            }
+            return (dictationContinuation, dictationAnalyzer)
+        }
         dictContinuation?.finish()
         // Live captions are no longer needed once we stop; the sentence engine produces the final text
         await dictAnalyzer?.cancelAndFinishNow()
@@ -451,11 +465,18 @@ final class LiveTranscriber: @unchecked Sendable {
         return (words, avgConf)
     }
 
-    /// A dictation result is stale if it began before the last committed sentence ended.
-    private func isFreshDictationResult(startTime: TimeInterval) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return startTime >= finalizedEndTime - 0.35
+    private func emitLive(_ text: String, from engine: LiveResultFilter.Engine, start: Double, end: Double,
+                          onEvent: @Sendable (LiveTranscriptionEvent) -> Void) {
+        let text = Self.cleanLiveText(text)
+        let start = start.isFinite ? max(0, start) : 0
+        let end = end.isFinite ? max(end, start + 0.25) : start + 0.5
+        let event: LiveTranscriptionEvent? = stateLock.withLock {
+            guard liveResults.accept(text, from: engine, start: start, end: end) else { return nil }
+            return LiveTranscriptionEvent(text: text, startTime: max(start, liveResults.finalizedThrough),
+                                          endTime: end, isFinal: false, confidence: nil,
+                                          utterance: liveResults.utterance)
+        }
+        if let event { onEvent(event) }
     }
 
     private static func cleanLiveText(_ text: String) -> String {
@@ -471,23 +492,6 @@ final class LiveTranscriber: @unchecked Sendable {
         return cleaned
     }
 
-    private func advanceFinalizedWatermark(endTime: TimeInterval, text: String) {
-        stateLock.lock()
-        finalizedEndTime = max(finalizedEndTime, endTime)
-        lastEmittedLiveText = ""
-        stateLock.unlock()
-    }
-
-    private func recordLiveTextIfChanged(_ text: String) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        if text == lastEmittedLiveText {
-            return false
-        }
-        lastEmittedLiveText = text
-        return true
-    }
-
     // MARK: - Helpers
 
     private func resetStateForStart() {
@@ -496,8 +500,7 @@ final class LiveTranscriber: @unchecked Sendable {
         streamStartUptime = nil
         receivedFrames = 0
         pendingSamples.removeAll(keepingCapacity: true)
-        finalizedEndTime = 0
-        lastEmittedLiveText = ""
+        liveResults = LiveResultFilter()
         stateLock.unlock()
     }
 

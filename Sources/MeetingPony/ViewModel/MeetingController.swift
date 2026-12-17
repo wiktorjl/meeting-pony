@@ -148,6 +148,11 @@ final class MeetingController: ObservableObject {
     private let micCapture = MicrophoneCapture()
     private let fileStreamer = AudioFileStreamer()
     private var activeSource: AudioCaptureSource?
+    /// The call or app audio a live recording captures (not the microphone), while recording.
+    var recordingCallSource: AudioCaptureSource? {
+        guard phase.isRecording, let activeSource, !activeSource.isMicrophoneOnly else { return nil }
+        return activeSource
+    }
     private var startTask: Task<Void, Never>?
     private let zoomDefaults: UserDefaults?
     private let zoomChanges: () -> AsyncStream<ZoomCallDetector.Change>
@@ -168,8 +173,6 @@ final class MeetingController: ObservableObject {
 
     @Published private(set) var activeMeetingID: UUID?
     private var localSpeakerProfile: SpeakerProfile?
-    private var cachedRemoteLiveSpeaker: SpeakerProfile?
-    private var cachedMicLiveSpeaker: SpeakerProfile?
     private var lastRemoteSpeakerPredictAt: TimeInterval = 0
     private var lastMicSpeakerPredictAt: TimeInterval = 0
 
@@ -515,8 +518,6 @@ final class MeetingController: ObservableObject {
         cancelVolatileTranslations()
         hasNotifiedMissingPackThisSession = false
         localSpeakerProfile = nil
-        cachedRemoteLiveSpeaker = nil
-        cachedMicLiveSpeaker = nil
         lastRemoteSpeakerPredictAt = 0
         lastMicSpeakerPredictAt = 0
     }
@@ -1054,60 +1055,12 @@ final class MeetingController: ObservableObject {
                         }
                     }
                     self.recognize(samples, inMeetingAt: curIdx)
-                    if let last = pieces.last { self.cachedRemoteLiveSpeaker = last.speaker }
-                    self.cancelVolatileTranslation(id: "remote")
-                    self.liveCaptions.remove(id: "remote")
+                    self.clearLiveCaption(id: "remote", through: event.utterance)
                     self.store.save(self.meetings[curIdx])
                 }
             }
         } else {
-            // Update live text IMMEDIATELY on @MainActor (<0.1ms), refresh voiceprint off-main-thread every ~0.9s
-            let displaySpeaker = cachedRemoteLiveSpeaker
-                ?? meetings[idx].speakers.first(where: { !$0.isLocalUser })
-                ?? SpeakerProfile(label: "Speaker 1", colorHex: SpeakerProfile.palette[0])
-            let existingTranslation = liveCaptions.items.first { $0.id == "remote" }?.translatedText
-
-            let caption = VolatileCaption(
-                id: "remote",
-                speakerId: displaySpeaker.id,
-                speakerLabel: meetings[idx].speaker(for: displaySpeaker.id)?.label ?? displaySpeaker.label,
-                colorHex: displaySpeaker.colorHex,
-                text: event.text,
-                translatedText: activeTranslateRemote ? existingTranslation : nil,
-                startTime: event.startTime,
-                source: source
-            )
-            liveCaptions.upsert(caption)
-            if activeTranslateRemote {
-                scheduleVolatileTranslation(
-                    captionID: "remote",
-                    text: event.text,
-                    localeIdentifier: activeRemoteLocaleIdentifier,
-                    hasExistingTranslation: existingTranslation != nil
-                )
-            }
-
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - lastRemoteSpeakerPredictAt >= 0.9 {
-                lastRemoteSpeakerPredictAt = now
-                let activeDiarizer = self.diarizer
-                diarizationQueue.async { [weak self] in
-                    let predicted = activeDiarizer.predictLiveSpeaker(startTime: event.startTime, endTime: event.endTime)
-                    Task { @MainActor [weak self] in
-                        guard let self,
-                              self.activeMeetingID == meetingID,
-                              let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-                        self.cachedRemoteLiveSpeaker = predicted
-                        self.upsertSpeaker(predicted, inMeetingAt: curIdx)
-                        let predictedLabel = self.meetings[curIdx].speaker(for: predicted.id)?.label ?? predicted.label
-                        self.liveCaptions.update(id: "remote") {
-                            $0.speakerId = predicted.id
-                            $0.speakerLabel = predictedLabel
-                            $0.colorHex = predicted.colorHex
-                        }
-                    }
-                }
-            }
+            showLiveCaption(event, source: source, inMeetingAt: idx)
         }
     }
 
@@ -1122,14 +1075,13 @@ final class MeetingController: ObservableObject {
         let echoReason = isMicEcho(event) ? "overlaps-call-audio"
             : (event.isFinal && isEchoOfRecentRemoteSegment(text: event.text, in: meetings[idx]) ? "repeats-call-text" : nil)
         if let echoReason {
-            liveCaptions.remove(id: "local")
+            clearLiveCaption(id: "local", through: event.utterance)
             // Counts only: dropped words never reach the transcript, so they must not reach a log file.
             PerfLog.shared.log("MIC_ECHO_DROPPED \(event.isFinal ? "FINAL" : "live") words=\(event.text.split(separator: " ").count) reason=\(echoReason)")
             return
         }
 
         let shouldDiarizeMic = activeSource?.isMicrophoneOnly == true || micSpeakerMode == .recognizeMultiple
-        let hasRemoteSpeech = meetings[idx].segments.contains { $0.source == .remoteCall }
 
         if shouldDiarizeMic {
             if event.isFinal {
@@ -1141,10 +1093,8 @@ final class MeetingController: ObservableObject {
                         guard let self,
                               self.activeMeetingID == meetingID,
                               let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-                        let hasRemote = self.meetings[curIdx].segments.contains { $0.source == .remoteCall }
                         for piece in pieces {
-                            let speaker = self.resolveMicSpeakerLabel(piece.speaker, hasRemoteSpeech: hasRemote, meeting: self.meetings[curIdx])
-                            self.cachedMicLiveSpeaker = speaker
+                            let speaker = self.resolveMicSpeakerLabel(piece.speaker, meeting: self.meetings[curIdx])
                             self.upsertSpeaker(speaker, inMeetingAt: curIdx)
                             if let res = self.appendOrMergeSegment(
                                 speakerId: speaker.id,
@@ -1165,61 +1115,12 @@ final class MeetingController: ObservableObject {
                             }
                         }
                         self.recognize(samples, inMeetingAt: curIdx)
-                        self.cancelVolatileTranslation(id: "local")
-                        self.liveCaptions.remove(id: "local")
+                        self.clearLiveCaption(id: "local", through: event.utterance)
                         self.store.save(self.meetings[curIdx])
                     }
                 }
             } else {
-                // Render live words IMMEDIATELY (<0.1ms) without waiting on FFT/pitch DSP
-                let displaySpeaker = cachedMicLiveSpeaker
-                    ?? meetings[idx].speakers.last
-                    ?? SpeakerProfile(label: hasRemoteSpeech ? "You (Mic)" : "Speaker 1", colorHex: SpeakerProfile.palette[0])
-                let existingTranslation = liveCaptions.items.first { $0.id == "local" }?.translatedText
-
-                let caption = VolatileCaption(
-                    id: "local",
-                    speakerId: displaySpeaker.id,
-                    speakerLabel: meetings[idx].speaker(for: displaySpeaker.id)?.label ?? displaySpeaker.label,
-                    colorHex: displaySpeaker.colorHex,
-                    text: event.text,
-                    translatedText: activeTranslateLocal ? existingTranslation : nil,
-                    startTime: event.startTime,
-                    source: .localMicrophone
-                )
-                liveCaptions.upsert(caption)
-                if activeTranslateLocal {
-                    scheduleVolatileTranslation(
-                        captionID: "local",
-                        text: event.text,
-                        localeIdentifier: activeLocalLocaleIdentifier,
-                        hasExistingTranslation: existingTranslation != nil
-                    )
-                }
-
-                let now = ProcessInfo.processInfo.systemUptime
-                if now - lastMicSpeakerPredictAt >= 0.9 {
-                    lastMicSpeakerPredictAt = now
-                    let activeMicDiarizer = self.micDiarizer
-                    micDiarizationQueue.async { [weak self] in
-                        let rawPredicted = activeMicDiarizer.predictLiveSpeaker(startTime: event.startTime, endTime: event.endTime)
-                        Task { @MainActor [weak self] in
-                            guard let self,
-                                  self.activeMeetingID == meetingID,
-                                  let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-                            let hasRemote = self.meetings[curIdx].segments.contains { $0.source == .remoteCall }
-                            let predicted = self.resolveMicSpeakerLabel(rawPredicted, hasRemoteSpeech: hasRemote, meeting: self.meetings[curIdx])
-                            self.cachedMicLiveSpeaker = predicted
-                            self.upsertSpeaker(predicted, inMeetingAt: curIdx)
-                            let predictedLabel = self.meetings[curIdx].speaker(for: predicted.id)?.label ?? predicted.label
-                            self.liveCaptions.update(id: "local") {
-                                $0.speakerId = predicted.id
-                                $0.speakerLabel = predictedLabel
-                                $0.colorHex = predicted.colorHex
-                            }
-                        }
-                    }
-                }
+                showLiveCaption(event, source: .localMicrophone, inMeetingAt: idx)
             }
             return
         }
@@ -1262,29 +1163,72 @@ final class MeetingController: ObservableObject {
                 meetings[idx].speakers[spIdx].segmentCount += 1
                 meetings[idx].speakers[spIdx].totalSpeakingSeconds += max(0.3, event.endTime - event.startTime)
             }
-            cancelVolatileTranslation(id: "local")
-            liveCaptions.remove(id: "local")
+            clearLiveCaption(id: "local", through: event.utterance)
             store.save(meetings[idx])
         } else {
-            let existingTranslation = liveCaptions.items.first { $0.id == "local" }?.translatedText
-            let caption = VolatileCaption(
-                id: "local",
-                speakerId: youProfile.id,
-                speakerLabel: meetings[idx].speaker(for: youProfile.id)?.label ?? "You",
-                colorHex: youProfile.colorHex,
-                text: event.text,
-                translatedText: activeTranslateLocal ? existingTranslation : nil,
-                startTime: event.startTime,
-                source: .localMicrophone
-            )
-            liveCaptions.upsert(caption)
-            if activeTranslateLocal {
-                scheduleVolatileTranslation(
-                    captionID: "local",
-                    text: event.text,
-                    localeIdentifier: activeLocalLocaleIdentifier,
-                    hasExistingTranslation: existingTranslation != nil
-                )
+            showLiveCaption(event, source: .localMicrophone, inMeetingAt: idx, fixedSpeaker: youProfile)
+        }
+    }
+
+    private func clearLiveCaption(id: String, through utterance: Int) {
+        if liveCaptions.remove(id: id, through: utterance) { cancelVolatileTranslation(id: id) }
+    }
+
+    /// Publish words before waiting for speaker activity. Each sentence starts in its own
+    /// provisional row until its own audio identifies a speaker, so a new person's first
+    /// words never land in the previous speaker's line, even on the same channel.
+    private func showLiveCaption(_ event: LiveTranscriptionEvent, source: AudioChannelSource,
+                                 inMeetingAt idx: Int, fixedSpeaker: SpeakerProfile? = nil) {
+        let mic = source == .localMicrophone
+        let id = mic ? "local" : "remote"
+        let translate = mic ? activeTranslateLocal : activeTranslateRemote
+        let meetingID = meetings[idx].id
+        let current = liveCaptions.items.first { $0.id == id }
+        // Results from the two recognizers can arrive out of order around a sentence end.
+        if let current, current.utterance > event.utterance { return }
+        // Keep the speaker while the recognizers trade off within one sentence.
+        let previous = current?.utterance == event.utterance ? current : nil
+        var caption = previous ?? VolatileCaption(
+            id: id, speakerId: fixedSpeaker?.id ?? UUID(),
+            speakerLabel: fixedSpeaker?.label ?? (mic ? "Microphone" : "Speaker"),
+            colorHex: fixedSpeaker?.colorHex ?? VolatileCaption.provisionalColorHex,
+            text: event.text, startTime: event.startTime, source: source, translatesToEnglish: translate,
+            utterance: event.utterance, isProvisional: fixedSpeaker == nil
+        )
+        caption.text = event.text
+        caption.startTime = min(caption.startTime, event.startTime)
+        if let speaker = meetings[idx].speaker(for: caption.speakerId) { caption.speakerLabel = speaker.label }
+        liveCaptions.upsert(caption)
+        if translate {
+            scheduleVolatileTranslation(captionID: id, text: event.text,
+                                        localeIdentifier: mic ? activeLocalLocaleIdentifier : activeRemoteLocaleIdentifier,
+                                        hasExistingTranslation: caption.translatedText != nil)
+        }
+        guard fixedSpeaker == nil else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let lastPrediction = mic ? lastMicSpeakerPredictAt : lastRemoteSpeakerPredictAt
+        let model = mic ? micDiarizer : diarizer
+        guard previous == nil || now - lastPrediction >= (model.usesSpeakerActivityModel ? 0.4 : 0.9) else { return }
+        if mic { lastMicSpeakerPredictAt = now } else { lastRemoteSpeakerPredictAt = now }
+        let queue = mic ? micDiarizationQueue : diarizationQueue
+        let utterance = event.utterance
+        let start = caption.startTime, end = event.endTime
+        queue.async { [weak self] in
+            guard let raw = model.predictLiveSpeaker(startTime: start, endTime: end) else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.activeMeetingID == meetingID,
+                      self.liveCaptions.items.contains(where: { $0.id == id && $0.utterance == utterance }),
+                      let index = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+                let speaker = mic ? self.resolveMicSpeakerLabel(raw, meeting: self.meetings[index]) : raw
+                self.upsertSpeaker(speaker, inMeetingAt: index)
+                let label = self.meetings[index].speaker(for: speaker.id)?.label ?? speaker.label
+                self.liveCaptions.update(id: id) {
+                    $0.speakerId = speaker.id
+                    $0.speakerLabel = label
+                    $0.colorHex = speaker.colorHex
+                    $0.isProvisional = false
+                }
             }
         }
     }
@@ -1307,10 +1251,9 @@ final class MeetingController: ObservableObject {
         return remoteVoiceActivity.activeFraction(from: start - 0.15, to: end) >= 0.4
     }
 
-    /// Avoids label collision with remote speakers when both System Audio and Mic have speech.
+    /// Use distinct mic labels from the first word of a call, even if the mic speaks first.
     private func resolveMicSpeakerLabel(
         _ speaker: SpeakerProfile,
-        hasRemoteSpeech: Bool,
         meeting: MeetingRecord
     ) -> SpeakerProfile {
         if let existing = meeting.speaker(for: speaker.id) {
@@ -1320,7 +1263,7 @@ final class MeetingController: ObservableObject {
             copy.isLocalUser = existing.isLocalUser
             return copy
         }
-        guard hasRemoteSpeech else { return speaker }
+        guard activeSource?.isMicrophoneOnly == false else { return speaker }
         var copy = speaker
         let existingLabels = Set(meeting.speakers.map(\.label))
         if !meeting.speakers.contains(where: \.isLocalUser) && !existingLabels.contains("You (Mic)") {

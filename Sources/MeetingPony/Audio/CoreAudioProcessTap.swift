@@ -44,6 +44,7 @@ final class CoreAudioProcessTap: SystemAudioTapping {
     private let resampler = StreamingAudioResampler()
 
     private var isRunning = false
+    private var processRefresh: Task<Void, Never>?
 
     init() {}
 
@@ -61,18 +62,16 @@ final class CoreAudioProcessTap: SystemAudioTapping {
         let myProcessObject = AudioSourceDiscovery.processObjectID(forPID: myPID)
 
         let tapDescription: CATapDescription
+        var appBundlePaths: [String] = []
         if source.isAllSystemAudio {
             let excludeList: [AudioObjectID] = myProcessObject.map { [$0] } ?? []
             tapDescription = CATapDescription(monoGlobalTapButExcludeProcesses: excludeList)
-        } else if let bundleID = source.bundleIdentifier {
-            // macOS 26 supports bundleIDs directly so taps survive process restarts & capture helper processes (e.g. Chrome Audio Service)
-            let bundleIDs = bundleID == ZoomAudioActivity.client ? ZoomAudioActivity.bundleIDs : [bundleID]
-            tapDescription = CATapDescription(monoMixdownOfProcesses: [])
-            tapDescription.bundleIDs = bundleIDs
+        } else if source.bundleIdentifier != nil {
+            appBundlePaths = AudioSourceDiscovery.appBundlePaths(for: source)
+            let processes = AudioSourceDiscovery.processObjects(for: source, appBundlePaths: appBundlePaths)
+            tapDescription = CATapDescription(monoMixdownOfProcesses: processes)
+            tapDescription.bundleIDs = source.tapBundleIDs
             tapDescription.isProcessRestoreEnabled = true
-            // Zoom can hand the call to a separate process, and any app may have restarted since
-            // it was chosen. Resolve current processes on every start/resume, never a saved ID.
-            tapDescription.processes = AudioSourceDiscovery.processObjects(bundleIDs: bundleIDs)
         } else {
             throw CoreAudioTapError.processNotProducingAudio(source.name)
         }
@@ -109,32 +108,7 @@ final class CoreAudioProcessTap: SystemAudioTapping {
         self.tapStreamFormat = sourceFormat
         self.resampler.reset()
 
-        // Read default output device UID for clock synchronization
-        let outputUID = Self.defaultOutputDeviceUID()
-
-        let tapUID = tapDescription.uuid.uuidString
-        let aggUID = "com.meetingpony.tap.aggregate.\(UUID().uuidString)"
-        var aggDict: [String: Any] = [
-            kAudioAggregateDeviceNameKey as String: "Meeting Pony Tap Device",
-            kAudioAggregateDeviceUIDKey as String: aggUID,
-            kAudioAggregateDeviceIsPrivateKey as String: true,
-            kAudioAggregateDeviceIsStackedKey as String: false,
-            kAudioAggregateDeviceTapAutoStartKey as String: true,
-            kAudioAggregateDeviceTapListKey as String: [
-                [
-                    kAudioSubTapUIDKey as String: tapUID,
-                    kAudioSubTapDriftCompensationKey as String: true
-                ]
-            ]
-        ]
-
-        if let outputUID {
-            aggDict[kAudioAggregateDeviceMainSubDeviceKey as String] = outputUID
-            aggDict[kAudioAggregateDeviceSubDeviceListKey as String] = [
-                [kAudioSubDeviceUIDKey as String: outputUID]
-            ]
-        }
-
+        let aggDict = Self.aggregateDescription(tapUID: tapDescription.uuid.uuidString)
         var createdAggID: AudioObjectID = kAudioObjectUnknown
         let aggStatus = AudioHardwareCreateAggregateDevice(aggDict as CFDictionary, &createdAggID)
         guard aggStatus == noErr, createdAggID != kAudioObjectUnknown else {
@@ -162,9 +136,39 @@ final class CoreAudioProcessTap: SystemAudioTapping {
             stop()
             throw CoreAudioTapError.failedToStartDevice(startStatus)
         }
+        if !source.isAllSystemAudio {
+            followProcesses(of: source, appBundlePaths: appBundlePaths,
+                            tap: AudioHardwareTap(id: createdTapID), initial: tapDescription.processes)
+        }
+    }
+
+    /// A process only gets an audio object once it first plays sound, so a helper that joins
+    /// the call after recording starts (or a call that moves to a new Zoom helper) isn't in the
+    /// tap yet. Process restoration only covers restarts. Update the tap without interrupting IO.
+    private func followProcesses(of source: AudioCaptureSource, appBundlePaths: [String],
+                                 tap: AudioHardwareTap, initial: [AudioObjectID]) {
+        processRefresh = Task.detached(priority: .utility) {
+            var attached = Set(initial)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                let current = Set(AudioSourceDiscovery.processObjects(for: source, appBundlePaths: appBundlePaths))
+                guard current != attached, !Task.isCancelled else { continue }
+                do {
+                    let description = try tap.description
+                    description.processes = Array(current)
+                    try tap.setDescription(description)
+                    attached = current
+                } catch {
+                    // Retry on the next pass if the process changed during the update.
+                    PerfLog.shared.log("TAP_PROCESS_REFRESH_FAILED")
+                }
+            }
+        }
     }
 
     func stop() {
+        processRefresh?.cancel()
+        processRefresh = nil
         isRunning = false
 
         if aggregateDeviceID != kAudioObjectUnknown {
@@ -214,30 +218,18 @@ final class CoreAudioProcessTap: SystemAudioTapping {
         }
     }
 
-    private static func defaultOutputDeviceUID() -> String? {
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID) == noErr,
-              deviceID != kAudioObjectUnknown else {
-            return nil
-        }
-
-        var uid: CFString?
-        var uidSize = UInt32(MemoryLayout<CFString?>.size)
-        var uidAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceUID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = withUnsafeMutablePointer(to: &uid) { ptr in
-            AudioObjectGetPropertyData(deviceID, &uidAddr, 0, nil, &uidSize, ptr)
-        }
-        guard status == noErr, let cfUID = uid else { return nil }
-        return cfUID as String
+    /// The tap is the aggregate's only input and supplies its clock. Adding the
+    /// default output device can also add a headset's microphone as input 0.
+    static func aggregateDescription(tapUID: String) -> [String: Any] {
+        [
+            kAudioAggregateDeviceNameKey as String: "Meeting Pony Tap Device",
+            kAudioAggregateDeviceUIDKey as String: "com.meetingpony.tap.aggregate.\(UUID().uuidString)",
+            kAudioAggregateDeviceIsPrivateKey as String: true,
+            kAudioAggregateDeviceIsStackedKey as String: false,
+            kAudioAggregateDeviceTapAutoStartKey as String: true,
+            kAudioAggregateDeviceTapListKey as String: [
+                [kAudioSubTapUIDKey as String: tapUID]
+            ]
+        ]
     }
 }

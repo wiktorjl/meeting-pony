@@ -6,7 +6,8 @@ import CoreAudio
 struct ZoomAudioActivity: Sendable {
     static let client = "us.zoom.xos"
     static let meeting = "us.zoom.ZoomMeeting"
-    static let bundleIDs = [client, meeting, "us.zoom.ZoomPhone", "us.zoom.ZoomHybridConf"]
+    static let meetingHelpers = [meeting, "us.zoom.ZoomHybridConf", "us.zoom.zCCIMeetingHost"]
+    static let bundleIDs = [client, "us.zoom.ZoomPhone"] + meetingHelpers
 
     private(set) var input = false
     private(set) var output = false
@@ -16,12 +17,22 @@ struct ZoomAudioActivity: Sendable {
         guard Self.bundleIDs.contains(bundleID) else { return }
         self.input = self.input || input
         self.output = self.output || output
-        if bundleID == Self.meeting && output { meetingOutput = true }
+        if Self.meetingHelpers.contains(bundleID) && output { meetingOutput = true }
+    }
+
+    /// Some helper processes have no HAL bundle ID when they first join audio.
+    /// Resolve the current PID, without accepting unrelated processes by name or prefix.
+    static func matchingBundleID(reported: String?, runningApp: @autoclosure () -> String?) -> String? {
+        let id = (reported?.isEmpty == false) ? reported : runningApp()
+        guard let id, bundleIDs.contains(id) else { return nil }
+        return id
     }
 
     static func processes() -> [(AudioHardwareProcess, String)] {
         ((try? AudioHardwareSystem.shared.processes) ?? []).compactMap { process in
-            guard let id = try? process.bundleID, bundleIDs.contains(id) else { return nil }
+            guard let id = matchingBundleID(reported: try? process.bundleID, runningApp:
+                (try? process.pid).flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+            ) else { return nil }
             return (process, id)
         }
     }
@@ -34,7 +45,9 @@ struct ZoomAudioActivity: Sendable {
         }
         // Core Audio may report the parent bundle even for the meeting helper.
         if result.output && !result.input && !result.meetingOutput {
-            result.meetingOutput = !NSRunningApplication.runningApplications(withBundleIdentifier: meeting).isEmpty
+            result.meetingOutput = meetingHelpers.contains {
+                !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
+            }
         }
         return result
     }

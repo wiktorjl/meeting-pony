@@ -331,6 +331,10 @@ struct MainWindowView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
+                if let source = controller.recordingCallSource {
+                    CallAudioNotice(meters: controller.meters, source: source)
+                }
+
                 if let notice = controller.translationPackNotice {
                     TranslationNoticeStrip(
                         message: notice,
@@ -1033,6 +1037,33 @@ private struct StudioEmptyView: View {
 }
 
 // MARK: - Error Banner
+
+/// A tap without System Audio Recording permission records silence instead of failing, so
+/// only the microphone would be transcribed. Say so when no call audio has arrived.
+private struct CallAudioNotice: View {
+    @ObservedObject var meters: LiveMeters
+    let source: AudioCaptureSource
+    @State private var dismissed = false
+
+    private var message: String {
+        let permission = "Meeting Pony is allowed in System Settings → Privacy & Security → Screen & System Audio Recording. A rebuilt copy may need to be removed from that list and allowed again."
+        if source.isZoom {
+            return "No Zoom audio yet. If others are speaking, check that Zoom has joined computer audio and that \(permission)"
+        }
+        let name = source.isAllSystemAudio ? "system audio" : "audio from \(source.name)"
+        return "No \(name) yet. If others are speaking, check that \(permission)"
+    }
+
+    var body: some View {
+        if !dismissed && meters.waitingForRemoteAudio {
+            ErrorStrip(message: message) {
+                dismissed = true
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+        }
+    }
+}
 
 private struct ErrorStrip: View {
     let message: String

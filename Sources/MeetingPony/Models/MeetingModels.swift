@@ -162,6 +162,22 @@ struct VolatileCaption: Identifiable, Equatable {
     var translatedText: String? = nil
     var startTime: TimeInterval
     var source: AudioChannelSource
+    /// Set for this input only. An English microphone can accompany a translated call.
+    var translatesToEnglish = false
+    /// The sentence on this input that the words belong to (see `LiveTranscriptionEvent`).
+    var utterance = 0
+    /// True until the speaker model has heard enough of this sentence to say who is talking.
+    /// Until then it has its own row and never joins another speaker's line.
+    var isProvisional = false
+
+    static let provisionalColorHex = "#8E8E93"
+
+    /// Nil means this caption is waiting for its first translation.
+    func displayText(englishOnly: Bool) -> String? {
+        guard englishOnly && translatesToEnglish else { return text }
+        guard let translatedText, !translatedText.isEmpty else { return nil }
+        return translatedText
+    }
 }
 
 // MARK: - Summary
