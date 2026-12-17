@@ -7,6 +7,7 @@ final class MeetingStore: @unchecked Sendable {
     private let pendingLock = NSLock()
     private var pending: [UUID: MeetingRecord] = [:]
     private var flushScheduled = false
+    private var writeFailureHandler: (@MainActor @Sendable (String) -> Void)?
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -34,6 +35,13 @@ final class MeetingStore: @unchecked Sendable {
         self.decoder.dateDecodingStrategy = .iso8601
 
         try? FileManager.default.createDirectory(at: self.directoryURL, withIntermediateDirectories: true)
+    }
+
+    /// Reports background save failures on the main actor, so they never pass silently.
+    func onWriteFailure(_ handler: @escaping @MainActor @Sendable (String) -> Void) {
+        pendingLock.lock()
+        writeFailureHandler = handler
+        pendingLock.unlock()
     }
 
     func loadAll() -> [MeetingRecord] {
@@ -76,19 +84,38 @@ final class MeetingStore: @unchecked Sendable {
         let batch = pending
         pending.removeAll()
         flushScheduled = false
+        let report = writeFailureHandler
         pendingLock.unlock()
+        var failed: [(title: String, error: Error)] = []
         for (id, meeting) in batch {
-            guard let data = try? encoder.encode(meeting) else { continue }
-            try? data.write(to: fileURL(for: id), options: [.atomic])
+            do {
+                let data = try encoder.encode(meeting)
+                try data.write(to: fileURL(for: id), options: [.atomic])
+            } catch {
+                failed.append((meeting.title, error))
+            }
+        }
+        if let first = failed.first, let report {
+            let others = failed.count > 1 ? " and \(failed.count - 1) other recording(s)" : ""
+            let message = "Couldn’t save “\(first.title)”\(others). \(first.error.localizedDescription)"
+            Task { @MainActor in report(message) }
         }
     }
 
-    func delete(id: UUID) {
-        pendingLock.lock()
-        pending[id] = nil
-        pendingLock.unlock()
-        let url = fileURL(for: id)
-        try? FileManager.default.removeItem(at: url)
+    /// Deletes a meeting's file once any save already in progress has finished, so an older
+    /// save can't recreate it. Throws if the file can't be removed; the meeting then still exists.
+    func delete(id: UUID) throws {
+        try ioQueue.sync {
+            do {
+                try FileManager.default.removeItem(at: fileURL(for: id))
+            } catch CocoaError.fileNoSuchFile {
+                // Never written, or already gone.
+            }
+            // Only after removal: a failed delete keeps the newest unsaved version queued.
+            pendingLock.lock()
+            pending[id] = nil
+            pendingLock.unlock()
+        }
     }
 
     private func fileURL(for id: UUID) -> URL {

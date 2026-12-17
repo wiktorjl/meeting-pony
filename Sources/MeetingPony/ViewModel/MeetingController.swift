@@ -210,6 +210,9 @@ final class MeetingController: ObservableObject {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
             storeRef.flushNow()
         }
+        store.onWriteFailure { [weak self] message in
+            self?.errorBanner = message
+        }
         let profiles = recognition.profiles
         meetings = store.loadAll().map { record in
             var m = record
@@ -407,13 +410,20 @@ final class MeetingController: ObservableObject {
         return captureMicrophone ? "\(selectedSource.name) + My Mic" : selectedSource.name
     }
 
+    /// Removes the meeting from disk first. If that fails it stays listed and saved, and the
+    /// error is shown, rather than reporting a deletion that would be undone at the next launch.
     @discardableResult
     func deleteMeeting(id: UUID) -> MeetingRecord? {
         guard activeMeetingID != id,
               let idx = meetings.firstIndex(where: { $0.id == id }) else { return nil }
+        do {
+            try store.delete(id: id)
+        } catch {
+            errorBanner = "Couldn’t delete “\(meetings[idx].title)”. It’s still saved on this Mac. \(error.localizedDescription)"
+            return nil
+        }
         let removed = meetings.remove(at: idx)
         if recognition.meetingID == id { recognition.beginMeeting(nil) }
-        store.delete(id: id)
         if selectedMeetingID == id {
             if idx < meetings.count {
                 selectedMeetingID = meetings[idx].id
@@ -623,9 +633,9 @@ final class MeetingController: ObservableObject {
                 await cleanupCaptureHardware()
                 if let failedID = activeMeetingID,
                    let idx = meetings.firstIndex(where: { $0.id == failedID }),
-                   meetings[idx].segments.isEmpty {
+                   meetings[idx].segments.isEmpty,
+                   (try? store.delete(id: failedID)) != nil {
                     meetings.remove(at: idx)
-                    store.delete(id: failedID)
                     selectedMeetingID = meetings.first?.id
                 }
                 activeMeetingID = nil

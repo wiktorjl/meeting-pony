@@ -71,4 +71,31 @@ struct CaptureScopeTests {
         reopened.captureMicrophone = true
         #expect(reopened.captureScopeDescription == "Example Call + My Mic")
     }
+
+    @MainActor
+    @Test(.enabled(if: modelsEnabled))
+    func failedDeleteKeepsTheMeetingAndSaysSo() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = MeetingStore(directoryURL: directory)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let controller = MeetingController(store: store, systemTap: RecordingTap(),
+                                           zoomChanges: { AsyncStream { $0.finish() } },
+                                           sourceDiscovery: { [.allSystemAudio, .microphoneOnly] })
+        let meeting = MeetingRecord(title: "Board call")
+        controller.meetings = [meeting]
+        store.save(meeting)
+        store.flushNow()
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        #expect(controller.deleteMeeting(id: meeting.id) == nil)
+        #expect(controller.meetings.map(\.id) == [meeting.id])
+        #expect(controller.errorBanner?.contains("Couldn’t delete “Board call”") == true)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        #expect(controller.deleteMeeting(id: meeting.id)?.id == meeting.id)
+        #expect(controller.meetings.isEmpty && store.loadAll().isEmpty)
+    }
 }
