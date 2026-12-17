@@ -8,6 +8,7 @@
 #
 # NOTARY_PROFILE is a keychain profile created once with:
 #   xcrun notarytool store-credentials meetingpony --apple-id you@example.com --team-id TEAMID
+# EXPECT_TEAM_ID makes the final check also require that team's signature and a stapled ticket.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,6 +23,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT_DIR/scripts/bundle.sh"
 fi
 [ -d "$APP_PATH" ] || { echo "error: $APP_PATH not found" >&2; exit 1; }
+# Hardened runtime first; the team and notarization ticket are checked after notarizing.
+EXPECT_TEAM_ID="" "$ROOT_DIR/scripts/verify-signature.sh" "$APP_PATH" >/dev/null
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")"
 ARCH="$(lipo -archs "$APP_PATH/Contents/MacOS/$APP_NAME" | tr ' ' '-')"
@@ -74,6 +77,9 @@ if [ -n "$NOTARY_PROFILE" ]; then
     notarize "$DMG_PATH"
     xcrun stapler staple "$DMG_PATH"
 fi
+
+# Check the app exactly as packaged: hardened runtime always, plus team and ticket when expected.
+"$ROOT_DIR/scripts/verify-signature.sh" "$APP_PATH"
 
 # --- Zip (e.g. for GitHub Releases / Homebrew casks) ---
 echo "Creating $(basename "$ZIP_PATH")..."

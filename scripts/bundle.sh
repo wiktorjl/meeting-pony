@@ -14,7 +14,7 @@ VERSION="${VERSION:-1.0.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 1)}"
 
 # Signing identity: "-" = ad-hoc (local use). Set SIGN_IDENTITY="Developer ID Application: Name (TEAMID)"
-# to sign with hardened runtime for distribution and notarization.
+# for distribution and notarization. Both are signed with the hardened runtime (see scripts/sign.sh).
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 echo "Building ${APP_NAME} ${VERSION} (${BUILD_NUMBER}) (release)..."
@@ -134,20 +134,7 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
 </plist>
 EOF
 
-if [ "$SIGN_IDENTITY" = "-" ]; then
-    # Ad-hoc codesign so macOS permissions (Microphone & System Audio Capture) bind cleanly
-    echo "Signing ad-hoc (not notarizable; set SIGN_IDENTITY for distribution)"
-    codesign --force --deep --sign - "$BUNDLE_DIR"
-else
-    # Developer ID: sign nested bundles first, then the app, with hardened runtime + secure timestamp
-    echo "Signing with: $SIGN_IDENTITY"
-    ENTITLEMENTS="$ROOT_DIR/scripts/MeetingPony.entitlements"
-    find "$RESOURCES_DIR" -name "*.bundle" -maxdepth 1 -print0 | while IFS= read -r -d '' b; do
-        codesign --force --timestamp --sign "$SIGN_IDENTITY" "$b"
-    done
-    codesign --force --timestamp --options runtime \
-        --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$BUNDLE_DIR"
-fi
-codesign --verify --strict --verbose=1 "$BUNDLE_DIR"
+# Always signed with the hardened runtime, ad-hoc included, and verified before use.
+SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT_DIR/scripts/sign.sh" "$BUNDLE_DIR"
 
 echo "Bundled successfully at: $BUNDLE_DIR"
