@@ -8,7 +8,9 @@
 #
 # NOTARY_PROFILE is a keychain profile created once with:
 #   xcrun notarytool store-credentials meetingpony --apple-id you@example.com --team-id TEAMID
+# NOTARY_KEYCHAIN selects a keychain other than the default for that profile (used by CI).
 # EXPECT_TEAM_ID makes the final check also require that team's signature and a stapled ticket.
+# SKIP_BUILD=1 packages an existing build/MeetingPony.app (it must already be signed).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,6 +20,7 @@ APP_PATH="$ROOT_DIR/build/${APP_NAME}.app"
 DIST_DIR="$ROOT_DIR/dist"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
+NOTARY_KEYCHAIN="${NOTARY_KEYCHAIN:-}"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT_DIR/scripts/bundle.sh"
@@ -37,8 +40,11 @@ rm -f "$DMG_PATH" "$ZIP_PATH"
 
 notarize() {
     local file="$1"
+    local keychain=()
+    [ -z "$NOTARY_KEYCHAIN" ] || keychain=(--keychain "$NOTARY_KEYCHAIN")
     echo "Notarizing $(basename "$file")..."
-    xcrun notarytool submit "$file" --keychain-profile "$NOTARY_PROFILE" --wait
+    # `stapler staple` below fails unless Apple accepted the submission.
+    xcrun notarytool submit "$file" --keychain-profile "$NOTARY_PROFILE" ${keychain[@]+"${keychain[@]}"} --wait
 }
 
 # Notarize the app first (via zip) so the stapled ticket travels inside both the DMG and the zip.
@@ -76,6 +82,7 @@ fi
 if [ -n "$NOTARY_PROFILE" ]; then
     notarize "$DMG_PATH"
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH" >/dev/null
 fi
 
 # Check the app exactly as packaged: hardened runtime always, plus team and ticket when expected.

@@ -116,6 +116,21 @@ NOTARY_PROFILE=meetingpony EXPECT_TEAM_ID=TEAMID VERSION=1.2.0 ./scripts/package
 
 Every build, ad-hoc included, is signed with the hardened runtime by `scripts/sign.sh`, and `scripts/verify-signature.sh` refuses a bundle without it. Without the hardened runtime, other software on the Mac could load code into Meeting Pony and use the microphone and system-audio permissions you granted it.
 
+### Releases
+
+Every push to `main` updates the rolling **Latest Build** pre-release, and a `v*` tag publishes a versioned release. The build job has read-only repository access. A separate publish job verifies the build, then signs and publishes it. To ship Developer ID-signed, notarized releases, add these repository secrets:
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_CERTIFICATE_P12` | Base64 of your *Developer ID Application* certificate exported as `.p12` |
+| `MACOS_CERTIFICATE_PASSWORD` | Password of that `.p12` |
+| `MACOS_SIGN_IDENTITY` | e.g. `Developer ID Application: Your Name (TEAMID)` |
+| `NOTARY_APPLE_ID` | Apple ID used for notarization |
+| `NOTARY_TEAM_ID` | Your Team ID |
+| `NOTARY_PASSWORD` | An app-specific password for that Apple ID |
+
+With them, a release is published only if signing, notarization and the Gatekeeper check all pass. Without them, releases stay ad-hoc signed (with the hardened runtime) and their notes explain **Open Anyway**.
+
 ### Diagnostics
 
 ```bash
