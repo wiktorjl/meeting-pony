@@ -288,6 +288,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var tags: [String]
     var languageIdentifier: String?
     var translationTargetLanguage: String?
+    /// Last time someone corrected the transcript (text, translation or speaker).
+    var editedAt: Date?
 
     init(
         id: UUID = UUID(),
@@ -302,7 +304,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         qaHistory: [MeetingQAEntry] = [],
         tags: [String] = [],
         languageIdentifier: String? = nil,
-        translationTargetLanguage: String? = nil
+        translationTargetLanguage: String? = nil,
+        editedAt: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -317,11 +320,12 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.tags = tags
         self.languageIdentifier = languageIdentifier
         self.translationTargetLanguage = translationTargetLanguage
+        self.editedAt = editedAt
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory, tags
-        case languageIdentifier, translationTargetLanguage
+        case languageIdentifier, translationTargetLanguage, editedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -339,10 +343,17 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         languageIdentifier = try c.decodeIfPresent(String.self, forKey: .languageIdentifier)
         translationTargetLanguage = try c.decodeIfPresent(String.self, forKey: .translationTargetLanguage)
+        editedAt = try c.decodeIfPresent(Date.self, forKey: .editedAt)
     }
 
     var hasTranslations: Bool {
         segments.contains(where: \.hasTranslation)
+    }
+
+    /// The summary was generated before the last correction, so it may still quote old wording.
+    var summaryPredatesEdits: Bool {
+        guard let summary, let editedAt else { return false }
+        return editedAt > summary.generatedAt
     }
 
     func speaker(for id: UUID) -> SpeakerProfile? {
@@ -425,6 +436,10 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         if let summary, !summary.text.isEmpty {
             lines.append("## Summary")
             lines.append("")
+            if summaryPredatesEdits {
+                lines.append("> Generated before the transcript was last edited, so it may include wording that was since corrected.")
+                lines.append("")
+            }
             lines.append(summary.text)
             lines.append("")
         }

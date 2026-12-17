@@ -51,6 +51,12 @@ struct EditableTranscriptText: View {
                         .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.accentColor, lineWidth: 1.5))
                         .padding(.horizontal, -7)
                     HStack {
+                        if editingTranslatedText {
+                            // Someone scrubbing a line should know the original wording stays.
+                            Text("Edits the English translation. The original line is unchanged.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Button("Cancel") { finish(save: false) }
                             .help("Cancel edit (Esc)")

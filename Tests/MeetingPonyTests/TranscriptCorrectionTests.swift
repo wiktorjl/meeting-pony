@@ -58,4 +58,55 @@ struct TranscriptCorrectionTests {
         store.flushNow()
         #expect(store.loadAll().first?.segments.first?.text == "T3 code Next sentence.")
     }
+
+    /// Translates one superseded wording slowly and fails for everything else.
+    private struct ScriptedTranslator: LiveTextTranslating {
+        struct Unavailable: Error {}
+
+        func availability(for localeIdentifier: String) async -> (sourceIdentifier: String?, state: TranslationAvailabilityState) {
+            ("pl", .installed)
+        }
+
+        func translate(_ text: String, fromLocale localeIdentifier: String) async throws -> String {
+            guard text == "Nowy tekst" else { throw Unavailable() }
+            try await Task.sleep(for: .milliseconds(200))
+            return "New text"
+        }
+    }
+
+    @MainActor
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MEETINGPONY_TEST_MODELS"] == "1"))
+    func editsNeverLeaveATranslationOfOldWording() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MeetingStore(directoryURL: directory)
+        let controller = MeetingController(store: store, zoomChanges: { AsyncStream { $0.finish() } },
+                                           translator: ScriptedTranslator())
+        let speaker = SpeakerProfile(label: "Ola", colorHex: SpeakerProfile.palette[0])
+        let line = TranscriptSegment(speakerId: speaker.id, text: "Stary tekst", translatedText: "Old text",
+                                     startTime: 0, endTime: 2)
+        let meeting = MeetingRecord(speakers: [speaker], segments: [line],
+                                    languageIdentifier: "pl_PL", translationTargetLanguage: "en")
+        controller.meetings = [meeting]
+
+        controller.correctTranscript(meetingID: meeting.id, segmentID: line.id, replacing: "Stary tekst", with: "Nowy tekst")
+        #expect(controller.meetings[0].segments[0].translatedText == nil)
+        // Edit again while the first wording is still being translated, and let that translation fail.
+        controller.correctTranscript(meetingID: meeting.id, segmentID: line.id, replacing: "Nowy tekst", with: "Ostatni tekst")
+        await controller.drainPendingTranslations()
+
+        let edited = controller.meetings[0]
+        #expect(edited.segments[0].text == "Ostatni tekst" && edited.segments[0].translatedText == nil)
+        let english = edited.exportMarkdown(englishOnly: true)
+        #expect(english.contains("Ostatni tekst") && !english.contains("Old text") && !english.contains("New text"))
+        #expect(edited.editedAt != nil)
+
+        // A translated line is translated again after an edit even if the meeting never
+        // recorded a target language.
+        let older = MeetingRecord(speakers: [speaker], segments: [line], languageIdentifier: "pl_PL")
+        controller.meetings = [older]
+        controller.correctTranscript(meetingID: older.id, segmentID: line.id, replacing: "Stary tekst", with: "Nowy tekst")
+        await controller.drainPendingTranslations()
+        #expect(controller.meetings[0].segments[0].translatedText == "New text")
+    }
 }

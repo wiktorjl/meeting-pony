@@ -311,6 +311,14 @@ struct SummaryPanelView: View {
                 .padding(.vertical, 5)
                 .background(AppTheme.cardFill(colorScheme), in: Capsule())
 
+                if meeting.summaryPredatesEdits {
+                    Label("Generated before the transcript was last edited. Regenerate to include the corrections.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 MarkdownText(text: summary.text)
             }
         } else if let reason = unavailableReason {

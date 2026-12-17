@@ -160,6 +160,9 @@ final class MeetingController: ObservableObject {
     private var activeTranslateRemote: Bool = false
     private var activeTranslateLocal: Bool = false
     private var segmentTranslationTail: Task<Void, Never>?
+    /// Bumped when a line's original text is edited, so translations of the old wording,
+    /// including ones still in flight, are discarded instead of reaching copies and exports.
+    private var translationRevisions: [UUID: Int] = [:]
     private var volatileTranslationTasks: [String: Task<Void, Never>] = [:]
     private var hasNotifiedMissingPackThisSession = false
 
@@ -362,7 +365,8 @@ final class MeetingController: ObservableObject {
                 let translated = try await translator.translate(text, fromLocale: localeID)
                 guard !translated.isEmpty,
                       let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
-                      let sIdx = meetings[mIdx].segments.firstIndex(where: { $0.id == segID }) else { continue }
+                      let sIdx = meetings[mIdx].segments.firstIndex(where: { $0.id == segID }),
+                      meetings[mIdx].segments[sIdx].text == text else { continue }  // edited meanwhile
                 meetings[mIdx].segments[sIdx].translatedText = translated
                 meetings[mIdx].translationTargetLanguage = "en"
             } catch {
@@ -1418,12 +1422,14 @@ final class MeetingController: ObservableObject {
 
         let previous = segmentTranslationTail
         let translator = self.translator
+        let revision = translationRevisions[segmentID, default: 0]
         segmentTranslationTail = Task { @MainActor [weak self] in
             if let previous { await previous.value }
             guard let self else { return }
             do {
                 let translated = try await translator.translate(trimmed, fromLocale: localeIdentifier)
                 guard !translated.isEmpty,
+                      self.translationRevisions[segmentID, default: 0] == revision,
                       let mIdx = self.meetings.firstIndex(where: { $0.id == meetingID }),
                       let sIdx = self.meetings[mIdx].segments.firstIndex(where: { $0.id == segmentID }) else { return }
 
@@ -1652,6 +1658,7 @@ final class MeetingController: ObservableObject {
                   existing == original || existing.hasPrefix(original + " ") else { return }
             let corrected = correction + existing.dropFirst(original.count)
             meetings[m].segments[s].translatedText = corrected
+            meetings[m].editedAt = Date()
             store.save(meetings[m])
 
             undoManager?.registerUndo(withTarget: self) { [weak undoManager] controller in
@@ -1666,10 +1673,16 @@ final class MeetingController: ObservableObject {
         guard let corrected = meetings[m].segments[s].correctedText(replacing: original, with: draft) else { return }
 
         let previous = meetings[m].segments[s].text
+        let hadTranslation = meetings[m].segments[s].hasTranslation
         meetings[m].segments[s].text = corrected
+        // The translation described the old wording. Drop it until the corrected line is
+        // translated, so a failed or late translation can't put the old words back.
+        translationRevisions[segmentID, default: 0] += 1
+        meetings[m].segments[s].translatedText = nil
+        meetings[m].editedAt = Date()
         store.save(meetings[m])
 
-        if meetings[m].translationTargetLanguage != nil || meetings[m].segments[s].hasTranslation,
+        if meetings[m].translationTargetLanguage != nil || hadTranslation,
            let localeID = meetings[m].languageIdentifier,
            !SupportedSpeechLanguage.isEnglishLocale(localeID) {
             enqueueSegmentTranslation(
@@ -1696,6 +1709,7 @@ final class MeetingController: ObservableObject {
         meetings[mIdx].segments[segIdx].speakerId = newSpeakerID
         meetings[mIdx].coalesceSpeakerTurns()
         recomputeSpeakerStats(inMeetingAt: mIdx)
+        meetings[mIdx].editedAt = Date()
         store.save(meetings[mIdx])
     }
 
