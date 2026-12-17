@@ -205,6 +205,12 @@ final class MeetingController: ObservableObject {
         }
         recognition = SpeakerRecognition(store: store.voiceProfileStore)
         errorBanner = recognition.loadError
+        if autoRecordZoom, errorBanner == nil {
+            // Said at every launch: any app running as this user can change the saved setting.
+            errorBanner = includeMicInZoomRecordings
+                ? "Automatic Zoom recording is on, including your microphone. Turn it off in the source menu."
+                : "Automatic Zoom recording is on. Turn it off in the source menu."
+        }
         PerfLog.shared.startMainThreadHeartbeat()
         // Download (first run only) / compile the neural speaker-recognition model in the background
         NeuralSpeakerEmbedder.shared.loadIfNeeded()
@@ -1113,9 +1119,12 @@ final class MeetingController: ObservableObject {
 
         // Reject the mic hearing the call / video through the Mac's speakers: if system audio was
         // carrying voice during most of this mic speech, it's echo, not another person.
-        if isMicEcho(event) || (event.isFinal && isEchoOfRecentRemoteSegment(text: event.text, in: meetings[idx])) {
+        let echoReason = isMicEcho(event) ? "overlaps-call-audio"
+            : (event.isFinal && isEchoOfRecentRemoteSegment(text: event.text, in: meetings[idx]) ? "repeats-call-text" : nil)
+        if let echoReason {
             liveCaptions.remove(id: "local")
-            PerfLog.shared.log("MIC_ECHO_DROPPED \(event.isFinal ? "FINAL" : "live"): \(event.text.prefix(60))")
+            // Counts only: dropped words never reach the transcript, so they must not reach a log file.
+            PerfLog.shared.log("MIC_ECHO_DROPPED \(event.isFinal ? "FINAL" : "live") words=\(event.text.split(separator: " ").count) reason=\(echoReason)")
             return
         }
 

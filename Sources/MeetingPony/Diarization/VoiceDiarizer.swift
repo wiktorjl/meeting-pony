@@ -89,7 +89,7 @@ final class VoiceDiarizer: @unchecked Sendable {
     var neuralAssignThreshold: Float = 0.45
     /// Minimum voiced seconds before a segment may create a new speaker (neural mode).
     var neuralMinVoicedForNewSpeaker: TimeInterval = 1.6
-    private let debugScores = ProcessInfo.processInfo.environment["MEETINGPONY_DIARIZE_DEBUG"] == "1"
+    private let debugScores = Diagnostics.environment("MEETINGPONY_DIARIZE_DEBUG") == "1"
 
     // Streaming speaker-activity mode (preferred): frame-level "who is speaking" from Nemotron 3.
     private var activity: SpeakerActivityStream?

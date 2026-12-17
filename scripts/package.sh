@@ -11,6 +11,7 @@
 # NOTARY_KEYCHAIN selects a keychain other than the default for that profile (used by CI).
 # EXPECT_TEAM_ID makes the final check also require that team's signature and a stapled ticket.
 # SKIP_BUILD=1 packages an existing build/MeetingPony.app (it must already be signed).
+# Packages leave out diagnostics (DISTRIBUTION=1); set DISTRIBUTION=0 to keep them.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,7 +24,7 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 NOTARY_KEYCHAIN="${NOTARY_KEYCHAIN:-}"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT_DIR/scripts/bundle.sh"
+    SIGN_IDENTITY="$SIGN_IDENTITY" DISTRIBUTION="${DISTRIBUTION:-1}" "$ROOT_DIR/scripts/bundle.sh"
 fi
 [ -d "$APP_PATH" ] || { echo "error: $APP_PATH not found" >&2; exit 1; }
 # Hardened runtime first; the team and notarization ticket are checked after notarizing.

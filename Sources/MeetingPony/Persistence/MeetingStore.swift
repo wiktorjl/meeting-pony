@@ -18,7 +18,7 @@ final class MeetingStore: @unchecked Sendable {
         if let directoryURL {
             self.directoryURL = directoryURL
             profileRoot = directoryURL
-        } else if let envDir = ProcessInfo.processInfo.environment["MEETINGPONY_STORE_DIR"], !envDir.isEmpty {
+        } else if let envDir = Diagnostics.environment("MEETINGPONY_STORE_DIR"), !envDir.isEmpty {
             self.directoryURL = URL(fileURLWithPath: envDir, isDirectory: true)
             profileRoot = self.directoryURL
         } else {
@@ -34,7 +34,13 @@ final class MeetingStore: @unchecked Sendable {
         self.decoder = JSONDecoder()
         self.decoder.dateDecodingStrategy = .iso8601
 
-        try? FileManager.default.createDirectory(at: self.directoryURL, withIntermediateDirectories: true)
+        // Transcripts are for this account only, including folders created by older versions.
+        let files = FileManager.default
+        let ownerOnly: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        for folder in Set([profileRoot, self.directoryURL]) {
+            try? files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: ownerOnly)
+            try? files.setAttributes(ownerOnly, ofItemAtPath: folder.path)
+        }
     }
 
     /// Reports background save failures on the main actor, so they never pass silently.

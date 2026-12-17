@@ -57,7 +57,7 @@ Click **Pause** in the toolbar or press **⇧⌘P**. Meeting Pony releases its m
 
 Turn on **Automatically Record Zoom Calls** in the audio source menu, **File** menu, or Meeting Pony’s menu bar menu. It starts off and remembers your choice. Leave Meeting Pony running and join computer audio in the Zoom desktop app. The app watches Zoom’s audio activity, so a call already in progress can also trigger recording when you enable the option. Browser calls and dial-in audio require manual recording.
 
-Automatic recordings capture Zoom audio only by default. Enable **Include My Mic in Zoom Recordings** before the call to include your voice. **This captures your microphone even when you’re muted in Zoom.** Only record with permission.
+Automatic recordings capture Zoom audio only by default. Enable **Include My Mic in Zoom Recordings** before the call to include your voice. **This captures your microphone even when you’re muted in Zoom.** Only record with permission. While automatic recording is on, Meeting Pony says so each time it launches.
 
 Each detected call starts a new recording when Meeting Pony is idle. It stops a few seconds after Zoom disconnects its audio. You can pause or stop it yourself, and turning off automatic recording ends an automatic session. Manual recordings keep their own source and controls. Detection uses audio activity, so an audio test can look like a call and a long device disconnect can look like leaving one.
 
@@ -72,7 +72,7 @@ Exports and copied summaries keep the model’s formatting, but images, raw HTML
 ### Remembering speakers
 
 1. During a recording or just after stopping, click a speaker above the transcript, or click their name on a line and choose **Rename or Remember Voice…**.
-2. Enter their name and choose **Save & Remember**. **Remember this voice** is on by default. Turn it off to change the name in this recording only. Only save voices with permission. If you name someone early in a recording, Meeting Pony saves their voice after it hears a few seconds of clear speech. Entering a name that is already saved adds this sample to that profile.
+2. Enter their name, turn on **Remember this voice**, and choose **Save & Remember**. It is off by default, so **Save Name** changes the name in this recording only. A voiceprint is biometric data, so only save voices with permission. If you name someone early in a recording, Meeting Pony saves their voice after it hears a few seconds of clear speech. Entering a name that is already saved adds this sample to that profile.
 3. In later meetings, clear matches get their saved names automatically. Click **Possibly …** to review a suggestion. **Confirm** applies the name and updates the voiceprint. **Wrong Speaker** restores the original label, and **Dismiss** clears a suggestion. You can also confirm a speaker against an existing profile manually.
 
 The app needs a few seconds of clear speech and the on-device WeSpeaker model. **Mic = Only You** skips voice matching on that mic. Unsaved voiceprints stay in memory until the next recording, deletion of the recording, or app exit. Older transcripts have no audio to learn from. You can import the original audio again if you have it.
@@ -116,7 +116,7 @@ NOTARY_PROFILE=meetingpony EXPECT_TEAM_ID=TEAMID VERSION=1.2.0 ./scripts/package
 
 `VERSION` defaults to the latest `v*` git tag (else `1.0.0`); the build number is the commit count. `NOTARY_PROFILE` is a keychain profile created once with `xcrun notarytool store-credentials`. Without `SIGN_IDENTITY` the app is ad-hoc signed: Gatekeeper blocks it on other Macs until the user clicks **Open Anyway** in System Settings → Privacy & Security.
 
-Every build, ad-hoc included, is signed with the hardened runtime by `scripts/sign.sh`, and `scripts/verify-signature.sh` refuses a bundle without it. Without the hardened runtime, other software on the Mac could load code into Meeting Pony and use the microphone and system-audio permissions you granted it.
+Every build, ad-hoc included, is signed with the hardened runtime by `scripts/sign.sh`, and `scripts/verify-signature.sh` refuses a bundle without it. Without the hardened runtime, other software on the Mac could load code into Meeting Pony and use the microphone and system-audio permissions you granted it. Packages leave out the diagnostic modes below; `./scripts/bundle.sh` builds keep them.
 
 ### Releases
 
@@ -140,6 +140,7 @@ With them, a release is published only if signing, notarization and the Gatekeep
 ./scripts/test.sh
 MEETINGPONY_TEST_MODELS=1 ./scripts/test.sh
 
+# Diagnostic modes and MEETINGPONY_* variables work in ./scripts/bundle.sh builds, not in packages
 BIN=build/MeetingPony.app/Contents/MacOS/MeetingPony
 # Stream a WAV at 1x and log when each live/final update arrives vs. audio position
 $BIN --latency-probe call.wav app          # modes: app | dictation | speech
@@ -149,10 +150,11 @@ $BIN --latency-probe call.wav diarize
 $BIN --diarize-eval meeting.wav nemotron-fast   # nemotron-fast | nemotron-low | sortformer | lseend-dihard3 | lseend-ami | offline (EVAL_ARGMAX=1: label every active frame)
 # Pairwise speaker-embedding similarity between 16 kHz mono WAVs
 $BIN --embed-matrix a.wav b.wav c.wav
-# Log UI apply delays and main-thread stalls while the app runs
-MEETINGPONY_PERF_LOG=/tmp/perf.log MEETINGPONY_DEMO_SPEED=1 $BIN --auto-demo
+# Log UI apply delays and main-thread stalls while the app runs (timings and word counts, no transcript text)
+MEETINGPONY_PERF_LOG="$TMPDIR/perf.log" MEETINGPONY_DEMO_SPEED=1 $BIN --auto-demo
 # ...and capture a main-thread stack whenever the UI is blocked for more than 300 ms
-MEETINGPONY_STALL_SAMPLE_DIR=/tmp/stalls MEETINGPONY_PERF_LOG=/tmp/perf.log $BIN --auto-demo
+mkdir -p "$TMPDIR/stalls"
+MEETINGPONY_STALL_SAMPLE_DIR="$TMPDIR/stalls" MEETINGPONY_PERF_LOG="$TMPDIR/perf.log" $BIN --auto-demo
 ```
 
 ## macOS Permissions

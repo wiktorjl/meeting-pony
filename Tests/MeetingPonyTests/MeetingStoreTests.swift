@@ -94,4 +94,14 @@ struct MeetingStoreTests {
         #expect(reports.messages.count == 1)
         #expect(reports.messages.first?.contains("Couldn’t save “Standup”") == true)
     }
+
+    @Test func storeFoldersAreOwnerOnlyIncludingExistingOnes() throws {
+        let directory = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o755])
+        _ = MeetingStore(directoryURL: directory)
+        let mode = try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int
+        #expect(mode == 0o700)
+    }
 }

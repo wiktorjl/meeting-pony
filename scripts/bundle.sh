@@ -17,15 +17,22 @@ BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/
 # for distribution and notarization. Both are signed with the hardened runtime (see scripts/sign.sh).
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
-echo "Building ${APP_NAME} ${VERSION} (${BUILD_NUMBER}) (release)..."
-cd "$ROOT_DIR"
-SDK_ARGS=()
-if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
-    SDK_ARGS=(--sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk)
-fi
-swift build -c release "${SDK_ARGS[@]}"
+# DISTRIBUTION=1 (the default for package.sh) leaves out the diagnostic command-line modes and
+# MEETINGPONY_* environment overrides, which are only meant for development builds.
+DISTRIBUTION="${DISTRIBUTION:-0}"
 
-BIN_DIR="$(swift build -c release "${SDK_ARGS[@]}" --show-bin-path)"
+echo "Building ${APP_NAME} ${VERSION} (${BUILD_NUMBER}) (release$([ "$DISTRIBUTION" = "1" ] && echo ", distribution"))..."
+cd "$ROOT_DIR"
+BUILD_ARGS=(-c release)
+if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
+    BUILD_ARGS+=(--sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk)
+fi
+if [ "$DISTRIBUTION" = "1" ]; then
+    BUILD_ARGS+=(-Xswiftc -DMEETINGPONY_DISTRIBUTION)
+fi
+swift build "${BUILD_ARGS[@]}"
+
+BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 BIN_PATH="$BIN_DIR/$APP_NAME"
 BUNDLE_RESOURCES="$BIN_DIR/${APP_NAME}_${APP_NAME}.bundle"
 

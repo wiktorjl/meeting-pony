@@ -8,8 +8,8 @@ struct SpeakerEditor: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
-    // Naming someone is the clearest signal that they should be recognized next time.
-    @State private var remember = true
+    // A voiceprint is biometric data, usually someone else's, so saving one is an explicit choice.
+    @State private var remember = false
     @State private var error: String?
 
     private var library: SpeakerRecognition { controller.recognition }
@@ -95,6 +95,8 @@ struct SpeakerEditor: View {
             name = speaker.label
             // Don't suggest "Speaker 2" as a profile name; start typing over it instead.
             if isPlaceholderName { name = "" }
+            // Keep a requested enrollment that is still waiting for clear speech.
+            remember = pendingName != nil
         }
         .onChange(of: speaker.label) { old, updated in
             if name == old { name = updated }

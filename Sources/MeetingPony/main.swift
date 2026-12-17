@@ -15,11 +15,11 @@ struct MeetingPonyApp: App {
                     NSApp.activate(ignoringOtherApps: true)
                     if CommandLine.arguments.contains("--auto-demo") {
                         controller.playDemoAudioOutLoud = false
-                        controller.demoSpeed = Double(ProcessInfo.processInfo.environment["MEETINGPONY_DEMO_SPEED"] ?? "") ?? 2.0
+                        controller.demoSpeed = Double(Diagnostics.environment("MEETINGPONY_DEMO_SPEED") ?? "") ?? 2.0
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                             controller.startLiveDemoCall()
                         }
-                        if ProcessInfo.processInfo.environment["MEETINGPONY_HIDE"] == "1" {
+                        if Diagnostics.environment("MEETINGPONY_HIDE") == "1" {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.hide(nil) }
                         }
                     }
@@ -233,8 +233,8 @@ enum PipelineVerifier {
     }
 }
 
-// Entry point
-if let i = CommandLine.arguments.firstIndex(of: "--embed-matrix") {
+// Entry point. The diagnostic modes are only in development builds (see Diagnostics).
+if Diagnostics.isEnabled, let i = CommandLine.arguments.firstIndex(of: "--embed-matrix") {
     // Pairwise neural speaker-embedding cosine similarity between 16 kHz mono WAV files (diagnostic)
     let files = Array(CommandLine.arguments[(i + 1)...])
     let sem = DispatchSemaphore(value: 0)
@@ -262,12 +262,12 @@ if let i = CommandLine.arguments.firstIndex(of: "--embed-matrix") {
     }
     sem.wait()
     exit(0)
-} else if let i = CommandLine.arguments.firstIndex(of: "--diarize-eval"), CommandLine.arguments.count > i + 2 {
+} else if Diagnostics.isEnabled, let i = CommandLine.arguments.firstIndex(of: "--diarize-eval"), CommandLine.arguments.count > i + 2 {
     DiarizationEval.runAndExit(path: CommandLine.arguments[i + 1], engine: CommandLine.arguments[i + 2])
-} else if let i = CommandLine.arguments.firstIndex(of: "--latency-probe"), CommandLine.arguments.count > i + 1 {
+} else if Diagnostics.isEnabled, let i = CommandLine.arguments.firstIndex(of: "--latency-probe"), CommandLine.arguments.count > i + 1 {
     let mode = CommandLine.arguments.count > i + 2 ? CommandLine.arguments[i + 2] : "app"
     LatencyProbe.runAndExit(path: CommandLine.arguments[i + 1], mode: mode)
-} else if CommandLine.arguments.contains("--verify-pipeline") {
+} else if Diagnostics.isEnabled, CommandLine.arguments.contains("--verify-pipeline") {
     PipelineVerifier.runAndExit()
 } else {
     MeetingPonyApp.main()

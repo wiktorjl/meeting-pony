@@ -1,8 +1,8 @@
 import Foundation
 
-/// Opt-in timing log. Enabled with env `MEETINGPONY_PERF_LOG=/path/to/file.log`.
-/// Records how long transcription events wait before the UI applies them, and
-/// main-thread stalls measured by a background heartbeat.
+/// Opt-in timing log. Enabled with env `MEETINGPONY_PERF_LOG=/path/to/file.log` in development
+/// builds. Records how long transcription events wait before the UI applies them, and
+/// main-thread stalls measured by a background heartbeat. It never records transcript text.
 final class PerfLog: @unchecked Sendable {
     static let shared = PerfLog()
 
@@ -16,9 +16,11 @@ final class PerfLog: @unchecked Sendable {
     var isEnabled: Bool { handle != nil }
 
     private init() {
-        if let path = ProcessInfo.processInfo.environment["MEETINGPONY_PERF_LOG"] {
-            FileManager.default.createFile(atPath: path, contents: nil)
-            handle = FileHandle(forWritingAtPath: path)
+        // Owner-only, and never through a symlink someone else placed at the path.
+        if let path = Diagnostics.environment("MEETINGPONY_PERF_LOG"),
+           case let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600), fd >= 0 {
+            fchmod(fd, 0o600)
+            handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         } else {
             handle = nil
         }
@@ -50,7 +52,7 @@ final class PerfLog: @unchecked Sendable {
             }
             // Watchdog: main thread stuck > 300 ms -> capture its stack once (diagnostics only)
             if let oldest = self.outstanding.first, Self.now - oldest > 0.3, !self.sampling,
-               let dir = ProcessInfo.processInfo.environment["MEETINGPONY_STALL_SAMPLE_DIR"] {
+               let dir = Diagnostics.environment("MEETINGPONY_STALL_SAMPLE_DIR") {
                 self.sampling = true
                 let out = "\(dir)/stall-\(Int((Self.now - self.t0) * 1000)).txt"
                 let p = Process()
