@@ -381,7 +381,7 @@ struct SummaryPanelView: View {
 
     private func copySummary(_ text: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        NSPasteboard.general.setString(MarkdownExport.inert(text), forType: .string)
         onToast("doc.on.doc", "Copied summary")
         withAnimation(.easeOut(duration: 0.15)) {
             copiedRecently = true
@@ -843,7 +843,7 @@ private struct LiveMeetingQAView: View {
 
     private func copyAnswer(_ entry: MeetingQAEntry) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(entry.answer, forType: .string)
+        NSPasteboard.general.setString(MarkdownExport.inert(entry.answer), forType: .string)
         onToast("doc.on.doc", "Copied answer")
         copiedEntryID = entry.id
         let entryID = entry.id
@@ -1083,10 +1083,28 @@ struct MarkdownText: View {
         return nil
     }
 
-    private func inline(_ s: String) -> AttributedString {
-        (try? AttributedString(
+    private func inline(_ s: String) -> AttributedString { Self.inlineText(s) }
+
+    /// Inline Markdown from the model, without clickable links. Meeting speech can steer the
+    /// model, so a link is shown as text followed by its destination instead of opening on click.
+    static func inlineText(_ s: String) -> AttributedString {
+        let parsed = (try? AttributedString(
             markdown: s,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         )) ?? AttributedString(s)
+        var result = AttributedString()
+        for run in parsed.runs {
+            var piece = AttributedString(parsed[run.range])
+            guard let url = run.link else {
+                result.append(piece)
+                continue
+            }
+            piece.link = nil
+            result.append(piece)
+            if String(piece.characters) != url.absoluteString {
+                result.append(AttributedString(" (\(url.absoluteString))"))
+            }
+        }
+        return result
     }
 }

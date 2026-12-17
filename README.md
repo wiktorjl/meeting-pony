@@ -67,6 +67,8 @@ In **Recordings** or **Speakers**, click the words in a transcript bubble and ed
 
 During a call, you can correct the words already transcribed. Gray live captions become editable once they settle. New speech that arrives while you type stays in the transcript. Corrections apply to that line in both views, search, exports, and future answers and summaries. Correcting an original line discards its old English translation and translates the corrected line again. With **English Only** on, an edit changes the English translation and leaves the original line as it was. A summary generated before an edit is marked as such in the app and in exports; generate a new one to include the edits.
 
+Exports and copied summaries keep the model’s formatting, but images, raw HTML and links are written as plain text, so another Markdown app won’t load anything from them. In the app, links in summaries and answers show their address and don’t open.
+
 ### Remembering speakers
 
 1. During a recording or just after stopping, click a speaker above the transcript, or click their name on a line and choose **Rename or Remember Voice…**.

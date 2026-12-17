@@ -408,15 +408,17 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     }
 
     func exportMarkdown(englishOnly: Bool = false) -> String {
+        // Every value comes from speech, the model, file names or typing, never from this app.
+        let safe = MarkdownExport.inert
         var lines: [String] = []
-        lines.append("# \(title)")
+        lines.append("# \(safe(title))")
         let df = DateFormatter()
         df.dateStyle = .medium
         df.timeStyle = .short
         lines.append("")
         lines.append("- **Date:** \(df.string(from: createdAt))")
         lines.append("- **Duration:** \(formattedDuration)")
-        lines.append("- **Source:** \(sourceName)")
+        lines.append("- **Source:** \(safe(sourceName))")
         if let langID = languageIdentifier {
             let langName = SupportedSpeechLanguage.fullDisplayName(for: langID)
             if translationTargetLanguage != nil || hasTranslations {
@@ -426,10 +428,10 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
             }
         }
         if !speakers.isEmpty {
-            lines.append("- **Participants:** \(speakers.map(\.label).joined(separator: ", "))")
+            lines.append("- **Participants:** \(speakers.map { safe($0.label) }.joined(separator: ", "))")
         }
         if !tags.isEmpty {
-            lines.append("- **Tags:** \(tags.map { "#\($0)" }.joined(separator: " "))")
+            lines.append("- **Tags:** \(tags.map { "#\(safe($0))" }.joined(separator: " "))")
         }
         lines.append("")
 
@@ -440,26 +442,37 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
                 lines.append("> Generated before the transcript was last edited, so it may include wording that was since corrected.")
                 lines.append("")
             }
-            lines.append(summary.text)
+            lines.append(safe(summary.text))
             lines.append("")
         }
 
         lines.append("## Transcript")
         lines.append("")
         for seg in segments {
-            let name = speaker(for: seg.speakerId)?.label ?? "Speaker"
+            let name = safe(speaker(for: seg.speakerId)?.label ?? "Speaker")
             if englishOnly {
-                lines.append("**[\(seg.formattedTime)] \(name):** \(seg.displayText(englishOnly: true))")
+                lines.append("**[\(seg.formattedTime)] \(name):** \(safe(seg.displayText(englishOnly: true)))")
             } else {
-                lines.append("**[\(seg.formattedTime)] \(name):** \(seg.text)")
+                lines.append("**[\(seg.formattedTime)] \(name):** \(safe(seg.text))")
                 if let translated = seg.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !translated.isEmpty, translated != seg.text {
-                    lines.append("> \(translated)")
+                    lines.append("> \(safe(translated))")
                 }
             }
             lines.append("")
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+/// Meeting text in exported or copied Markdown is untrusted: speech can steer the model's
+/// output. Make it inert so a Markdown viewer can't fetch an image (which can carry meeting
+/// details to a server), render raw HTML, or show a link that hides its destination.
+enum MarkdownExport {
+    static func inert(_ text: String) -> String {
+        text.replacingOccurrences(of: "<", with: "\\<")
+            .replacingOccurrences(of: "![", with: "!\\[")
+            .replacingOccurrences(of: "](", with: "]\\(")
     }
 }
 
