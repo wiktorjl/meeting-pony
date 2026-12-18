@@ -167,4 +167,63 @@ struct SpeakerRecognitionTests {
         #expect(throws: (any Error).self) { try library.rename(id, to: "Changed") }
         #expect(library.profile(id)?.name == "Sarah")
     }
+
+    @Test func rememberingOverUnconfirmedMatchAndPendingSavedProfile() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var library = try enrolled()
+        let sarah = try #require(library.profiles.first)
+
+        // New recording: a different person triggers a suggested match for Sarah.
+        // Remembering them under their own name replaces the suggestion with a new profile.
+        library.beginMeeting(UUID())
+        let carolID = UUID()
+        #expect(library.observe(voice(0.6), speakerID: carolID, label: "Speaker 1") == nil)
+        #expect(library.match(for: carolID)?.kind == .suggested)
+        try library.remember(speakerID: carolID, label: "Speaker 1", name: "Carol")
+        let carol = try #require(library.profile(named: "Carol"))
+        #expect(library.profiles.count == 2)
+        #expect(library.match(for: carolID) == SpeakerMatch(profileID: carol.id, kind: .confirmed, originalLabel: "Speaker 1"))
+
+        // Naming a speaker live with an existing saved profile before a sample arrives
+        // confirms and updates that profile once clear speech arrives.
+        let pendingSarahID = UUID()
+        #expect(try !library.remember(speakerID: pendingSarahID, label: "Speaker 2", name: "Sarah", waitForSample: true))
+        #expect(library.pendingName(for: pendingSarahID) == "Sarah")
+        _ = library.observe(voice(0.85), speakerID: pendingSarahID, label: "Sarah")
+        #expect(try library.rememberPending(pendingSarahID) == "Sarah")
+        #expect(library.profiles.count == 2)
+        #expect(library.profile(sarah.id)?.confirmations == 2)
+        #expect(library.match(for: pendingSarahID) == SpeakerMatch(profileID: sarah.id, kind: .confirmed, originalLabel: "Speaker 2"))
+    }
+
+    @Test func placeholderNamesAndArchivedSpeakerAssignment() throws {
+        #expect(SpeakerEditor.isPlaceholderName("Speaker 1"))
+        #expect(SpeakerEditor.isPlaceholderName("room speaker 2"))
+        #expect(SpeakerEditor.isPlaceholderName("You (Mic)"))
+        #expect(!SpeakerEditor.isPlaceholderName("Sarah"))
+        #expect(!SpeakerEditor.isPlaceholderName("You"))
+    }
+
+    @MainActor
+    @Test func assignSavedSpeakerRenamesAndLinksArchivedSpeakerWithoutRetraining() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let meetingStore = MeetingStore(directoryURL: directory)
+        let sarah = RememberedSpeaker(id: UUID(), name: "Sarah", voice: voice(1), confirmations: 1)
+        try meetingStore.voiceProfileStore.save([sarah])
+        let speaker = SpeakerProfile(label: "Speaker 1", colorHex: SpeakerProfile.palette[0])
+        let turn = TranscriptSegment(speakerId: speaker.id, text: "Hello team", startTime: 0, endTime: 2)
+        let archived = MeetingRecord(title: "Earlier Call", speakers: [speaker], segments: [turn])
+        meetingStore.save(archived)
+        meetingStore.flushNow()
+
+        let controller = MeetingController(store: meetingStore)
+        controller.assignSavedSpeaker(meetingID: archived.id, speakerID: speaker.id, to: sarah.id)
+        meetingStore.flushNow()
+
+        let updated = try #require(controller.selectedMeeting?.speaker(for: speaker.id))
+        #expect(updated.label == "Sarah")
+        #expect(updated.profileLink == .linked(sarah.id))
+        #expect(controller.recognition.profile(sarah.id)?.confirmations == 1)
+        #expect(controller.speakerHistory.recordings(for: sarah.id).map(\.id) == [archived.id])
+    }
 }

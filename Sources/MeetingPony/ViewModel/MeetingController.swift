@@ -1528,6 +1528,18 @@ final class MeetingController: ObservableObject {
         store.save(meetings[m])
     }
 
+    /// Rename an archived speaker to a saved profile's name and link them to its history
+    /// without changing the saved voiceprint.
+    func assignSavedSpeaker(meetingID: UUID, speakerID: UUID, to profileID: UUID) {
+        guard let profile = recognition.profile(profileID),
+              let m = meetings.firstIndex(where: { $0.id == meetingID }),
+              let s = meetings[m].speakers.firstIndex(where: { $0.id == speakerID }) else { return }
+        if recognition.meetingID == meetingID { recognition.dismiss(speakerID) }
+        meetings[m].speakers[s].label = profile.name
+        meetings[m].speakers[s].profileLink = .linked(profileID)
+        store.save(meetings[m])
+    }
+
     func renameProfile(_ id: UUID, to name: String) throws {
         try recognition.rename(id, to: name)
         // Preserve pending legacy reviews across a name change and restart.
@@ -1770,13 +1782,34 @@ final class MeetingController: ObservableObject {
             await l.stopAndFinalize()
             localTranscriber = nil
         }
+        // Let any final onEvent MainActor tasks enqueue their work onto the diarization queues.
+        await Task.yield()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             diarizationQueue.async { cont.resume() }
         }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             micDiarizationQueue.async { cont.resume() }
         }
+        // Let the MainActor tasks spawned by those queues upsert speakers and recognize samples.
         await Task.yield()
+
+        // Flush shorter isolated speech (1.0–2.5 s) for any speaker who hasn't emitted a voiceprint yet.
+        let remoteDiarizer = self.diarizer
+        let localDiarizer = self.micDiarizer
+        let flushedRemote: [UUID: VoiceEmbedding] = await withCheckedContinuation { cont in
+            diarizationQueue.async { cont.resume(returning: remoteDiarizer.flushProfileSamples()) }
+        }
+        let flushedLocal: [UUID: VoiceEmbedding] = await withCheckedContinuation { cont in
+            micDiarizationQueue.async { cont.resume(returning: localDiarizer.flushProfileSamples()) }
+        }
+        let flushed = flushedRemote.merging(flushedLocal) { _, newer in newer }
+        if !flushed.isEmpty,
+           let meetingID = activeMeetingID,
+           let curIdx = meetings.firstIndex(where: { $0.id == meetingID }) {
+            recognize(flushed, inMeetingAt: curIdx)
+            store.save(meetings[curIdx])
+        }
+
         diarizer.discardAudio()
         micDiarizer.discardAudio()
     }

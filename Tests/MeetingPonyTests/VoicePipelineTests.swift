@@ -110,6 +110,24 @@ struct VoicePipelineTests {
         #expect(controller.errorBanner == nil)
     }
 
+    /// Short recordings (under 2.5 s of isolated voiced speech) still flush a voiceprint on stop.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MEETINGPONY_TEST_MODELS"] == "1"))
+    func shortRecordingStillYieldsVoiceSampleOnStop() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let demo = try #require(AudioFileStreamer.bundledDemoCallURL())
+        let file = try AVAudioFile(forReading: demo)
+        let shortURL = try clip(file, from: 0, to: 2.2, at: directory.appendingPathComponent("short.wav"))
+        let store = MeetingStore(directoryURL: directory.appendingPathComponent("meetings"))
+        let controller = MeetingController(store: store)
+        let recording = try await transcribe(shortURL, using: controller)
+        let speakerID = try #require(recording.segments.first?.speakerId)
+        #expect(controller.recognition.hasSample(for: speakerID))
+        try controller.saveSpeaker(meetingID: recording.id, speakerID: speakerID, name: "Samantha", remember: true)
+        #expect(controller.recognition.profiles.map(\.name) == ["Samantha"])
+    }
+
     private func clip(_ file: AVAudioFile, from: Double, to: Double, at url: URL) throws -> URL {
         let rate = file.processingFormat.sampleRate
         file.framePosition = AVAudioFramePosition(from * rate)

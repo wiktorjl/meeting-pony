@@ -8,8 +8,9 @@ struct SpeakerEditor: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
-    // A voiceprint is biometric data, usually someone else's, so saving one is an explicit choice.
-    @State private var remember = false
+    // Naming someone in a recording remembers their voice on this Mac by default;
+    // turning this off renames them in this recording only.
+    @State private var remember = true
     @State private var error: String?
 
     private var library: SpeakerRecognition { controller.recognition }
@@ -17,19 +18,28 @@ struct SpeakerEditor: View {
     private var hasSample: Bool { library.hasSample(for: speaker.id) }
     private var pendingName: String? { library.pendingName(for: speaker.id) }
     private var cleaned: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var sortedProfiles: [RememberedSpeaker] {
+        library.profiles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+    private var otherSavedProfiles: [RememberedSpeaker] {
+        sortedProfiles.filter { $0.id != match?.profileID }
+    }
     private var canRemember: Bool {
-        library.loadError == nil && match == nil
+        library.loadError == nil && match?.kind != .confirmed
             && (hasSample || controller.canRememberLater(meetingID: meetingID, speakerID: speaker.id))
     }
     private var willRemember: Bool { remember && canRemember }
-    /// "Speaker 2" describes a slot in one recording, not a person.
-    private var isPlaceholderName: Bool {
-        cleaned.range(of: #"^speaker \d+$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    /// "Speaker 2", "Room Speaker 2", and "You (Mic)" describe channel slots, not people.
+    static func isPlaceholderName(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(of: #"^(you \(mic\)|(room )?speaker \d+)$"#,
+                             options: [.regularExpression, .caseInsensitive]) != nil
     }
+    private var isPlaceholderName: Bool { Self.isPlaceholderName(cleaned) }
     private var canSave: Bool {
         guard !cleaned.isEmpty else { return false }
         if willRemember { return !isPlaceholderName && pendingName != cleaned }
-        return cleaned != speaker.label
+        return cleaned != speaker.label || pendingName != nil
     }
 
     var body: some View {
@@ -61,20 +71,22 @@ struct SpeakerEditor: View {
                     Text("Editing the name changes this recording only.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if hasSample, match?.kind != .confirmed, library.profiles.contains(where: { $0.id != match?.profileID }) {
+                if match?.kind != .confirmed, !otherSavedProfiles.isEmpty {
                     Menu(match == nil ? "Confirm as a saved speaker…" : "Confirm as another speaker…") {
-                        ForEach(library.profiles.filter { $0.id != match?.profileID }) { profile in
-                            Button(profile.name) { confirm(profile.id) }
+                        ForEach(otherSavedProfiles) { profile in
+                            Button(profile.name) { pickSavedProfile(profile) }
                         }
                     }
                     .controlSize(.small)
-                    .help("Apply the saved name and update its voiceprint with this speaker’s voice.")
+                    .help(hasSample
+                          ? "Apply the saved name and update its voiceprint with this speaker’s voice."
+                          : "Apply the saved name and update its voiceprint once enough clear speech is heard.")
                 }
             } else {
                 Text(unavailableReason)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if controller.activeMeetingID != meetingID && !library.profiles.isEmpty {
+                if controller.activeMeetingID != meetingID && !sortedProfiles.isEmpty {
                     historyLink
                 }
             }
@@ -98,8 +110,7 @@ struct SpeakerEditor: View {
             name = speaker.label
             // Don't suggest "Speaker 2" as a profile name; start typing over it instead.
             if isPlaceholderName { name = "" }
-            // Keep a requested enrollment that is still waiting for clear speech.
-            remember = pendingName != nil
+            remember = true
         }
         .onChange(of: speaker.label) { old, updated in
             if name == old { name = updated }
@@ -107,13 +118,24 @@ struct SpeakerEditor: View {
     }
 
     private var historyLink: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             if let id = speaker.profileLink?.profileID, let profile = library.profile(id) {
                 Text(speaker.profileLink == .nameOnly(id) ? "Name only · \(profile.name)" : "Linked to \(profile.name)")
                     .font(.callout.weight(.medium))
             }
+            Menu("Use a saved speaker…") {
+                ForEach(sortedProfiles) { profile in
+                    Button(profile.name) {
+                        controller.assignSavedSpeaker(meetingID: meetingID, speakerID: speaker.id, to: profile.id)
+                        dismiss()
+                    }
+                }
+            }
+            .controlSize(.small)
+            .help("Apply the saved name and link these lines to that speaker’s history without changing the saved voiceprint.")
+
             Menu("Link to speaker history…") {
-                ForEach(library.profiles) { profile in
+                ForEach(sortedProfiles) { profile in
                     Button(profile.name) {
                         controller.linkSpeaker(meetingID: meetingID, speakerID: speaker.id, to: profile.id)
                         dismiss()
@@ -178,7 +200,7 @@ struct SpeakerEditor: View {
                     Button("Confirm") { confirm(profile.id) }
                     Button(match.kind == .suggested ? "Dismiss" : "Wrong Speaker") {
                         controller.rejectSpeakerMatch(meetingID: meetingID, speakerID: speaker.id)
-                        name = match.originalLabel
+                        name = Self.isPlaceholderName(match.originalLabel) ? "" : match.originalLabel
                         error = nil
                     }
                 }
@@ -187,6 +209,19 @@ struct SpeakerEditor: View {
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(speaker.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func pickSavedProfile(_ profile: RememberedSpeaker) {
+        if hasSample {
+            confirm(profile.id)
+        } else {
+            do {
+                try controller.saveSpeaker(meetingID: meetingID, speakerID: speaker.id, name: profile.name, remember: true)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 

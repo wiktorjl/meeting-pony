@@ -38,10 +38,11 @@ final class VoiceDiarizer: @unchecked Sendable {
     /// Aggregate short turns, then refine the first estimate as more speech arrives.
     /// At most three inferences per speaker, independent of meeting length.
     private struct EnrollmentAudio {
+        static let initialSize = 40_000 // 2.5 seconds of voiced audio
+        static let limit = 128_000 // 8 seconds
         var through = 0
         var audio: [Float] = []
-        var nextSize = 40_000 // 2.5 seconds of voiced audio
-        static let limit = 128_000 // 8 seconds
+        var nextSize = initialSize
 
         mutating func add(_ voiced: [Float]) -> [Float]? {
             audio.append(contentsOf: voiced.prefix(Self.limit - audio.count))
@@ -53,6 +54,16 @@ final class VoiceDiarizer: @unchecked Sendable {
             } else {
                 nextSize = audio.count < 80_000 ? 80_000 : Self.limit
             }
+            return clip
+        }
+
+        /// Emits accumulated audio at the end of a recording for speakers who never
+        /// reached `initialSize`, provided enough clear voiced speech was heard.
+        mutating func flush(minSamples: Int) -> [Float]? {
+            guard nextSize == Self.initialSize, audio.count >= minSamples else { return nil }
+            let clip = audio
+            audio = []
+            nextSize = 0
             return clip
         }
     }
@@ -347,6 +358,30 @@ final class VoiceDiarizer: @unchecked Sendable {
             }
             lock.unlock()
             if let clip, let vector = NeuralSpeakerEmbedder.shared.embed(clip),
+               let sample = VoiceEmbedding(vector) {
+                result[id] = sample
+            }
+        }
+        return result
+    }
+
+    /// Extracts voiceprints at the end of capture for speakers who spoke less than 2.5 s
+    /// of isolated voiced audio (down to `minSamples`, default 1.0 s) so short recordings
+    /// and brief speakers can still be recognized and remembered.
+    func flushProfileSamples(minSamples: Int = 16_000) -> [UUID: VoiceEmbedding] {
+        guard NeuralSpeakerEmbedder.shared.isReady else { return [:] }
+        lock.lock()
+        var pendingClips: [(UUID, [Float])] = []
+        for idx in clusters.indices {
+            if let clip = clusters[idx].enrollment.flush(minSamples: minSamples) {
+                pendingClips.append((clusters[idx].profile.id, clip))
+            }
+        }
+        lock.unlock()
+
+        var result: [UUID: VoiceEmbedding] = [:]
+        for (id, clip) in pendingClips {
+            if let vector = NeuralSpeakerEmbedder.shared.embed(clip),
                let sample = VoiceEmbedding(vector) {
                 result[id] = sample
             }
