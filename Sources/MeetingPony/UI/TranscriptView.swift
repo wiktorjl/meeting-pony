@@ -4,8 +4,8 @@ import SwiftUI
 struct TranscriptView: View {
     @ObservedObject var controller: MeetingController
     let meeting: MeetingRecord
-    /// True while this meeting is the one being recorded.
     let isLive: Bool
+    var isCompact: Bool = false
     @Binding var targetSegmentID: UUID?
     let onBrowseSpeaker: (UUID) -> Void
     var searchQuery: String = ""
@@ -13,11 +13,9 @@ struct TranscriptView: View {
     var onSelectTag: (String) -> Void = { _ in }
     var onToast: (String, String) -> Void = { _, _ in }
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var editingSpeaker: SpeakerProfile?
     @State private var editingSegmentID: UUID?
     @State private var filteredSpeakerID: UUID?
-    /// Auto-follow the live edge unless the user scrolls up to review earlier text.
     @State private var followLive = true
     @State private var userIsScrolling = false
     @State private var scrollPosition = ScrollPosition(edge: .top)
@@ -33,36 +31,43 @@ struct TranscriptView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    MeetingDocumentHeader(
-                        meeting: meeting,
-                        isLive: isLive,
-                        meters: controller.meters,
-                        allTags: controller.allTags,
-                        activeTagFilter: activeTagFilter,
-                        filteredSpeakerID: $filteredSpeakerID,
-                        displayedTurnCount: displayedSegments.count,
-                        onRenameMeeting: { newTitle in
-                            controller.updateMeetingTitle(meetingID: meeting.id, newTitle: newTitle)
-                        },
-                        controller: controller,
-                        onAddTags: { input in
-                            controller.addTags(from: input, to: meeting.id)
-                        },
-                        onRemoveTag: { tag in
-                            controller.removeTag(tag, from: meeting.id)
-                        },
-                        onSelectTag: onSelectTag
-                    )
-                    .padding(.bottom, 8)
+                    if isCompact {
+                        CompactSpeakerStrip(
+                            meeting: meeting,
+                            controller: controller,
+                            filteredSpeakerID: $filteredSpeakerID
+                        )
+                    } else {
+                        CompactMeetingHeader(
+                            meeting: meeting,
+                            isLive: isLive,
+                            meters: controller.meters,
+                            allTags: controller.allTags,
+                            activeTagFilter: activeTagFilter,
+                            filteredSpeakerID: $filteredSpeakerID,
+                            onRenameMeeting: { newTitle in
+                                controller.updateMeetingTitle(meetingID: meeting.id, newTitle: newTitle)
+                            },
+                            controller: controller,
+                            onAddTags: { input in
+                                controller.addTags(from: input, to: meeting.id)
+                            },
+                            onRemoveTag: { tag in
+                                controller.removeTag(tag, from: meeting.id)
+                            },
+                            onSelectTag: onSelectTag
+                        )
+                        .padding(.bottom, 8)
+                    }
 
                     if let filteredID = filteredSpeakerID,
                        let filteredSpeaker = meeting.speaker(for: filteredID) {
                         SpeakerFilterNotice(speaker: filteredSpeaker) {
-                            withAnimation(.easeOut(duration: 0.15)) {
+                            withAnimation(.easeOut(duration: 0.14)) {
                                 filteredSpeakerID = nil
                             }
                         }
-                        .padding(.bottom, 10)
+                        .padding(.bottom, 8)
                     }
 
                     if meeting.segments.isEmpty && !isLive {
@@ -79,6 +84,7 @@ struct TranscriptView: View {
                                 allSpeakers: meeting.speakers,
                                 suggestion: suggestedName(for: segment.speakerId),
                                 isTarget: targetSegmentID == segment.id,
+                                isCompact: isCompact,
                                 onBrowseSpeaker: onBrowseSpeaker,
                                 liveTail: segment.id == liveTail?.id ? controller.liveCaptions : nil,
                                 searchQuery: searchQuery,
@@ -117,6 +123,7 @@ struct TranscriptView: View {
                                 meters: controller.meters,
                                 sourceName: meeting.sourceName,
                                 showPlaceholder: meeting.segments.isEmpty,
+                                isCompact: isCompact,
                                 continuesLineOf: meeting.segments.last.map { ($0.speakerId, $0.source) },
                                 englishOnly: controller.englishOnlyTranscript,
                                 onChange: {
@@ -126,16 +133,16 @@ struct TranscriptView: View {
                         }
                     }
 
-                    Color.clear.frame(height: 24).id(Self.bottomID)
+                    Color.clear.frame(height: 18).id(Self.bottomID)
                 }
-                .frame(maxWidth: 760, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
-                .padding(.bottom, 20)
+                .frame(maxWidth: isCompact ? .infinity : 760, alignment: .leading)
+                .padding(.horizontal, isCompact ? 10 : 18)
+                .padding(.top, isCompact ? 8 : 14)
+                .padding(.bottom, 12)
                 .frame(maxWidth: .infinity)
             }
             .scrollPosition($scrollPosition)
-            .background(AppTheme.chassis(colorScheme))
+            .background(AppTheme.surfacePrimary)
             .task(id: targetSegmentID) {
                 guard let target = targetSegmentID else { return }
                 defer { if targetSegmentID == target { targetSegmentID = nil } }
@@ -168,16 +175,12 @@ struct TranscriptView: View {
                 let viewportShrank = new.visibleHeight < old.visibleHeight - 1.0
 
                 if userIsScrolling && scrolledUp && !new.isAtBottom {
-                    // Trackpad / scrollbar / drag scroll upward — pause auto-follow.
                     if followLive { followLive = false }
                 } else if !recentlyProgrammatic && !contentChanged && !viewportShrank && new.offsetY < old.offsetY - 6.0 && !new.isAtBottom {
-                    // Discrete mouse wheel or keyboard PageUp while content size didn't change — pause auto-follow.
                     if followLive { followLive = false }
                 } else if !followLive && new.isAtBottom && (userIsScrolling || scrolledDown) {
-                    // User scrolled back down to the live edge — resume auto-following.
                     followLive = true
                 } else if followLive && !paused && !userIsScrolling && editingSegmentID == nil && !new.isAtBottom && (contentGrew || viewportShrank) {
-                    // Content grew (new turn, wrapped line, translation, live captions) after layout — keep pinned to bottom.
                     scrollToBottom(proxy)
                 }
             }
@@ -220,38 +223,38 @@ struct TranscriptView: View {
                         followLive = true
                         scrollToBottom(proxy, animated: true)
                     } label: {
-                        HStack(spacing: 7) {
-                            HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5.5, pulsing: true)
+                        HStack(spacing: 6) {
+                            HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5, pulsing: true)
                             Text("JUMP TO LIVE")
-                                .font(AppTheme.monoLabel(10, weight: .bold))
-                                .tracking(0.6)
+                                .font(AppTheme.monoLabel(9, weight: .bold))
+                                .tracking(0.5)
                                 .foregroundStyle(AppTheme.oledInk)
                             Image(systemName: "arrow.down")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.system(size: 8.5, weight: .bold))
                                 .foregroundStyle(AppTheme.signalOrange)
                         }
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 8)
-                        .background(AppTheme.oledBg(colorScheme), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(AppTheme.oledTop, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .strokeBorder(AppTheme.oledBorder(colorScheme), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                .strokeBorder(AppTheme.oledBorderLight, lineWidth: 1)
                         )
-                        .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                        .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
                     }
                     .buttonStyle(.plain)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: followLive)
+            .animation(.spring(response: 0.25, dampingFraction: 0.85), value: followLive)
         }
         .sheet(item: $editingSpeaker) { initial in
             if let speaker = meeting.speaker(for: initial.id) {
                 SpeakerEditor(controller: controller, meetingID: meeting.id, speaker: speaker)
-                    .padding(20)
-                    .frame(width: 390)
-                    .background(AppTheme.chassis(colorScheme))
+                    .padding(18)
+                    .frame(width: 380)
+                    .background(AppTheme.surfacePrimary)
             }
         }
     }
@@ -267,7 +270,6 @@ struct TranscriptView: View {
 
     private func scheduleScrollToBottom(_ proxy: ScrollViewProxy) {
         guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil else { return }
-        // Run after the current SwiftUI layout pass so newly added/wrapped lines are included in the bottom edge.
         DispatchQueue.main.async {
             guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil else { return }
             scrollToBottom(proxy)
@@ -277,7 +279,7 @@ struct TranscriptView: View {
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = false) {
         lastProgrammaticScrollAt = Date()
         if animated {
-            withAnimation(.easeOut(duration: 0.22)) {
+            withAnimation(.easeOut(duration: 0.2)) {
                 scrollPosition.scrollTo(edge: .bottom)
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
             }
@@ -305,158 +307,139 @@ private struct TranscriptScrollMetrics: Equatable {
     }
 }
 
-// MARK: - Recessed OLED Tape Deck Header + Multi-Track Strip
+// MARK: - Streamlined Meeting Header (Expanded Mode)
 
-private struct MeetingDocumentHeader: View {
+private struct CompactMeetingHeader: View {
     let meeting: MeetingRecord
     let isLive: Bool
     let meters: LiveMeters
     let allTags: [String]
     let activeTagFilter: String?
     @Binding var filteredSpeakerID: UUID?
-    let displayedTurnCount: Int
     let onRenameMeeting: (String) -> Void
     let controller: MeetingController
     let onAddTags: (String) -> Void
     let onRemoveTag: (String) -> Void
     let onSelectTag: (String) -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var isEditingTitle = false
     @State private var titleDraft = ""
     @FocusState private var titleFieldFocused: Bool
-
-    private var paused: Bool { isLive && controller.phase.isPaused }
 
     private var totalTalkTime: TimeInterval {
         meeting.speakers.reduce(0) { $0 + $1.totalSpeakingSeconds }
     }
 
-    private var telemetryLine: String {
-        var parts = ["CH1: \(meeting.sourceName.uppercased())"]
-        if let langID = meeting.languageIdentifier, !SupportedSpeechLanguage.isEnglishLocale(langID) {
-            let short = SupportedSpeechLanguage.shortDisplayName(for: langID).uppercased()
-            let translated = meeting.translationTargetLanguage != nil || meeting.hasTranslations || (isLive && controller.isLiveTranslationEnabled)
-            parts.append(translated ? "TRNS: \(short)→EN" : "LANG: \(short)")
+    private var subtitle: String {
+        var parts = [
+            meeting.sourceName,
+            meeting.createdAt.formatted(date: .abbreviated, time: .shortened)
+        ]
+        if !isLive && meeting.durationSeconds > 0 {
+            parts.append(meeting.formattedDuration)
         }
-        parts.append("48KHZ")
+        if let langID = meeting.languageIdentifier, !SupportedSpeechLanguage.isEnglishLocale(langID) {
+            let short = SupportedSpeechLanguage.shortDisplayName(for: langID)
+            let translated = meeting.translationTargetLanguage != nil || meeting.hasTranslations || (isLive && controller.isLiveTranslationEnabled)
+            parts.append(translated ? "\(short) → EN" : short)
+        }
         return parts.joined(separator: " · ")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            // Recessed Black OLED Tape Deck
-            HStack(alignment: .center, spacing: 16) {
-                TP7TapeReelView(isSpinning: isLive && !paused, size: 68)
+        VStack(alignment: .leading, spacing: 9) {
+            // Title + Inline Metadata + Tags / Translation Controls
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    if isEditingTitle {
+                        TextField("Meeting title", text: $titleDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(AppTheme.ink)
+                            .focused($titleFieldFocused)
+                            .onSubmit(commitTitle)
+                            .onExitCommand { isEditingTitle = false }
+                            .onChange(of: titleFieldFocused) { _, focused in
+                                if !focused && isEditingTitle { commitTitle() }
+                            }
+                    } else {
+                        Button {
+                            titleDraft = meeting.title
+                            isEditingTitle = true
+                            DispatchQueue.main.async { titleFieldFocused = true }
+                        } label: {
+                            Text(meeting.title)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(AppTheme.ink)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to rename recording")
+                    }
 
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack(alignment: .top, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(telemetryLine)
-                                .font(AppTheme.monoLabel(9, weight: .semibold))
-                                .tracking(0.8)
-                                .foregroundStyle(AppTheme.oledDim)
-                                .lineLimit(1)
-                                .help(meeting.sourceName)
+                    Text(subtitle)
+                        .font(AppTheme.monoLabel(9.5, weight: .medium))
+                        .foregroundStyle(AppTheme.inkTertiary)
+                        .lineLimit(1)
+                }
 
-                            if isEditingTitle {
-                                TextField("Meeting title", text: $titleDraft)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 20, weight: .semibold))
-                                    .foregroundStyle(AppTheme.oledInk)
-                                    .focused($titleFieldFocused)
-                                    .onSubmit(commitTitle)
-                                    .onExitCommand { isEditingTitle = false }
-                                    .onChange(of: titleFieldFocused) { _, focused in
-                                        if !focused && isEditingTitle { commitTitle() }
-                                    }
-                            } else {
-                                Button {
-                                    titleDraft = meeting.title
-                                    isEditingTitle = true
-                                    DispatchQueue.main.async { titleFieldFocused = true }
-                                } label: {
-                                    Text(meeting.title)
-                                        .font(.system(size: 20, weight: .semibold))
-                                        .tracking(-0.3)
-                                        .foregroundStyle(AppTheme.oledInk)
-                                        .multilineTextAlignment(.leading)
-                                        .lineLimit(2)
+                Spacer(minLength: 6)
+
+                HStack(spacing: 5) {
+                    if showEnglishOnlyControl {
+                        EnglishOnlyTogglePill(isOn: Binding(
+                            get: { controller.englishOnlyTranscript },
+                            set: { controller.englishOnlyTranscript = $0 }
+                        ))
+                    }
+
+                    if canOfferTranslateButton {
+                        Button {
+                            Task { await controller.translateUntranslatedSegments(in: meeting.id) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if controller.isTranslatingMeeting {
+                                    ProgressView().controlSize(.mini)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityHint("Rename recording")
-                                .help("Click to rename recording")
+                                Text(controller.isTranslatingMeeting ? "TRANSLATING…" : "TRANSLATE → EN")
+                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
                             }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
                         }
-
-                        Spacer(minLength: 8)
-
-                        VStack(alignment: .trailing, spacing: 4) {
-                            oledStatusBadge
-                            VectorPonyMascot(isTrotting: isLive && !paused)
-                        }
+                        .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 3.5))
+                        .disabled(controller.isTranslatingMeeting)
                     }
 
-                    Rectangle()
-                        .fill(Color(hex: "#1E1E24"))
-                        .frame(height: 1)
-
-                    HStack(alignment: .bottom, spacing: 14) {
-                        if isLive {
-                            LiveOLEDClock(meters: meters, paused: paused)
-                        } else {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(meeting.durationSeconds > 0 ? meeting.formattedDuration : "00:00")
-                                    .font(AppTheme.monoLabel(19, weight: .semibold))
-                                    .foregroundStyle(AppTheme.oledInk)
-                                Text(meeting.createdAt.formatted(date: .abbreviated, time: .shortened).uppercased())
-                                    .font(AppTheme.monoLabel(9, weight: .medium))
-                                    .foregroundStyle(AppTheme.oledDim)
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        Spacer(minLength: 8)
-
-                        DualChannelVUMeter(meters: meters, isLive: isLive, isPaused: paused)
-                            .frame(maxWidth: 168)
-                    }
+                    MeetingTagsBar(
+                        tags: meeting.tags,
+                        allTags: allTags,
+                        activeTagFilter: activeTagFilter,
+                        onAddTags: onAddTags,
+                        onRemoveTag: onRemoveTag,
+                        onSelectTag: onSelectTag
+                    )
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppTheme.oledBg(colorScheme), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(AppTheme.oledBorder(colorScheme), lineWidth: 1)
-            )
-            .onChange(of: meeting.id) { _, _ in isEditingTitle = false }
 
-            // Isolated live file/demo progress bar
             if isLive {
                 LiveProgressStrip(meters: meters)
             }
 
-            // OP-1 Multi-Track Diarization Tape Strip
+            // Inline Speaker Legend Chips (click to edit / remember / solo)
             if !meeting.speakers.isEmpty {
-                DiarizationTapeBar(
-                    meeting: meeting,
-                    filteredSpeakerID: $filteredSpeakerID
-                )
-
-                // Numbered Channel Strip Speaker Pads
                 SpeakerWrapLayout(spacing: 6) {
-                    ForEach(Array(meeting.speakers.enumerated()), id: \.element.id) { index, speaker in
-                        SpeakerChannelPad(
-                            channelNumber: index + 1,
+                    ForEach(meeting.speakers) { speaker in
+                        SpeakerChipButton(
                             speaker: speaker,
                             totalTalkTime: totalTalkTime,
                             isFiltered: filteredSpeakerID == speaker.id,
                             controller: controller,
                             meetingID: meeting.id,
                             onToggleFilter: {
-                                withAnimation(.easeOut(duration: 0.16)) {
+                                withAnimation(.easeOut(duration: 0.14)) {
                                     filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
                                 }
                             }
@@ -465,99 +448,12 @@ private struct MeetingDocumentHeader: View {
                 }
             }
 
-            // Interactive Dymo Tags Bar
-            MeetingTagsBar(
-                tags: meeting.tags,
-                allTags: allTags,
-                activeTagFilter: activeTagFilter,
-                onAddTags: onAddTags,
-                onRemoveTag: onRemoveTag,
-                onSelectTag: onSelectTag
-            )
-
-            // Timecode Log Header
-            HStack(spacing: 9) {
-                Text("TIMECODE LOG")
-                    .font(AppTheme.monoLabel(9.5, weight: .bold))
-                    .tracking(1.1)
-                    .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-                    .accessibilityAddTraits(.isHeader)
-
-                Rectangle()
-                    .fill(AppTheme.hairline(colorScheme))
-                    .frame(height: 1)
-
-                Text(String(format: "%02d %@", displayedTurnCount, displayedTurnCount == 1 ? "TURN" : "TURNS"))
-                    .font(AppTheme.monoLabel(9, weight: .semibold))
-                    .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-
-                if showEnglishOnlyControl {
-                    EnglishOnlyTogglePill(isOn: Binding(
-                        get: { controller.englishOnlyTranscript },
-                        set: { controller.englishOnlyTranscript = $0 }
-                    ))
-                }
-
-                if canOfferTranslateButton {
-                    Button {
-                        Task { await controller.translateUntranslatedSegments(in: meeting.id) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if controller.isTranslatingMeeting {
-                                ProgressView().controlSize(.mini)
-                            }
-                            Text(controller.isTranslatingMeeting ? "TRANSLATING…" : "TRNS → EN")
-                                .font(AppTheme.monoLabel(9, weight: .bold))
-                                .tracking(0.5)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                    }
-                    .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 3))
-                    .disabled(controller.isTranslatingMeeting)
-                    .help("Translate this recording to English on-device")
-                }
-            }
-            .padding(.top, 4)
+            Rectangle()
+                .fill(AppTheme.hairlineSoft)
+                .frame(height: 1)
+                .padding(.top, 2)
         }
-    }
-
-    @ViewBuilder
-    private var oledStatusBadge: some View {
-        if isLive && paused {
-            HStack(spacing: 4) {
-                HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 4.5)
-                Text("PAUSE")
-                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(AppTheme.ledAmber)
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2.5)
-            .background(AppTheme.ledAmber.opacity(0.16), in: RoundedRectangle(cornerRadius: 2.5))
-            .overlay(RoundedRectangle(cornerRadius: 2.5).strokeBorder(AppTheme.ledAmber.opacity(0.45), lineWidth: 0.75))
-        } else if isLive {
-            HStack(spacing: 4) {
-                HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 4.5, pulsing: true)
-                Text(controller.isAutomaticZoomRecording ? "AUTO REC" : "REC")
-                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(AppTheme.signalOrange)
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2.5)
-            .background(AppTheme.signalOrange.opacity(0.20), in: RoundedRectangle(cornerRadius: 2.5))
-            .overlay(RoundedRectangle(cornerRadius: 2.5).strokeBorder(AppTheme.signalOrange.opacity(0.5), lineWidth: 0.75))
-        } else {
-            Text("ARCHIVED")
-                .font(AppTheme.monoLabel(8.5, weight: .bold))
-                .tracking(0.8)
-                .foregroundStyle(AppTheme.oledDim)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2.5)
-                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 2.5))
-        }
+        .onChange(of: meeting.id) { _, _ in isEditingTitle = false }
     }
 
     private var showEnglishOnlyControl: Bool {
@@ -583,126 +479,63 @@ private struct MeetingDocumentHeader: View {
     }
 }
 
-/// 20 Hz isolated OLED live timecode counter (`00:24.4`).
-private struct LiveOLEDClock: View {
-    @ObservedObject var meters: LiveMeters
-    let paused: Bool
+// MARK: - Compact Mode Inline Speaker Strip
 
-    var body: some View {
-        let total = max(0, meters.elapsedSeconds)
-        let whole = Int(total)
-        let h = whole / 3600
-        let m = (whole % 3600) / 60
-        let s = whole % 60
-        let tenths = Int((total - Double(whole)) * 10)
-        let mainStr = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
-
-        HStack(alignment: .firstTextBaseline, spacing: 2) {
-            Text(mainStr)
-                .font(AppTheme.monoLabel(19, weight: .semibold))
-                .foregroundStyle(AppTheme.oledInk)
-            Text(paused ? " HOLD" : ".\(tenths)")
-                .font(AppTheme.monoLabel(10.5, weight: .semibold))
-                .foregroundStyle(paused ? AppTheme.ledAmber : AppTheme.oledDim)
-        }
-    }
-}
-
-/// OP-1 style multi-track speaker timeline bar showing who spoke across the tape.
-private struct DiarizationTapeBar: View {
+private struct CompactSpeakerStrip: View {
     let meeting: MeetingRecord
+    @ObservedObject var controller: MeetingController
     @Binding var filteredSpeakerID: UUID?
-    @Environment(\.colorScheme) private var colorScheme
 
-    private var blocks: [(id: UUID, speakerID: UUID, color: Color, weight: CGFloat)] {
-        if !meeting.segments.isEmpty {
-            let speakerColors = Dictionary(uniqueKeysWithValues: meeting.speakers.map { ($0.id, $0.color) })
-            return meeting.segments.prefix(64).map { seg in
-                let dur = max(1.0, seg.endTime - seg.startTime)
-                let col = speakerColors[seg.speakerId] ?? AppTheme.encoderGrey
-                return (id: seg.id, speakerID: seg.speakerId, color: col, weight: CGFloat(dur))
-            }
-        }
-        return meeting.speakers.map { sp in
-            (id: sp.id, speakerID: sp.id, color: sp.color, weight: CGFloat(max(1.0, sp.totalSpeakingSeconds)))
-        }
-    }
-
-    private var soloLabel: String {
-        if let id = filteredSpeakerID, let sp = meeting.speaker(for: id) {
-            return "SOLO: \(sp.label.uppercased())"
-        }
-        return "ALL CHANNELS"
+    private var totalTalkTime: TimeInterval {
+        meeting.speakers.reduce(0) { $0 + $1.totalSpeakingSeconds }
     }
 
     var body: some View {
-        let items = blocks
-        let totalWeight = max(1, items.reduce(0) { $0 + $1.weight })
-
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text("\(meeting.speakers.count)-TRK DIARIZATION TAPE")
-                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-                Spacer()
-                Text(soloLabel)
-                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(filteredSpeakerID != nil ? AppTheme.signalOrange : AppTheme.inkTertiary(colorScheme))
-            }
-
-            GeometryReader { geo in
-                let spacing: CGFloat = 1.5
-                let usableWidth = max(1, geo.size.width - spacing * CGFloat(max(0, items.count - 1)))
-                HStack(spacing: spacing) {
-                    ForEach(items, id: \.id) { item in
-                        let dimmed = filteredSpeakerID != nil && filteredSpeakerID != item.speakerID
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(item.color.opacity(dimmed ? 0.16 : 0.92))
-                            .frame(width: max(3, usableWidth * (item.weight / totalWeight)))
-                            .onTapGesture {
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    filteredSpeakerID = (filteredSpeakerID == item.speakerID) ? nil : item.speakerID
+        if !meeting.speakers.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(meeting.speakers) { speaker in
+                        SpeakerChipButton(
+                            speaker: speaker,
+                            totalTalkTime: totalTalkTime,
+                            isFiltered: filteredSpeakerID == speaker.id,
+                            controller: controller,
+                            meetingID: meeting.id,
+                            compact: true,
+                            onToggleFilter: {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
                                 }
                             }
+                        )
                     }
                 }
             }
-            .frame(height: 11)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-        )
     }
 }
 
 /// Observes only `LiveMeters` to show file/demo import progress without re-rendering the transcript.
 private struct LiveProgressStrip: View {
     @ObservedObject var meters: LiveMeters
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if let progress = meters.demoProgress {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(AppTheme.well(colorScheme))
-                    RoundedRectangle(cornerRadius: 2)
+                    RoundedRectangle(cornerRadius: 1.5).fill(AppTheme.wellFill)
+                    RoundedRectangle(cornerRadius: 1.5)
                         .fill(AppTheme.signalOrange)
                         .frame(width: max(6, geo.size.width * CGFloat(min(1, max(0, progress)))))
                 }
             }
-            .frame(height: 4)
+            .frame(height: 3.5)
         }
     }
 }
 
-// MARK: - Interactive Dymo Tags Bar
+// MARK: - Compact Tags Controls
 
 private struct MeetingTagsBar: View {
     let tags: [String]
@@ -712,7 +545,6 @@ private struct MeetingTagsBar: View {
     let onRemoveTag: (String) -> Void
     let onSelectTag: (String) -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var showAddPopover = false
     @State private var tagDraft = ""
 
@@ -723,13 +555,34 @@ private struct MeetingTagsBar: View {
     }
 
     var body: some View {
-        SpeakerWrapLayout(spacing: 5) {
-            ForEach(tags, id: \.self) { tag in
-                MeetingTagChip(
-                    tag: tag,
-                    isFilterActive: activeTagFilter?.caseInsensitiveCompare(tag) == .orderedSame,
-                    onSelect: { onSelectTag(tag) },
-                    onRemove: { onRemoveTag(tag) }
+        HStack(spacing: 4) {
+            ForEach(tags.prefix(3), id: \.self) { tag in
+                let active = activeTagFilter?.caseInsensitiveCompare(tag) == .orderedSame
+                HStack(spacing: 3) {
+                    Button {
+                        onSelectTag(tag)
+                    } label: {
+                        Text("#\(tag)")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(active ? AppTheme.signalOrange : AppTheme.inkSecondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onRemoveTag(tag)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(AppTheme.inkTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(active ? AppTheme.selectedTint : AppTheme.wellFill, in: RoundedRectangle(cornerRadius: 3))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3)
+                        .strokeBorder(active ? AppTheme.signalOrange.opacity(0.6) : AppTheme.hairline, lineWidth: 0.75)
                 )
             }
 
@@ -737,32 +590,31 @@ private struct MeetingTagsBar: View {
                 tagDraft = ""
                 showAddPopover = true
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     Image(systemName: tags.isEmpty ? "tag" : "plus")
-                        .font(.system(size: 9, weight: .bold))
-                    Text(tags.isEmpty ? "ADD TAG" : "TAG")
-                        .font(AppTheme.monoLabel(9, weight: .bold))
-                        .tracking(0.5)
+                        .font(.system(size: 8.5, weight: .bold))
+                    if tags.isEmpty {
+                        Text("TAG")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                    }
                 }
-                .foregroundStyle(AppTheme.inkSecondary(colorScheme))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .foregroundStyle(AppTheme.inkSecondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3.5)
             }
             .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
             .help("Add tags to this recording")
             .popover(isPresented: $showAddPopover, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 11) {
-                    HStack(spacing: 6) {
-                        HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5)
-                        Text("ADD TAPE TAGS")
-                            .font(AppTheme.monoLabel(10, weight: .bold))
-                            .tracking(0.7)
-                    }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("ADD TAGS")
+                        .font(AppTheme.monoLabel(9.5, weight: .bold))
+                        .tracking(0.7)
+                        .foregroundStyle(AppTheme.ink)
 
                     HStack(spacing: 6) {
                         TextField("e.g. standup, design, q4", text: $tagDraft)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 185)
+                            .frame(width: 180)
                             .onSubmit(commitTag)
 
                         Button("Add", action: commitTag)
@@ -773,37 +625,22 @@ private struct MeetingTagsBar: View {
                     }
 
                     if !suggestedTags.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("EXISTING TAGS")
-                                .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-                                .tracking(0.7)
-
-                            SpeakerWrapLayout(spacing: 5) {
-                                ForEach(suggestedTags.prefix(12), id: \.self) { tag in
-                                    Button {
-                                        onAddTags(tag)
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            Image(systemName: "plus")
-                                                .font(.system(size: 8, weight: .bold))
-                                            Text(tag.uppercased())
-                                                .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                        }
-                                        .foregroundStyle(AppTheme.ink(colorScheme))
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3.5)
-                                        .background(AppTheme.keyFill(colorScheme), in: RoundedRectangle(cornerRadius: 2.5))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 2.5)
-                                                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
+                        SpeakerWrapLayout(spacing: 5) {
+                            ForEach(suggestedTags.prefix(10), id: \.self) { tag in
+                                Button {
+                                    onAddTags(tag)
+                                } label: {
+                                    Text("+ \(tag)")
+                                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                        .foregroundStyle(AppTheme.ink)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .recessedWell(cornerRadius: 3)
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .frame(maxWidth: 245, alignment: .leading)
                         }
+                        .frame(maxWidth: 235, alignment: .leading)
                     }
                 }
                 .padding(14)
@@ -820,68 +657,17 @@ private struct MeetingTagsBar: View {
     }
 }
 
-private struct MeetingTagChip: View {
-    let tag: String
-    let isFilterActive: Bool
-    let onSelect: () -> Void
-    let onRemove: () -> Void
+// MARK: - Inline Speaker Chip + Popover
 
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Button(action: onSelect) {
-                Text("#\(tag.uppercased())")
-                    .font(AppTheme.monoLabel(9, weight: .bold))
-                    .tracking(0.5)
-                    .foregroundStyle(isFilterActive ? AppTheme.dymoActiveFg(colorScheme) : AppTheme.ink(colorScheme))
-                    .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-            .help(isFilterActive ? "Clear #\(tag) filter" : "Filter recordings by #\(tag)")
-
-            Button(action: onRemove) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 7.5, weight: .bold))
-                    .foregroundStyle(isFilterActive ? AppTheme.dymoActiveFg(colorScheme).opacity(0.7) : AppTheme.inkTertiary(colorScheme))
-                    .frame(width: 13, height: 13)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Remove #\(tag)")
-            .accessibilityLabel("Remove tag \(tag)")
-        }
-        .padding(.leading, 7)
-        .padding(.trailing, 5)
-        .padding(.vertical, 3.5)
-        .background(
-            isFilterActive ? AppTheme.dymoActiveBg(colorScheme) : AppTheme.keyFill(colorScheme),
-            in: RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                .strokeBorder(
-                    isFilterActive ? AppTheme.dymoActiveBg(colorScheme) : (isHovered ? AppTheme.signalOrange : AppTheme.keyBorder(colorScheme)),
-                    lineWidth: 1
-                )
-        )
-        .onHover { isHovered = $0 }
-    }
-}
-
-// MARK: - Channel Strip Speaker Pad + Popover
-
-private struct SpeakerChannelPad: View {
-    let channelNumber: Int
+private struct SpeakerChipButton: View {
     let speaker: SpeakerProfile
     let totalTalkTime: TimeInterval
     let isFiltered: Bool
     @ObservedObject var controller: MeetingController
     let meetingID: UUID
+    var compact: Bool = false
     let onToggleFilter: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var showPopover = false
 
     private var shareRatio: Double {
@@ -893,87 +679,73 @@ private struct SpeakerChannelPad: View {
         Button {
             showPopover = true
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(speaker.color)
-                    .frame(width: 7, height: 7)
+                    .frame(width: 6, height: 6)
 
-                Text(String(format: "%02d", channelNumber))
-                    .font(AppTheme.monoLabel(9, weight: .bold))
-                    .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-
-                Text(speaker.label.uppercased())
+                Text(speaker.label)
+                    .font(.system(size: compact ? 10 : 10.5, weight: .semibold))
+                    .foregroundStyle(isFiltered ? AppTheme.ink : AppTheme.inkSecondary)
                     .lineLimit(1)
-                    .font(AppTheme.monoLabel(9.5, weight: .bold))
-                    .foregroundStyle(AppTheme.ink(colorScheme))
 
                 if let match = controller.recognition.match(for: speaker.id),
-                   let profile = controller.recognition.profile(match.profileID) {
-                    if match.kind == .suggested {
-                        Text("ID? \(profile.name.uppercased())")
-                            .font(AppTheme.monoLabel(8.5, weight: .bold))
-                            .foregroundStyle(AppTheme.ledAmber)
-                            .lineLimit(1)
-                    } else {
-                        Text("MEM")
-                            .font(AppTheme.monoLabel(7.5, weight: .bold))
-                            .foregroundStyle(speaker.color)
-                            .accessibilityLabel(match.kind == .confirmed ? "Confirmed voice" : "Recognized voice")
-                    }
+                   let profile = controller.recognition.profile(match.profileID),
+                   match.kind == .suggested {
+                    Text("? \(profile.name)")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .foregroundStyle(AppTheme.ledAmber)
+                        .lineLimit(1)
                 }
 
                 if totalTalkTime > 1 && speaker.totalSpeakingSeconds > 0 {
                     Text("\(Int((shareRatio * 100).rounded()))%")
-                        .font(AppTheme.monoLabel(9, weight: .medium))
-                        .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-                }
-
-                if isFiltered {
-                    Text("SOLO")
-                        .font(AppTheme.monoLabel(7.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(AppTheme.signalOrange, in: RoundedRectangle(cornerRadius: 2))
+                        .font(AppTheme.monoLabel(8.5, weight: .medium))
+                        .foregroundStyle(AppTheme.inkTertiary)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, compact ? 6 : 7)
+            .padding(.vertical, compact ? 3 : 4)
+            .background(
+                isFiltered ? AppTheme.selectedTint : AppTheme.wellFill,
+                in: RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                    .strokeBorder(isFiltered ? AppTheme.signalOrange.opacity(0.75) : AppTheme.hairline, lineWidth: 0.9)
+            )
         }
-        .buttonStyle(HardwareKeyButtonStyle(variant: isFiltered ? .active : .standard))
-        .help("Manage voice, rename or SOLO filter \(speaker.label)")
+        .buttonStyle(.plain)
+        .help("Rename, remember voice, or filter \(speaker.label)")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 11) {
                 SpeakerEditor(controller: controller, meetingID: meetingID, speaker: speaker)
                 Divider()
 
                 if speaker.totalSpeakingSeconds > 0 || speaker.segmentCount > 0 {
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("\(speaker.segmentCount) \(speaker.segmentCount == 1 ? "TURN" : "TURNS") · \(speaker.totalSpeakingSeconds.conciseSpeakingDuration.uppercased())")
-                                .font(AppTheme.monoLabel(9.5, weight: .semibold))
-                                .foregroundStyle(AppTheme.inkSecondary(colorScheme))
+                            Text("\(speaker.segmentCount) \(speaker.segmentCount == 1 ? "turn" : "turns") · \(speaker.totalSpeakingSeconds.conciseSpeakingDuration)")
+                                .font(AppTheme.monoLabel(9.5, weight: .medium))
+                                .foregroundStyle(AppTheme.inkSecondary)
                             Spacer()
                             if totalTalkTime > 0 {
                                 Text("\(Int((shareRatio * 100).rounded()))%")
-                                    .font(AppTheme.monoLabel(10, weight: .bold))
+                                    .font(AppTheme.monoLabel(9.5, weight: .bold))
                                     .foregroundStyle(speaker.color)
                             }
                         }
-
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 1.5).fill(AppTheme.well(colorScheme))
+                                RoundedRectangle(cornerRadius: 1.5).fill(AppTheme.wellFill)
                                 RoundedRectangle(cornerRadius: 1.5)
                                     .fill(speaker.color)
                                     .frame(width: max(4, geo.size.width * CGFloat(shareRatio)))
                             }
                         }
-                        .frame(height: 5)
+                        .frame(height: 4.5)
                     }
                 }
-
-                Divider()
 
                 Button {
                     showPopover = false
@@ -981,19 +753,18 @@ private struct SpeakerChannelPad: View {
                 } label: {
                     HStack(spacing: 6) {
                         HardwareLED(color: AppTheme.signalOrange, isOn: isFiltered, size: 5)
-                        Text(isFiltered ? "CLEAR SOLO FILTER" : "SOLO \(speaker.label.uppercased()) IN LOG")
-                            .font(AppTheme.monoLabel(9.5, weight: .bold))
-                            .tracking(0.5)
+                        Text(isFiltered ? "SHOW ALL SPEAKERS" : "FILTER TO \(speaker.label.uppercased())")
+                            .font(AppTheme.monoLabel(9, weight: .bold))
                         Spacer()
                     }
-                    .foregroundStyle(AppTheme.ink(colorScheme))
+                    .foregroundStyle(AppTheme.ink)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 6)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: isFiltered ? .active : .standard))
             }
             .padding(14)
-            .frame(width: 324)
+            .frame(width: 316)
         }
     }
 }
@@ -1001,28 +772,22 @@ private struct SpeakerChannelPad: View {
 private struct SpeakerFilterNotice: View {
     let speaker: SpeakerProfile
     let onClear: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack(spacing: 8) {
-            RoundedRectangle(cornerRadius: 1.5).fill(speaker.color).frame(width: 7, height: 7)
-            Text("SOLO CHANNEL: \(speaker.label.uppercased())")
-                .font(AppTheme.monoLabel(9.5, weight: .bold))
-                .tracking(0.6)
-                .foregroundStyle(AppTheme.ink(colorScheme))
+        HStack(spacing: 7) {
+            RoundedRectangle(cornerRadius: 1.5).fill(speaker.color).frame(width: 6, height: 6)
+            Text("Showing only \(speaker.label)")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(AppTheme.ink)
             Spacer()
-            Button {
-                onClear()
-            } label: {
-                Text("ALL CHANNELS")
-                    .font(AppTheme.monoLabel(9, weight: .bold))
-                    .foregroundStyle(AppTheme.signalOrange)
-            }
-            .buttonStyle(.plain)
+            Button("Show all", action: onClear)
+                .buttonStyle(.plain)
+                .font(AppTheme.monoLabel(9, weight: .bold))
+                .foregroundStyle(AppTheme.signalOrange)
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
-        .background(AppTheme.selectedChipFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(AppTheme.selectedTint, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .strokeBorder(AppTheme.signalOrange.opacity(0.45), lineWidth: 1)
@@ -1030,21 +795,7 @@ private struct SpeakerFilterNotice: View {
     }
 }
 
-// MARK: - Timecode Log Transcript Row
-
-private struct SpeakerSquareBadge: View {
-    let initials: String
-    let color: Color
-
-    var body: some View {
-        Text(initials)
-            .font(AppTheme.monoLabel(9.5, weight: .bold))
-            .foregroundStyle(.white)
-            .frame(width: 24, height: 24)
-            .background(color, in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
-            .accessibilityHidden(true)
-    }
-}
+// MARK: - Clean Transcript Row
 
 private struct TranscriptRow: View {
     let controller: MeetingController
@@ -1054,8 +805,8 @@ private struct TranscriptRow: View {
     let allSpeakers: [SpeakerProfile]
     let suggestion: String?
     let isTarget: Bool
+    var isCompact: Bool = false
     let onBrowseSpeaker: (UUID) -> Void
-    /// Set on the newest line while recording, so the same speaker's live words show inline.
     var liveTail: LiveCaptions? = nil
     var searchQuery: String = ""
     @Binding var editingSegmentID: UUID?
@@ -1064,266 +815,215 @@ private struct TranscriptRow: View {
     let onCopy: () -> Void
     var englishOnly: Bool = false
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
-
     private var speakerColor: Color { speaker?.color ?? AppTheme.signalOrange }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            // Monospaced Timecode Gutter
-            Text(segment.formattedTime)
-                .font(AppTheme.monoLabel(10, weight: .medium))
-                .foregroundStyle(isTarget ? AppTheme.signalOrange : AppTheme.inkTertiary(colorScheme))
-                .frame(width: 44, alignment: .leading)
-                .padding(.top, 4)
+        VStack(alignment: .leading, spacing: 3.5) {
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(speakerColor)
+                    .frame(width: 6, height: 6)
 
-            // Sharp Encoder Square Badge
-            SpeakerSquareBadge(initials: speaker?.initials ?? "?", color: speakerColor)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Menu {
-                        if let speaker {
-                            if let profileID = speaker.profileLink?.profileID {
-                                Button("View Across Meetings", systemImage: "person.text.rectangle") {
-                                    onBrowseSpeaker(profileID)
-                                }
-                            }
-                            Button {
-                                onRename(speaker)
-                            } label: {
-                                Label("Rename or Remember Voice…", systemImage: "person.crop.circle")
+                Menu {
+                    if let speaker {
+                        if let profileID = speaker.profileLink?.profileID {
+                            Button("View Across Meetings", systemImage: "person.text.rectangle") {
+                                onBrowseSpeaker(profileID)
                             }
                         }
-                        if allSpeakers.count > 1 {
-                            Menu {
-                                ForEach(allSpeakers.filter { $0.id != speaker?.id }) { sp in
-                                    Button(sp.label) { onReassign(sp.id) }
-                                }
-                            } label: {
-                                Label("This Line Was Said By", systemImage: "person.2")
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(speaker?.label ?? "Speaker")
-                                .font(.system(size: 12.5, weight: .bold))
-                                .foregroundStyle(AppTheme.ink(colorScheme))
-                                .lineLimit(1)
-
-                            if isHovered {
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-                            }
-                        }
-                    }
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .menuIndicator(.hidden)
-                    .help("Rename, remember a voice, or reassign this line")
-
-                    if speaker?.isLocalUser == true {
-                        microChip("MIC")
-                    } else if speaker?.profileLink?.profileID != nil {
-                        microChip("MEM")
-                    }
-
-                    if let suggestion, let speaker {
                         Button {
                             onRename(speaker)
                         } label: {
-                            Text("ID? \(suggestion.uppercased())")
-                                .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                .foregroundStyle(AppTheme.ledAmber)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(AppTheme.ledAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 2.5))
-                                .overlay(RoundedRectangle(cornerRadius: 2.5).strokeBorder(AppTheme.ledAmber.opacity(0.45), lineWidth: 0.75))
+                            Label("Rename or Remember Voice…", systemImage: "person.crop.circle")
                         }
-                        .buttonStyle(.plain)
-                        .lineLimit(1)
-                        .help("Review this voice match")
                     }
-
-                    Spacer()
-
-                    if isHovered && editingSegmentID != segment.id {
-                        Button(action: onCopy) {
-                            Text("COPY")
-                                .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                .foregroundStyle(AppTheme.inkSecondary(colorScheme))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(AppTheme.keyFill(colorScheme), in: RoundedRectangle(cornerRadius: 3))
-                                .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(AppTheme.keyBorder(colorScheme), lineWidth: 0.75))
+                    if allSpeakers.count > 1 {
+                        Menu {
+                            ForEach(allSpeakers.filter { $0.id != speaker?.id }) { sp in
+                                Button(sp.label) { onReassign(sp.id) }
+                            }
+                        } label: {
+                            Label("This Line Was Said By", systemImage: "person.2")
                         }
-                        .buttonStyle(.plain)
-                        .help("Copy this line")
-                        .transition(.opacity)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(speaker?.label ?? "Speaker")
+                            .font(.system(size: isCompact ? 11 : 12, weight: .bold))
+                            .foregroundStyle(isCompact ? speakerColor : AppTheme.ink)
+                            .lineLimit(1)
+
+                        if isHovered {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 7.5, weight: .bold))
+                                .foregroundStyle(AppTheme.inkTertiary)
+                        }
                     }
                 }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .help("Rename, remember a voice, or reassign this line")
 
-                EditableTranscriptText(controller: controller, meetingID: meetingID, segment: segment,
-                                       query: searchQuery, editingSegmentID: $editingSegmentID,
-                                       liveTail: liveTail, accentColor: speakerColor,
-                                       englishOnly: englishOnly)
-                    .foregroundStyle(AppTheme.ink(colorScheme).opacity(0.88))
+                Text(segment.formattedTime)
+                    .font(AppTheme.monoLabel(isCompact ? 9 : 9.5, weight: .medium))
+                    .foregroundStyle(isTarget ? AppTheme.signalOrange : AppTheme.inkTertiary)
 
-                if !englishOnly,
-                   let translated = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !translated.isEmpty,
-                   translated != segment.text {
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("TRNS ▸")
+                if let suggestion, let speaker {
+                    Button {
+                        onRename(speaker)
+                    } label: {
+                        Text("Possibly \(suggestion)")
                             .font(AppTheme.monoLabel(8.5, weight: .bold))
-                            .foregroundStyle(AppTheme.signalOrange)
-                            .padding(.top, 2.5)
-                        HighlightedTranscriptText(source: translated, query: searchQuery)
-                            .font(.system(size: 13))
-                            .lineSpacing(3.5)
-                            .foregroundStyle(AppTheme.inkSecondary(colorScheme))
-                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(AppTheme.ledAmber)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(AppTheme.ledAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 2.5))
                     }
-                    .padding(.top, 2)
+                    .buttonStyle(.plain)
+                    .lineLimit(1)
+                }
+
+                Spacer()
+
+                if isHovered && editingSegmentID != segment.id {
+                    Button(action: onCopy) {
+                        Text("COPY")
+                            .font(AppTheme.monoLabel(8, weight: .bold))
+                            .foregroundStyle(AppTheme.inkSecondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .recessedWell(cornerRadius: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy this line")
+                    .transition(.opacity)
                 }
             }
+
+            EditableTranscriptText(
+                controller: controller,
+                meetingID: meetingID,
+                segment: segment,
+                query: searchQuery,
+                editingSegmentID: $editingSegmentID,
+                liveTail: liveTail,
+                accentColor: speakerColor,
+                englishOnly: englishOnly,
+                fontSize: isCompact ? 12 : 13.5
+            )
+            .foregroundStyle(AppTheme.ink.opacity(0.9))
+            .padding(.leading, 12)
+
+            if !englishOnly,
+               let translated = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !translated.isEmpty,
+               translated != segment.text {
+                HStack(alignment: .top, spacing: 5) {
+                    Text("EN")
+                        .font(AppTheme.monoLabel(8, weight: .bold))
+                        .foregroundStyle(AppTheme.signalOrange)
+                        .padding(.top, 2.5)
+                    HighlightedTranscriptText(source: translated, query: searchQuery)
+                        .font(.system(size: isCompact ? 11.5 : 12.5))
+                        .lineSpacing(3)
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, 12)
+                .padding(.top, 1)
+            }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 10)
+        .padding(.horizontal, isCompact ? 6 : 8)
+        .padding(.vertical, isCompact ? 6 : 9)
         .background(
-            isTarget
-                ? AppTheme.selectedChipFill(colorScheme)
-                : (isHovered ? AppTheme.hoverFill(colorScheme) : Color.clear)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(isTarget ? AppTheme.selectedTint : (isHovered ? AppTheme.hoverRow : Color.clear))
         )
         .overlay(alignment: .leading) {
             if isTarget {
-                Rectangle()
+                RoundedRectangle(cornerRadius: 1)
                     .fill(AppTheme.signalOrange)
                     .frame(width: 2.5)
+                    .padding(.vertical, 3)
             }
         }
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(AppTheme.hairlineSoft(colorScheme))
-                .frame(height: 1)
-        }
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.1)) {
+            withAnimation(.easeOut(duration: 0.08)) {
                 isHovered = hovering
             }
         }
     }
-
-    private func microChip(_ label: String) -> some View {
-        Text(label)
-            .font(AppTheme.monoLabel(7.5, weight: .bold))
-            .tracking(0.5)
-            .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
-            .overlay(
-                RoundedRectangle(cornerRadius: 2)
-                    .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 0.75)
-            )
-    }
 }
 
-// MARK: - Live Captions (OLED Buffer Style)
+// MARK: - Live Captions (20 Hz Isolated)
 
-/// Observes only `LiveCaptions`, so per-word updates re-render just the in-progress lines.
 private struct LiveCaptionsSection: View {
     @ObservedObject var captions: LiveCaptions
     let meters: LiveMeters
     let sourceName: String
     let showPlaceholder: Bool
-    /// Speaker/channel of the newest line; their live words render inside it instead of on a new line.
+    var isCompact: Bool = false
     let continuesLineOf: (speakerId: UUID, source: AudioChannelSource)?
     var englishOnly: Bool = false
     let onChange: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Group {
             if captions.items.isEmpty && showPlaceholder {
-                LiveListeningCard(meters: meters, sourceName: sourceName)
-                    .padding(.top, 10)
+                LiveListeningCard(meters: meters, sourceName: sourceName, isCompact: isCompact)
+                    .padding(.top, 6)
             }
             ForEach(captions.items.filter { c in
                 !(c.speakerId == continuesLineOf?.speakerId && c.source == continuesLineOf?.source)
             }) { caption in
                 let color = Color(hex: caption.colorHex)
-                HStack(alignment: .top, spacing: 10) {
-                    Text("LIVE")
-                        .font(AppTheme.monoLabel(9.5, weight: .bold))
+                VStack(alignment: .leading, spacing: 3.5) {
+                    HStack(spacing: 6) {
+                        HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5, pulsing: true)
+                        Text(caption.isProvisional ? "Identifying speaker…" : caption.speakerLabel)
+                            .font(.system(size: isCompact ? 11 : 12, weight: .bold))
+                            .foregroundStyle(isCompact ? color : AppTheme.ink)
+                        Text("LIVE")
+                            .font(AppTheme.monoLabel(8, weight: .bold))
+                            .foregroundStyle(AppTheme.signalOrange)
+                    }
+
+                    let cursor = Text(" ▌")
+                        .font(.system(size: isCompact ? 11 : 12, weight: .bold, design: .monospaced))
                         .foregroundStyle(AppTheme.signalOrange)
-                        .frame(width: 44, alignment: .leading)
-                        .padding(.top, 4)
+                    if let text = caption.displayText(englishOnly: englishOnly) {
+                        let liveSegment = Text(text).foregroundStyle(AppTheme.ink.opacity(0.92))
+                        Text("\(liveSegment)\(cursor)")
+                            .font(.system(size: isCompact ? 12 : 13.5))
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 11)
 
-                    SpeakerSquareBadge(
-                        initials: caption.isProvisional ? ".." : SpeakerProfile.initials(for: caption.speakerLabel),
-                        color: color
-                    )
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(caption.isProvisional ? "Identifying speaker" : caption.speakerLabel)
-                                .font(.system(size: 12.5, weight: .bold))
-                                .foregroundStyle(AppTheme.ink(colorScheme))
-
-                            Text(caption.isProvisional ? "LOCKING ID…" : "STREAMING")
-                                .font(AppTheme.monoLabel(8, weight: .bold))
-                                .tracking(0.5)
-                                .foregroundStyle(caption.isProvisional ? AppTheme.ledAmber : AppTheme.signalOrange)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 2)
-                                        .strokeBorder((caption.isProvisional ? AppTheme.ledAmber : AppTheme.signalOrange).opacity(0.45), lineWidth: 0.75)
-                                )
-                        }
-
-                        let cursorSegment = Text(" ▌").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(AppTheme.signalOrange)
-                        if let text = caption.displayText(englishOnly: englishOnly) {
-                            let liveSegment = Text(text).foregroundStyle(AppTheme.ink(colorScheme))
-                            Text("\(liveSegment)\(cursorSegment)")
-                                .font(.system(size: 13.5))
-                                .lineSpacing(4.0)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            if !englishOnly, let translated = caption.translatedText,
-                               !translated.isEmpty,
-                               translated != caption.text {
-                                HStack(alignment: .top, spacing: 6) {
-                                    Text("TRNS ▸")
-                                        .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                        .foregroundStyle(AppTheme.signalOrange)
-                                        .padding(.top, 2.5)
-                                    Text(translated)
-                                        .font(.system(size: 13))
-                                        .lineSpacing(3.5)
-                                        .foregroundStyle(AppTheme.inkSecondary(colorScheme))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .padding(.top, 1)
+                        if !englishOnly, let translated = caption.translatedText,
+                           !translated.isEmpty, translated != caption.text {
+                            HStack(alignment: .top, spacing: 5) {
+                                Text("EN")
+                                    .font(AppTheme.monoLabel(8, weight: .bold))
+                                    .foregroundStyle(AppTheme.signalOrange)
+                                    .padding(.top, 2)
+                                Text(translated)
+                                    .font(.system(size: isCompact ? 11.5 : 12.5))
+                                    .foregroundStyle(AppTheme.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                        } else {
-                            let pending = Text("Translating…").italic().foregroundStyle(AppTheme.inkTertiary(colorScheme))
-                            Text("\(pending)\(cursorSegment)")
-                                .font(.system(size: 13.5))
-                                .lineSpacing(4.0)
-                                .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 11)
                         }
+                    } else {
+                        let pending = Text("Translating…").italic().foregroundStyle(AppTheme.inkTertiary)
+                        Text("\(pending)\(cursor)")
+                            .font(.system(size: isCompact ? 12 : 13.5))
+                            .padding(.leading, 11)
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 10)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(AppTheme.hairlineSoft(colorScheme))
-                        .frame(height: 1)
-                }
+                .padding(.horizontal, isCompact ? 6 : 8)
+                .padding(.vertical, isCompact ? 6 : 9)
                 .id("live-\(caption.id)")
             }
         }
@@ -1333,91 +1033,67 @@ private struct LiveCaptionsSection: View {
 
 private struct EnglishOnlyTogglePill: View {
     @Binding var isOn: Bool
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Button {
-            withAnimation(.easeOut(duration: 0.15)) {
-                isOn.toggle()
-            }
+            withAnimation(.easeOut(duration: 0.12)) { isOn.toggle() }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 HardwareLED(color: AppTheme.signalOrange, isOn: isOn, size: 4.5)
                 Text("EN ONLY")
-                    .font(AppTheme.monoLabel(9, weight: .bold))
-                    .tracking(0.5)
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
             }
-            .foregroundStyle(isOn ? AppTheme.signalOrange : AppTheme.inkSecondary(colorScheme))
-            .padding(.horizontal, 7)
+            .foregroundStyle(isOn ? AppTheme.signalOrange : AppTheme.inkSecondary)
+            .padding(.horizontal, 6.5)
             .padding(.vertical, 3.5)
         }
         .buttonStyle(HardwareKeyButtonStyle(variant: isOn ? .active : .standard, cornerRadius: 3))
-        .help(isOn ? "Showing English translations only — click to also show original language" : "Show English translations only")
+        .help(isOn ? "Showing English translations only" : "Show English translations only")
     }
 }
 
 private struct LiveListeningCard: View {
     let meters: LiveMeters
     let sourceName: String
-    @Environment(\.colorScheme) private var colorScheme
+    var isCompact: Bool = false
 
     var body: some View {
-        HStack(spacing: 14) {
-            LiveWaveformBars(
-                meters: meters,
-                barCount: 7,
-                maxHeight: 20,
-                barWidth: 2.6,
-                spacing: 2.5,
-                tint: AppTheme.signalOrange
-            )
-            .frame(width: 36)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("LISTENING ON \(sourceName.uppercased())…")
-                    .font(AppTheme.monoLabel(10, weight: .bold))
-                    .tracking(0.6)
-                    .foregroundStyle(AppTheme.ink(colorScheme))
-                Text("Speakers and live words will appear in the log as soon as speech begins.")
+        HStack(spacing: 12) {
+            LiveSpectrumBars(meters: meters, isActive: true, barCount: isCompact ? 6 : 8, maxHeight: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Listening on \(sourceName)…")
+                    .font(.system(size: isCompact ? 11.5 : 12.5, weight: .semibold))
+                    .foregroundStyle(AppTheme.ink)
+                Text("Live words and speakers will appear as soon as speech begins.")
                     .font(.caption)
-                    .foregroundStyle(AppTheme.inkSecondary(colorScheme))
+                    .foregroundStyle(AppTheme.inkSecondary)
             }
             Spacer()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 13)
-        .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+        .recessedWell(cornerRadius: 5)
     }
 }
 
 private struct EmptyTranscriptCard: View {
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        VStack(spacing: 7) {
-            Text("NO SIGNAL CAPTURED")
-                .font(AppTheme.monoLabel(10, weight: .bold))
-                .tracking(1.0)
-                .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-            Text("Nothing was transcribed in this recording.")
+        VStack(spacing: 6) {
+            Text("NO SPEECH TRANSCRIBED")
+                .font(AppTheme.monoLabel(9.5, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(AppTheme.inkTertiary)
+            Text("Nothing was captured in this recording.")
                 .font(.caption)
-                .foregroundStyle(AppTheme.inkSecondary(colorScheme))
+                .foregroundStyle(AppTheme.inkSecondary)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 32)
-        .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-        )
+        .padding(.vertical, 28)
+        .recessedWell(cornerRadius: 5)
     }
 }
 
-// MARK: - Wrapping Layout for Speaker Channel Pads
+// MARK: - Wrapping Layout for Chips
 
 private struct SpeakerWrapLayout: Layout {
     var spacing: CGFloat = 6

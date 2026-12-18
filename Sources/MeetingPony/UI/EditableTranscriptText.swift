@@ -12,11 +12,10 @@ struct EditableTranscriptText: View {
     var liveTail: LiveCaptions?
     var accentColor: Color = AppTheme.signalOrange
     var englishOnly: Bool = false
+    var fontSize: CGFloat = 13.5
 
-    private static let textSize: CGFloat = 13.5
-    private static let lineSpacing: CGFloat = 4.0
+    private static let lineSpacing: CGFloat = 3.5
     @Environment(\.undoManager) private var undoManager
-    @Environment(\.colorScheme) private var colorScheme
     @State private var original: String?
     @State private var editingTranslatedText = false
     @State private var clickPoint: CGPoint?
@@ -36,7 +35,7 @@ struct EditableTranscriptText: View {
     var body: some View {
         Group {
             if let original {
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 6) {
                     TextField("Transcript text", text: $draft, selection: $selection, axis: .vertical)
                         .textFieldStyle(.plain)
                         .focused($focused)
@@ -46,48 +45,39 @@ struct EditableTranscriptText: View {
                             if !isFocused { finish(save: true) }
                         }
                         .task { await focusEditor() }
-                        .padding(8)
-                        .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(AppTheme.signalOrange, lineWidth: 1.5)
-                        )
-                        .padding(.horizontal, -8)
+                        .padding(7)
+                        .recessedWell(cornerRadius: 4, accentBorder: AppTheme.signalOrange)
+                        .padding(.horizontal, -7)
 
                     HStack(spacing: 8) {
-                        if editingTranslatedText {
-                            Text("EDITING ENGLISH TRANSLATION · ORIGINAL UNCHANGED")
-                                .font(AppTheme.monoLabel(8.5, weight: .semibold))
-                                .foregroundStyle(AppTheme.inkTertiary(colorScheme))
-                        } else {
-                            Text("SPLICE EDIT · ↵ SAVE · ESC ABORT")
-                                .font(AppTheme.monoLabel(8.5, weight: .semibold))
-                                .tracking(0.4)
-                                .foregroundStyle(AppTheme.signalOrange)
-                        }
+                        Text(editingTranslatedText
+                             ? "Editing English translation · Original unchanged"
+                             : "Return to save · Esc to cancel")
+                            .font(AppTheme.monoLabel(8.5, weight: .medium))
+                            .foregroundStyle(AppTheme.inkTertiary)
                         Spacer()
                         Button {
                             finish(save: false)
                         } label: {
                             Text("CANCEL")
-                                .font(AppTheme.monoLabel(9, weight: .bold))
-                                .foregroundStyle(AppTheme.ink(colorScheme))
+                                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                .foregroundStyle(AppTheme.inkSecondary)
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
+                                .padding(.vertical, 3.5)
                         }
-                        .buttonStyle(HardwareKeyButtonStyle())
+                        .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
                         .help("Cancel edit (Esc)")
 
                         Button {
                             finish(save: true)
                         } label: {
                             Text("SAVE")
-                                .font(AppTheme.monoLabel(9, weight: .bold))
+                                .font(AppTheme.monoLabel(8.5, weight: .bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
+                                .padding(.vertical, 3.5)
                         }
-                        .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+                        .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 3))
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .help("Save correction (Return)")
                     }
@@ -111,7 +101,7 @@ struct EditableTranscriptText: View {
                 .help("Click to edit this line")
             }
         }
-        .font(.system(size: Self.textSize))
+        .font(.system(size: fontSize))
         .lineSpacing(Self.lineSpacing)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -126,7 +116,7 @@ struct EditableTranscriptText: View {
         if let liveTail {
             LiveTailText(committed: text, captions: liveTail, speakerId: segment.speakerId,
                          source: segment.source, accentColor: accentColor,
-                         englishOnly: englishOnly)
+                         englishOnly: englishOnly, fontSize: fontSize)
         } else {
             HighlightedTranscriptText(source: text, query: query)
         }
@@ -150,13 +140,12 @@ struct EditableTranscriptText: View {
         selection = TextSelection(insertionPoint: clickPoint.map(insertionPoint) ?? draft.endIndex)
     }
 
-    /// Hit-test the displayed paragraph before the field changes its wrapping.
     private func insertionPoint(at point: CGPoint) -> String.Index {
         guard textWidth > 0 else { return draft.endIndex }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = Self.lineSpacing
         let storage = NSTextStorage(string: draft, attributes: [
-            .font: NSFont.systemFont(ofSize: Self.textSize), .paragraphStyle: paragraph
+            .font: NSFont.systemFont(ofSize: fontSize), .paragraphStyle: paragraph
         ])
         let layout = NSLayoutManager()
         let container = NSTextContainer(size: NSSize(width: textWidth, height: .greatestFiniteMagnitude))
@@ -189,7 +178,6 @@ struct EditableTranscriptText: View {
 struct HighlightedTranscriptText: View {
     let source: String
     let query: String
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View { Text(highlightedText) }
 
@@ -202,15 +190,14 @@ struct HighlightedTranscriptText: View {
         while searchStart < attributed.endIndex,
               let range = attributed[searchStart...].range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]),
               range.upperBound > searchStart {
-            attributed[range].backgroundColor = AppTheme.signalOrange.opacity(colorScheme == .dark ? 0.34 : 0.24)
-            attributed[range].foregroundColor = AppTheme.ink(colorScheme)
+            attributed[range].backgroundColor = AppTheme.signalOrange.opacity(0.32)
+            attributed[range].foregroundColor = AppTheme.ink
             searchStart = range.upperBound
         }
         return attributed
     }
 }
 
-/// The newest line's committed text plus, while the same person keeps talking, their live words with an OLED block cursor.
 private struct LiveTailText: View {
     let committed: String
     @ObservedObject var captions: LiveCaptions
@@ -218,17 +205,20 @@ private struct LiveTailText: View {
     let source: AudioChannelSource
     let accentColor: Color
     var englishOnly: Bool = false
+    var fontSize: CGFloat = 13.5
 
     var body: some View {
         let matching = captions.items.first { $0.speakerId == speakerId && $0.source == source }
         if let matching {
-            let cursorSegment = Text(" ▌").font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundStyle(AppTheme.signalOrange)
+            let cursor = Text(" ▌")
+                .font(.system(size: max(10, fontSize - 1.5), weight: .bold, design: .monospaced))
+                .foregroundStyle(AppTheme.signalOrange)
             if let live = matching.displayText(englishOnly: englishOnly) {
-                let liveSegment = Text(committed.isEmpty ? live : " " + live).foregroundStyle(.secondary)
-                Text("\(committed)\(liveSegment)\(cursorSegment)")
+                let liveSegment = Text(committed.isEmpty ? live : " " + live).foregroundStyle(AppTheme.inkSecondary)
+                Text("\(committed)\(liveSegment)\(cursor)")
             } else {
-                let pending = Text(committed.isEmpty ? "Translating…" : " Translating…").italic().foregroundStyle(.tertiary)
-                Text("\(committed)\(pending)\(cursorSegment)")
+                let pending = Text(committed.isEmpty ? "Translating…" : " Translating…").italic().foregroundStyle(AppTheme.inkTertiary)
+                Text("\(committed)\(pending)\(cursor)")
             }
         } else if !committed.isEmpty {
             Text(committed)

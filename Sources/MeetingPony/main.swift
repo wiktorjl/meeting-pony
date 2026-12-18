@@ -5,17 +5,14 @@ import SwiftUI
 
 struct MeetingPonyApp: App {
     @StateObject private var controller = MeetingController(zoomDefaults: .standard)
-    @AppStorage("hardwareFinish") private var hardwareFinishRaw = HardwareFinish.system.rawValue
+    @AppStorage("deckCompactMode") private var isCompactMode = false
+    @AppStorage("deckFloatOnTop") private var floatOnTop = false
     @Environment(\.openWindow) private var openWindow
-
-    private var hardwareFinish: HardwareFinish {
-        HardwareFinish(rawValue: hardwareFinishRaw) ?? .system
-    }
 
     var body: some Scene {
         WindowGroup("Meeting Pony", id: "main") {
             MainWindowView(controller: controller)
-                .preferredColorScheme(hardwareFinish.preferredColorScheme)
+                .preferredColorScheme(.dark)
                 .tint(AppTheme.signalOrange)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
@@ -32,9 +29,8 @@ struct MeetingPonyApp: App {
                     }
                 }
         }
-        .windowStyle(.titleBar)
-        .windowToolbarStyle(.unified)
-        .defaultSize(width: 1180, height: 760)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 960, height: 640)
         .commands {
             CommandGroup(replacing: .newItem) {
                 if controller.phase.canStop {
@@ -63,18 +59,9 @@ struct MeetingPonyApp: App {
             }
             CommandGroup(after: .toolbar) {
                 Divider()
-                Menu("Hardware Finish") {
-                    Picker("Hardware Finish", selection: $hardwareFinishRaw) {
-                        ForEach(HardwareFinish.allCases) { finish in
-                            Text(finish.label).tag(finish.rawValue)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                }
-                Button("Cycle Hardware Finish") {
-                    hardwareFinishRaw = hardwareFinish.next.rawValue
-                }
-                .keyboardShortcut("t", modifiers: [.command, .shift])
+                Toggle("Compact Call Deck", isOn: $isCompactMode)
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                Toggle("Float Window on Top", isOn: $floatOnTop)
             }
         }
 

@@ -34,10 +34,10 @@ struct SpeakerEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 2).fill(speaker.color).frame(width: 10, height: 10)
-                Text("SPEAKER CHANNEL")
-                    .font(AppTheme.monoLabel(10.5, weight: .bold))
+            HStack(spacing: 7) {
+                RoundedRectangle(cornerRadius: 2).fill(speaker.color).frame(width: 9, height: 9)
+                Text("SPEAKER")
+                    .font(AppTheme.monoLabel(10, weight: .bold))
                     .tracking(0.8)
             }
 
@@ -244,18 +244,20 @@ struct SpeakerProfileMenu: View {
                 removing = profile
             }
         } label: {
-            Text("OPT ▾")
-                .font(AppTheme.monoLabel(9.5, weight: .bold))
-                .tracking(0.5)
-                .foregroundStyle(AppTheme.oledInk)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 3.5))
-                .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+            HStack(spacing: 4) {
+                Text("MANAGE")
+                    .font(AppTheme.monoLabel(9, weight: .bold))
+                    .tracking(0.5)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7.5, weight: .bold))
+            }
+            .foregroundStyle(AppTheme.ink)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
         }
         .menuIndicator(.hidden)
         .menuStyle(.button)
-        .buttonStyle(.plain)
+        .buttonStyle(HardwareKeyButtonStyle())
         .fixedSize()
         .accessibilityLabel("Manage \(profile.name)")
         .help("Rename, merge, or forget this speaker profile")
