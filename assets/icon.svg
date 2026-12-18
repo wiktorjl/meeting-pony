@@ -1,136 +1,87 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">Meeting Pony — Talkback</title>
   <defs>
-    <radialGradient id="bg" cx="50%" cy="46%" r="65%">
-      <stop offset="0%" stop-color="#a82a63"/>
-      <stop offset="52%" stop-color="#5d1f44"/>
-      <stop offset="100%" stop-color="#241224"/>
+    <linearGradient id="carbon" x2=".55" y2="1">
+      <stop stop-color="#3c3c3e"/>
+      <stop offset=".6" stop-color="#262629"/>
+      <stop offset="1" stop-color="#1d1d20"/>
+    </linearGradient>
+    <linearGradient id="ivory" x2="0" y2="1">
+      <stop stop-color="#fffdf9"/>
+      <stop offset=".15" stop-color="#f2efe9"/>
+      <stop offset=".76" stop-color="#e5e1db"/>
+      <stop offset="1" stop-color="#a49e95"/>
+    </linearGradient>
+    <linearGradient id="charcoal" x1=".12" y1="0" x2=".5" y2="1">
+      <stop stop-color="#515154"/>
+      <stop offset=".36" stop-color="#343437"/>
+      <stop offset="1" stop-color="#121214"/>
+    </linearGradient>
+    <linearGradient id="orange" x2=".08" y2="1">
+      <stop stop-color="#ff9c32"/>
+      <stop offset=".4" stop-color="#ff7100"/>
+      <stop offset=".75" stop-color="#ff5500"/>
+      <stop offset="1" stop-color="#ac3c00"/>
+    </linearGradient>
+    <radialGradient id="face" cx=".47" cy=".46" r=".57">
+      <stop stop-color="#f4f1eb"/>
+      <stop offset=".78" stop-color="#e7e3dd"/>
+      <stop offset="1" stop-color="#ada69c"/>
     </radialGradient>
-    <linearGradient id="horn" x1="25%" y1="0%" x2="80%" y2="100%">
-      <stop offset="0%" stop-color="#fff2a8"/>
-      <stop offset="45%" stop-color="#f5c042"/>
-      <stop offset="100%" stop-color="#b87616"/>
-    </linearGradient>
-    <linearGradient id="manePink" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ffb8d9"/>
-      <stop offset="100%" stop-color="#e56aa8"/>
-    </linearGradient>
-    <linearGradient id="maneLav" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#e2c6ff"/>
-      <stop offset="100%" stop-color="#a77bd9"/>
-    </linearGradient>
-    <linearGradient id="fur" x1="50%" y1="0%" x2="50%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="78%" stop-color="#f3eef5"/>
-      <stop offset="100%" stop-color="#dfd5e4"/>
-    </linearGradient>
-    <linearGradient id="tie" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#f43f8e"/>
-      <stop offset="100%" stop-color="#be185d"/>
-    </linearGradient>
-    <clipPath id="squircle">
-      <rect width="256" height="256" rx="57" ry="57"/>
-    </clipPath>
-    <clipPath id="squintEye">
-      <rect x="136" y="121" width="40" height="17" rx="8"/>
-    </clipPath>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="200%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="4" dy="15" stdDeviation="16" flood-opacity=".68"/>
+    </filter>
+    <filter id="relief" x="-30%" y="-40%" width="160%" height="200%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="1" dy="8" stdDeviation="7" flood-opacity=".48"/>
+    </filter>
+    <path id="ear" d="M245 285C219 190 245 80 271 58Q292 40 317 68
+      C358 114 386 163 407 229Z"/>
+    <g id="cup">
+      <rect x="77" y="403" width="184" height="316" rx="92" fill="url(#charcoal)"/>
+      <rect x="131" y="395" width="125" height="335" rx="37" fill="url(#charcoal)"
+            stroke="#09090b" stroke-opacity=".42" stroke-width="3"/>
+      <path d="M142 674V453Q142 412 160 408" fill="none" stroke="#ffffff" stroke-opacity=".06" stroke-width="6"/>
+    </g>
   </defs>
 
-  <g clip-path="url(#squircle)">
-    <!-- Background -->
-    <rect width="256" height="256" fill="url(#bg)"/>
+  <!-- Full-bleed artwork. The bundle script supplies the Dock margin and shadow. -->
+  <path fill="url(#carbon)" d="M320 0H704C805 0 853 0 905 27
+    C945 47 977 79 997 119C1024 171 1024 219 1024 320V704
+    C1024 805 1024 853 997 905C977 945 945 977 905 997
+    C853 1024 805 1024 704 1024H320C219 1024 171 1024 119 997
+    C79 977 47 945 27 905C0 853 0 805 0 704V320
+    C0 219 0 171 27 119C47 79 79 47 119 27C171 0 219 0 320 0Z"/>
 
-    <!-- Back mane hair -->
-    <path d="M62 128 C44 148 48 182 58 206 C64 218 76 226 88 220 L86 150 Z" fill="url(#manePink)"/>
-    <path d="M194 128 C212 148 208 184 196 208 C190 218 178 226 168 220 L170 150 Z" fill="url(#maneLav)"/>
-    <path d="M56 156 C44 166 44 182 56 190 C50 176 58 168 68 166 Z" fill="#f79bc7"/>
-    <path d="M200 158 C212 168 212 184 198 192 C205 178 197 170 188 168 Z" fill="#c79cf0"/>
-
-    <!-- Ears -->
-    <path d="M74 96 L58 52 C56 46 62 42 68 46 L100 72 Z" fill="url(#fur)" stroke="#d9cedf" stroke-width="2" stroke-linejoin="round"/>
-    <path d="M74 88 L64 58 L91 74 Z" fill="#f5a6c7"/>
-    <path d="M182 96 L198 52 C200 46 194 42 188 46 L156 72 Z" fill="url(#fur)" stroke="#d9cedf" stroke-width="2" stroke-linejoin="round"/>
-    <path d="M182 88 L192 58 L165 74 Z" fill="#f5a6c7"/>
-
-    <!-- Shoulders & Neck -->
-    <path d="M96 184 L160 184 L176 256 L80 256 Z" fill="url(#fur)"/>
-    <!-- Crisp white shirt collar -->
-    <path d="M92 194 L128 224 L98 238 L82 206 Z" fill="#ffffff" stroke="#d8cedd" stroke-width="2" stroke-linejoin="round"/>
-    <path d="M164 194 L128 224 L158 238 L174 206 Z" fill="#ffffff" stroke="#d8cedd" stroke-width="2" stroke-linejoin="round"/>
-    <!-- Rose-pink business necktie -->
-    <path d="M117 219 L139 219 L135 234 L121 234 Z" fill="url(#tie)"/>
-    <path d="M121 233 L135 233 L140 256 L116 256 Z" fill="url(#tie)"/>
-
-    <!-- Head -->
-    <ellipse cx="128" cy="134" rx="60" ry="62" fill="url(#fur)"/>
-    <!-- Chubby muzzle -->
-    <ellipse cx="128" cy="158" rx="46" ry="34" fill="#ffffff"/>
-    <!-- Rosy cheeks -->
-    <ellipse cx="86" cy="154" rx="13" ry="8" fill="#f79bb9" opacity="0.52"/>
-    <ellipse cx="170" cy="154" rx="13" ry="8" fill="#f79bb9" opacity="0.52"/>
-
-    <!-- Headset band (pushed crookedly askew by the horn!) -->
-    <path d="M62 110 C70 54 114 40 162 56 C188 65 202 92 202 128" fill="none" stroke="#2c2d34" stroke-width="11" stroke-linecap="round"/>
-    <path d="M65 106 C74 56 115 44 160 58 C184 66 197 92 199 124" fill="none" stroke="#4f525e" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
-
-    <!-- Fluffy front bangs around horn -->
-    <path d="M84 88 C94 64 122 58 136 74 C124 72 114 82 112 94 C106 86 96 86 84 88 Z" fill="url(#manePink)"/>
-    <path d="M128 70 C148 58 174 70 174 94 C162 84 150 86 140 100 C142 86 136 78 128 70 Z" fill="url(#maneLav)"/>
-
-    <!-- Golden spiral unicorn horn -->
-    <path d="M113 84 L128 22 C128 19 131 19 131 22 L143 84 C135 90 121 90 113 84 Z" fill="url(#horn)" stroke="#a36410" stroke-width="1.5" stroke-linejoin="round"/>
-    <path d="M122 44 C126 42 132 42 135 45" fill="none" stroke="#8f530b" stroke-width="2.2" stroke-linecap="round" opacity="0.65"/>
-    <path d="M118 59 C125 55 133 56 138 60" fill="none" stroke="#8f530b" stroke-width="2.4" stroke-linecap="round" opacity="0.65"/>
-    <path d="M115 74 C124 69 135 70 141 75" fill="none" stroke="#8f530b" stroke-width="2.6" stroke-linecap="round" opacity="0.65"/>
-
-    <!-- Left headset earcup (tilted high!) -->
-    <g transform="translate(62 110) rotate(22)">
-      <rect x="-11" y="-22" width="22" height="44" rx="11" fill="#23242a"/>
-      <rect x="-16" y="-17" width="12" height="34" rx="6" fill="#3a3c46"/>
-      <rect x="-4" y="-19" width="11" height="38" rx="5.5" fill="#18191e"/>
+  <g filter="url(#shadow)">
+    <use xlink:href="#ear" fill="url(#ivory)"/>
+    <use xlink:href="#ear" fill="url(#ivory)" transform="translate(1024 0) scale(-1 1)"/>
+    <rect x="244" y="214" width="520" height="690" rx="186" fill="url(#face)"/>
+    <g fill="url(#carbon)">
+      <circle cx="365" cy="538" r="30"/>
+      <circle cx="654" cy="538" r="30"/>
     </g>
+    <!-- Muzzle and nostrils -->
+    <path fill="url(#ivory)" d="M361 649H644Q750 649 750 781V799Q750 946 596 946H413
+      Q253 946 253 798V782Q253 649 361 649Z"/>
+    <path d="M392 767L370 805M621 767L643 805" stroke="#252527" stroke-width="42" stroke-linecap="round"/>
 
-    <!-- Right headset earcup (tilted low + glowing red REC dot!) -->
-    <g transform="translate(196 134) rotate(-8)">
-      <rect x="-11" y="-22" width="22" height="44" rx="11" fill="#23242a"/>
-      <rect x="4" y="-17" width="12" height="34" rx="6" fill="#3a3c46"/>
-      <rect x="-7" y="-19" width="11" height="38" rx="5.5" fill="#18191e"/>
-      <circle cx="10" cy="8" r="3.4" fill="#ef4444"/>
-      <circle cx="10" cy="8" r="1.4" fill="#fecaca"/>
+    <!-- Swept forelock -->
+    <path fill="url(#charcoal)" filter="url(#relief)" d="M377 210Q526 147 706 228
+      C715 300 694 408 628 404Q606 404 594 379Q574 453 509 455
+      Q449 458 459 403L429 447C387 509 261 484 296 382Q335 280 377 210Z"/>
+    <path d="M459 403L501 305L436 437ZM594 379L625 290L570 426Z" fill="#111113"/>
+
+    <!-- Headband, earcups, and recording indicator -->
+    <path d="M188 414C212 118 799 110 828 414" fill="none" stroke="url(#charcoal)"
+          stroke-width="58" filter="url(#relief)"/>
+    <use xlink:href="#cup"/>
+    <use xlink:href="#cup" transform="translate(1020 0) scale(-1 1)"/>
+    <circle cx="857" cy="460" r="13" fill="#ff7800"/>
+    <g filter="url(#relief)">
+      <path d="M842 728C842 824 762 900 651 903" fill="none" stroke="url(#charcoal)"
+            stroke-width="48" stroke-linecap="round"/>
+      <rect x="524" y="855" width="159" height="94" rx="42" fill="url(#orange)"/>
     </g>
-
-    <!-- Left eye: BIG caffeinated wide-open eye -->
-    <path d="M84 102 C95 94 108 96 116 104" fill="none" stroke="#4f3548" stroke-width="4.5" stroke-linecap="round"/>
-    <ellipse cx="102" cy="127" rx="18" ry="19" fill="#ffffff" stroke="#5b4054" stroke-width="2.6"/>
-    <circle cx="105" cy="127" r="7.5" fill="#2e2130"/>
-    <circle cx="105" cy="127" r="3.8" fill="#120c14"/>
-    <circle cx="102" cy="124" r="2.3" fill="#ffffff"/>
-
-    <!-- Right eye: twitchy half-squinted eye -->
-    <path d="M139 112 C151 114 163 112 172 110" fill="none" stroke="#4f3548" stroke-width="4.5" stroke-linecap="round"/>
-    <g clip-path="url(#squintEye)">
-      <ellipse cx="155" cy="129" rx="16" ry="13" fill="#ffffff"/>
-      <circle cx="149" cy="129" r="6.2" fill="#2e2130"/>
-      <circle cx="149" cy="129" r="3.2" fill="#120c14"/>
-      <circle cx="147" cy="126.5" r="1.8" fill="#ffffff"/>
-    </g>
-    <path d="M139 122 C148 121 163 121 171 122" fill="none" stroke="#5b4054" stroke-width="3" stroke-linecap="round"/>
-    <path d="M139 135 C147 139 163 139 171 135" fill="none" stroke="#5b4054" stroke-width="2.4" stroke-linecap="round"/>
-
-    <!-- Cute nostrils -->
-    <ellipse cx="116" cy="151" rx="4.2" ry="3" transform="rotate(-18 116 151)" fill="#d6a0b6"/>
-    <ellipse cx="140" cy="151" rx="4.2" ry="3" transform="rotate(18 140 151)" fill="#d6a0b6"/>
-
-    <!-- Single goofy buck tooth tucked cleanly under the smile line -->
-    <path d="M134 174 L145 172 L147 181 C147 183 145 184 143 184 L137 185 C135 185 134 184 134 182 Z" fill="#ffffff" stroke="#c3b3ca" stroke-width="1.4" stroke-linejoin="round"/>
-    <!-- Goofy awkward corporate smile -->
-    <path d="M97 166 C112 180 144 180 160 164" fill="none" stroke="#6f485e" stroke-width="3.8" stroke-linecap="round"/>
-
-    <!-- Boom microphone arm + foam windscreen -->
-    <path d="M200 146 C198 172 182 182 162 184" fill="none" stroke="#2a2b32" stroke-width="4.5" stroke-linecap="round"/>
-    <ellipse cx="159" cy="184" rx="11.5" ry="7.5" transform="rotate(-10 159 184)" fill="#222328"/>
-    <ellipse cx="157" cy="182" rx="5.5" ry="2.6" transform="rotate(-10 157 182)" fill="#464852" opacity="0.6"/>
-
-    <!-- Subtle glass rim highlight -->
-    <rect x="1.5" y="1.5" width="253" height="253" rx="56" ry="56" fill="none" stroke="#ffdbf0" stroke-opacity="0.22" stroke-width="3"/>
   </g>
 </svg>
