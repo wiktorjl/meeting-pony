@@ -5,11 +5,18 @@ import SwiftUI
 
 struct MeetingPonyApp: App {
     @StateObject private var controller = MeetingController(zoomDefaults: .standard)
+    @AppStorage("hardwareFinish") private var hardwareFinishRaw = HardwareFinish.system.rawValue
     @Environment(\.openWindow) private var openWindow
+
+    private var hardwareFinish: HardwareFinish {
+        HardwareFinish(rawValue: hardwareFinishRaw) ?? .system
+    }
 
     var body: some Scene {
         WindowGroup("Meeting Pony", id: "main") {
             MainWindowView(controller: controller)
+                .preferredColorScheme(hardwareFinish.preferredColorScheme)
+                .tint(AppTheme.signalOrange)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
@@ -54,6 +61,21 @@ struct MeetingPonyApp: App {
                 Divider()
                 ZoomRecordingControls(controller: controller)
             }
+            CommandGroup(after: .toolbar) {
+                Divider()
+                Menu("Hardware Finish") {
+                    Picker("Hardware Finish", selection: $hardwareFinishRaw) {
+                        ForEach(HardwareFinish.allCases) { finish in
+                            Text(finish.label).tag(finish.rawValue)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                }
+                Button("Cycle Hardware Finish") {
+                    hardwareFinishRaw = hardwareFinish.next.rawValue
+                }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+            }
         }
 
         MenuBarExtra {
@@ -84,9 +106,38 @@ struct MeetingPonyApp: App {
             }
             Button("Quit Meeting Pony") { NSApp.terminate(nil) }
         } label: {
-            Image(systemName: controller.phase.isPaused ? "pause.circle.fill" :
-                    (controller.phase.isRecording ? "record.circle.fill" : "waveform"))
+            MenuBarStatusLabel(meters: controller.meters, phase: controller.phase)
         }
+    }
+}
+
+private struct MenuBarStatusLabel: View {
+    @ObservedObject var meters: LiveMeters
+    let phase: RecordingPhase
+
+    var body: some View {
+        if phase.isRecording {
+            HStack(spacing: 4) {
+                Image(systemName: "record.circle.fill")
+                Text(formatClock(meters.elapsedSeconds))
+                    .monospacedDigit()
+            }
+        } else if phase.isPaused {
+            HStack(spacing: 4) {
+                Image(systemName: "pause.circle.fill")
+                Text(formatClock(meters.elapsedSeconds))
+                    .monospacedDigit()
+            }
+        } else {
+            Image(systemName: "waveform")
+        }
+    }
+
+    private func formatClock(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        let m = total / 60
+        let s = total % 60
+        return String(format: "%02d:%02d", m, s)
     }
 }
 

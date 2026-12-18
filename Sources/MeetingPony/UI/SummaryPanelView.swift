@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Right-hand AI inspector: live & recorded Q&A ("Ask") plus templated/custom summaries ("Summary").
+/// Right-hand on-device Co-Processor inspector: live & recorded Q&A ("QUERY") plus 6-pad templated/custom summaries ("DIGEST").
 struct SummaryPanelView: View {
     @ObservedObject var controller: MeetingController
     @ObservedObject var job: SummaryJob
@@ -17,15 +17,8 @@ struct SummaryPanelView: View {
 
         var label: String {
             switch self {
-            case .ask: return "Ask"
-            case .summary: return "Summary"
-            }
-        }
-
-        var icon: String {
-            switch self {
-            case .ask: return "bubble.left.and.text.bubble.right"
-            case .summary: return "sparkles"
+            case .ask: return "QUERY"
+            case .summary: return "DIGEST"
             }
         }
     }
@@ -55,40 +48,35 @@ struct SummaryPanelView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Inspector Header
-            HStack(spacing: 8) {
-                Image(systemName: selectedTab == .ask ? "bubble.left.and.text.bubble.right.fill" : "sparkles")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [AppTheme.brandAccent, Color(hex: "#8B5CF6")],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                Text(selectedTab == .ask ? "Ask" : "Summary")
-                    .font(.system(size: 23, weight: .semibold, design: .serif))
+        VStack(alignment: .leading, spacing: 11) {
+            // Co-Processor Header
+            HStack(spacing: 7) {
+                HardwareLED(
+                    color: isLive && controller.phase.isPaused ? AppTheme.ledAmber : AppTheme.signalOrange,
+                    isOn: true,
+                    size: 5.5,
+                    pulsing: isLive && !controller.phase.isPaused
+                )
+
+                Text("CO-PROC")
+                    .font(AppTheme.monoLabel(11, weight: .bold))
+                    .tracking(1.1)
+                    .foregroundStyle(AppTheme.ink(colorScheme))
                     .accessibilityAddTraits(.isHeader)
 
                 if isLive && controller.phase.isPaused {
-                    Label("Paused", systemImage: "pause.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
+                    statusChip("PAUSE", color: AppTheme.ledAmber)
                 } else if isLive {
-                    HStack(spacing: 4) {
-                        PulsingRecordingDot(size: 4.5)
-                        Text("Live")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AppTheme.recordingRed)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(AppTheme.recordingRed.opacity(0.11), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(AppTheme.recordingRed.opacity(0.24), lineWidth: 1)
-                    )
+                    statusChip("LIVE", color: AppTheme.signalOrange)
+                } else {
+                    Text("LOCAL ML")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(AppTheme.inkTertiary(colorScheme))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 2.5))
+                        .overlay(RoundedRectangle(cornerRadius: 2.5).strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 0.75))
                 }
 
                 Spacer()
@@ -99,39 +87,39 @@ struct SummaryPanelView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 11, weight: .medium))
-                            Text(copiedRecently ? "Copied" : "Copy")
-                                .font(.caption.weight(.medium))
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(copiedRecently ? "COPIED" : "COPY")
+                                .font(AppTheme.monoLabel(8.5, weight: .bold))
                         }
-                        .foregroundStyle(copiedRecently ? .green : .secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(AppTheme.cardFill(colorScheme), in: Capsule())
+                        .foregroundStyle(copiedRecently ? AppTheme.encoderMint : AppTheme.inkSecondary(colorScheme))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
                     .help("Copy summary text")
                 } else if selectedTab == .ask, !meeting.qaHistory.isEmpty, !isAskingHere {
                     Button {
                         controller.clearQAHistory(meetingID: meeting.id)
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "trash")
-                                .font(.system(size: 10.5, weight: .medium))
-                            Text("Clear")
-                                .font(.caption.weight(.medium))
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(AppTheme.cardFill(colorScheme), in: Capsule())
+                        Text("CLEAR")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(AppTheme.inkSecondary(colorScheme))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
                     .help("Clear Q&A history for this meeting")
                 }
             }
 
-            // Mode Switcher (Ask | Summary)
-            InspectorModePicker(selectedTab: $selectedTab, qaCount: meeting.qaHistory.count)
+            // Mechanical Mode Switcher (QUERY | DIGEST)
+            HardwareRockerSwitch(
+                selection: $selectedTab,
+                options: [
+                    .init(value: .ask, label: "QUERY", badge: meeting.qaHistory.isEmpty ? nil : "\(meeting.qaHistory.count)"),
+                    .init(value: .summary, label: "DIGEST")
+                ]
+            )
 
             if selectedTab == .ask {
                 LiveMeetingQAView(
@@ -147,7 +135,8 @@ struct SummaryPanelView: View {
                 summaryTabContent
             }
         }
-        .padding(16)
+        .padding(13)
+        .background(AppTheme.chassisAlt(colorScheme))
         .animation(.easeOut(duration: 0.18), value: isCustom)
         .onAppear {
             if isLive {
@@ -169,39 +158,47 @@ struct SummaryPanelView: View {
         }
     }
 
+    private func statusChip(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(AppTheme.monoLabel(8.5, weight: .bold))
+            .tracking(0.7)
+            .foregroundStyle(color)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 2.5))
+            .overlay(RoundedRectangle(cornerRadius: 2.5).strokeBorder(color.opacity(0.45), lineWidth: 0.75))
+    }
+
     @ViewBuilder
     private var summaryTabContent: some View {
-        // Compact 2-column Template Selector
+        // EP-133 6-Pad Template Matrix
         TemplateSelectorGrid(selectedID: $templateID, customID: Self.customID)
 
-        // Custom Prompt Input
+        // Custom Prompt Input Well
         if isCustom {
             TextEditor(text: $customPrompt)
-                .font(.callout)
+                .font(.system(size: 12.5))
                 .scrollContentBackground(.hidden)
                 .padding(8)
-                .frame(minHeight: 84, maxHeight: 150)
-                .background(
-                    Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 1),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
+                .frame(minHeight: 78, maxHeight: 138)
+                .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                 .overlay(alignment: .topLeading) {
                     if customPrompt.isEmpty {
-                        Text("Describe how the transcript should be summarized, e.g. \u{201C}List every customer objection and how it was answered.\u{201D}")
-                            .font(.callout)
-                            .foregroundStyle(.tertiary)
-                            .padding(13)
+                        Text("Describe how the tape should be digested, e.g. “List every technical risk and owner.”")
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.inkTertiary(colorScheme))
+                            .padding(12)
                             .allowsHitTesting(false)
                     }
                 }
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
                 )
                 .transition(.opacity.combined(with: .move(edge: .top)))
         }
 
-        // Primary Generate Action
+        // Primary Signal-Orange Hardware Trigger Bar
         Button {
             controller.summarize(
                 meetingID: meeting.id,
@@ -209,171 +206,188 @@ struct SummaryPanelView: View {
                 systemPrompt: systemPrompt
             )
         } label: {
-            ZStack {
-                HStack(spacing: 7) {
-                    if isRunningHere {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
-                        Text("Summarizing…")
-                            .font(.callout.weight(.semibold))
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(generateButtonTitle)
-                            .font(.callout.weight(.semibold))
-                    }
+            HStack(spacing: 7) {
+                if isRunningHere {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("PROCESSING DIGEST…")
+                        .font(AppTheme.monoLabel(10, weight: .bold))
+                        .tracking(0.7)
+                } else {
+                    Text(generateButtonTitle)
+                        .font(AppTheme.monoLabel(10.5, weight: .bold))
+                        .tracking(0.8)
                 }
+
+                Spacer()
 
                 if !isRunningHere {
-                    HStack {
-                        Spacer()
-                        Text("⌘↩")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    }
+                    Text("⌘↩")
+                        .font(AppTheme.monoLabel(9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 2.5))
                 }
             }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 11)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 3)
+            .frame(height: 32)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(AppTheme.brandAccent)
-        .controlSize(.large)
+        .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!canGenerate)
+        .opacity(canGenerate ? 1.0 : 0.45)
 
-        Rectangle()
-            .fill(AppTheme.hairline(colorScheme))
-            .frame(height: 1)
-
-        // Summary Output Area
+        // Recessed Digest Readout Well
         ScrollView {
             result
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 16)
+                .padding(.bottom, 12)
         }
     }
 
     private var generateButtonTitle: String {
         if isLive {
-            return meeting.summary == nil ? "Summarize So Far" : "Update Summary"
+            return meeting.summary == nil ? "DIGEST SO FAR" : "UPDATE DIGEST"
         }
-        return meeting.summary == nil ? "Generate Summary" : "Regenerate"
+        return meeting.summary == nil ? "RUN DIGEST" : "RE-RUN DIGEST"
     }
 
     @ViewBuilder
     private var result: some View {
         if isRunningHere {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(job.text.isEmpty ? "Reading transcript…" : "Writing summary…")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 7) {
+                    HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5, pulsing: true)
+                    Text(job.text.isEmpty ? "READING TAPE…" : "WRITING DIGEST…")
+                        .font(AppTheme.monoLabel(9.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(AppTheme.signalOrange)
                 }
                 if !job.text.isEmpty {
                     MarkdownText(text: job.text)
                 }
             }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(AppTheme.signalOrange.opacity(0.45), lineWidth: 1))
         } else if let error = job.error, job.meetingID == meeting.id {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Couldn't generate summary", systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5.5)
+                    Text("CO-PROC ERROR")
+                        .font(AppTheme.monoLabel(9.5, weight: .bold))
+                        .foregroundStyle(AppTheme.ledAmber)
+                }
                 Text(error)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                     .textSelection(.enabled)
             }
-            .padding(12)
+            .padding(11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(colorScheme == .dark ? 0.12 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(AppTheme.ledAmber.opacity(colorScheme == .dark ? 0.12 : 0.10), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(AppTheme.ledAmber.opacity(0.38), lineWidth: 1)
             )
         } else if let summary = meeting.summary {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
-                    Text(summary.templateName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text("·")
-                        .foregroundStyle(.quaternary)
-                    Text(summary.generatedAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    Text(summary.templateName.uppercased())
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(AppTheme.ink(colorScheme))
+                    Spacer()
+                    Text(summary.generatedAt.formatted(date: .abbreviated, time: .shortened).uppercased())
+                        .font(AppTheme.monoLabel(8.5, weight: .medium))
+                        .foregroundStyle(AppTheme.inkTertiary(colorScheme))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(AppTheme.cardFill(colorScheme), in: Capsule())
+                .padding(.bottom, 7)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(AppTheme.hairline(colorScheme)).frame(height: 1)
+                }
 
                 if meeting.summaryPredatesEdits {
-                    Label("Generated before the transcript was last edited. Regenerate to include the corrections.",
-                          systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5)
+                        Text("TAPE MODIFIED · RE-RUN TO INCLUDE EDITS")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(AppTheme.ledAmber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppTheme.ledAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
                 }
 
                 MarkdownText(text: summary.text)
             }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+            )
         } else if let reason = unavailableReason {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Apple Intelligence Required", systemImage: "apple.intelligence")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    HardwareLED(color: AppTheme.inkTertiary(colorScheme), isOn: false, size: 5.5)
+                    Text("ON-DEVICE ML OFFLINE")
+                        .font(AppTheme.monoLabel(9.5, weight: .bold))
+                        .foregroundStyle(AppTheme.ink(colorScheme))
+                }
                 Text(reason)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                     .lineSpacing(2)
             }
-            .padding(14)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
             )
         } else if meeting.segments.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "text.alignleft")
-                    .font(.title3)
-                    .foregroundStyle(.tertiary)
-                Text("Nothing to summarize yet")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Text("Once speech is transcribed, generate a structured recap right here.")
+            VStack(spacing: 6) {
+                Text("BUFFER EMPTY")
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.9)
+                    .foregroundStyle(AppTheme.inkTertiary(colorScheme))
+                Text("Once speech is transcribed, press RUN DIGEST to generate structured notes.")
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                     .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 32)
+            .padding(.vertical, 26)
             .padding(.horizontal, 12)
+            .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1))
         } else {
-            VStack(spacing: 9) {
-                Image(systemName: "sparkles")
-                    .font(.title3)
-                    .foregroundStyle(AppTheme.brandAccent.opacity(0.75))
-                Text("Create a summary")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                Text("Choose a format and generate notes from this transcript on your Mac.")
+            VStack(spacing: 7) {
+                Text("READY TO DIGEST")
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.9)
+                    .foregroundStyle(AppTheme.ink(colorScheme))
+                Text("Select a pad (01–06) above and press RUN DIGEST (⌘↩) to process locally.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                     .multilineTextAlignment(.center)
                     .lineSpacing(2)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 28)
-            .padding(.horizontal, 14)
-            .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.vertical, 24)
+            .padding(.horizontal, 12)
+            .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
             )
         }
@@ -382,7 +396,7 @@ struct SummaryPanelView: View {
     private func copySummary(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(MarkdownExport.inert(text), forType: .string)
-        onToast("doc.on.doc", "Copied summary")
+        onToast("doc.on.doc", "Copied digest")
         withAnimation(.easeOut(duration: 0.15)) {
             copiedRecently = true
         }
@@ -397,66 +411,7 @@ struct SummaryPanelView: View {
     }
 }
 
-// MARK: - Inspector Mode Picker
-
-private struct InspectorModePicker: View {
-    @Binding var selectedTab: SummaryPanelView.InspectorTab
-    let qaCount: Int
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(SummaryPanelView.InspectorTab.allCases, id: \.self) { tab in
-                let active = (selectedTab == tab)
-                Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        selectedTab = tab
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 11, weight: active ? .semibold : .medium))
-                        Text(tab.label)
-                            .font(.callout.weight(active ? .semibold : .medium))
-                        if tab == .ask && qaCount > 0 {
-                            Text("\(qaCount)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(
-                                    active ? AppTheme.brandAccent.opacity(0.18) : Color.primary.opacity(0.08),
-                                    in: Capsule()
-                                )
-                        }
-                    }
-                    .foregroundStyle(active ? .primary : .secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                    .background(
-                        active
-                            ? Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.85 : 1)
-                            : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(active ? AppTheme.hairline(colorScheme) : Color.clear, lineWidth: 1)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(3)
-        .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-        )
-    }
-}
-
-// MARK: - Live & Recorded Meeting Q&A View
+// MARK: - Live & Recorded Meeting Query Terminal (Ask)
 
 private struct LiveMeetingQAView: View {
     @ObservedObject var controller: MeetingController
@@ -482,29 +437,61 @@ private struct LiveMeetingQAView: View {
         !qaJob.isRunning && hasTranscriptContent && unavailableReason == nil
     }
 
-    private var quickPrompts: [(title: String, icon: String, question: String)] {
+    private var quickPrompts: [(fnKey: String, title: String, question: String)] {
         if isLive {
             return [
-                ("Catch me up", "clock.arrow.circlepath", "Catch me up on what has been discussed so far, especially the last few minutes."),
-                ("Action items so far", "checklist", "What action items, owners, or deadlines have come up so far?"),
-                ("Decisions so far", "checkmark.seal", "What decisions have been made so far?"),
-                ("Open questions", "questionmark.circle", "What open questions or unresolved points have come up so far?")
+                ("F1", "CATCH UP", "Catch me up on what has been discussed so far, especially the last few minutes."),
+                ("F2", "ACTIONS", "What action items, owners, or deadlines have come up so far?"),
+                ("F3", "DECISIONS", "What decisions have been made so far?"),
+                ("F4", "OPEN ?", "What open questions or unresolved points have come up so far?")
             ]
         } else {
             return [
-                ("Key decisions", "checkmark.seal", "What were the key decisions made in this meeting?"),
-                ("Action items & owners", "checklist", "List every action item, who owns it, and any deadline mentioned."),
-                ("Open questions", "questionmark.circle", "What questions or issues were left unresolved?"),
-                ("Main takeaways", "sparkles", "What are the top 3 takeaways from this meeting?")
+                ("F1", "DECISIONS", "What were the key decisions made in this meeting?"),
+                ("F2", "ACTIONS", "List every action item, who owns it, and any deadline mentioned."),
+                ("F3", "OPEN ?", "What questions or issues were left unresolved?"),
+                ("F4", "TAKEAWAYS", "What are the top 3 takeaways from this meeting?")
             ]
         }
     }
 
+    private let fnColumns = [
+        GridItem(.flexible(), spacing: 5),
+        GridItem(.flexible(), spacing: 5)
+    ]
+
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 9) {
+            // F1–F4 Quick-Trigger Function Keys (always handy when transcript exists)
+            if hasTranscriptContent && unavailableReason == nil {
+                LazyVGrid(columns: fnColumns, spacing: 5) {
+                    ForEach(quickPrompts, id: \.fnKey) { prompt in
+                        Button {
+                            submit(prompt.question)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(prompt.fnKey)
+                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                    .foregroundStyle(AppTheme.signalOrange)
+                                Text(prompt.title)
+                                    .font(AppTheme.monoLabel(9, weight: .bold))
+                                    .tracking(0.4)
+                                    .foregroundStyle(AppTheme.ink(colorScheme))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3.5))
+                        .disabled(!canAsk)
+                    }
+                }
+            }
+
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
                         if let reason = unavailableReason {
                             unavailableCard(reason)
                         } else if meeting.qaHistory.isEmpty && !isAskingHere && !(qaJob.error != nil && qaJob.meetingID == meeting.id) {
@@ -528,7 +515,7 @@ private struct LiveMeetingQAView: View {
                             .id(Self.bottomAnchor)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 6)
                 }
                 .onChange(of: meeting.qaHistory.count) { _, _ in
                     withAnimation(.easeOut(duration: 0.2)) {
@@ -563,226 +550,193 @@ private struct LiveMeetingQAView: View {
     @ViewBuilder
     private var emptyState: some View {
         if !hasTranscriptContent {
-            VStack(spacing: 8) {
-                Image(systemName: isLive ? "waveform" : "bubble.left.and.text.bubble.right")
-                    .font(.title3)
-                    .foregroundStyle(.tertiary)
-                Text(isLive ? "Listening for speech…" : "Nothing to ask yet")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
+            VStack(spacing: 6) {
+                Text(isLive ? "LISTENING FOR SPEECH…" : "TAPE BUFFER EMPTY")
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(AppTheme.inkTertiary(colorScheme))
                 Text(isLive
-                     ? "As soon as someone starts talking, ask questions about the live call right here."
-                     : "Record or import a meeting to ask questions about its transcript.")
+                     ? "As soon as speech starts, query the live call locally right here."
+                     : "Record or import a meeting to query its transcript.")
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                     .multilineTextAlignment(.center)
                     .lineSpacing(2)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 32)
+            .padding(.vertical, 26)
             .padding(.horizontal, 12)
+            .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1))
         } else {
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(isLive ? "Ask about the live call" : "Ask about this meeting")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text(isLive
-                         ? "Query the transcript as it's being captured — answers run locally on your Mac."
-                         : "Ask anything about what was said, who committed to what, or specific details.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineSpacing(2)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-                )
-
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("TRY ASKING")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                        .tracking(0.5)
-
-                    ForEach(quickPrompts, id: \.title) { prompt in
-                        Button {
-                            submit(prompt.question)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: prompt.icon)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(AppTheme.brandAccent)
-                                    .frame(width: 16)
-                                Text(prompt.title)
-                                    .font(.callout.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
-                            .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canAsk)
-                    }
-                }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(isLive ? "LIVE TAPE QUERY READY" : "ARCHIVE QUERY READY")
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(AppTheme.ink(colorScheme))
+                Text(isLive
+                     ? "Tap F1–F4 or type a question below — answers stream locally from live captions + log."
+                     : "Tap F1–F4 or type a question below to inspect decisions, owners, or exact quotes.")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.inkSecondary(colorScheme))
+                    .lineSpacing(2)
             }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+            )
         }
     }
 
     private func qaEntryCard(_ entry: MeetingQAEntry) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 6) {
                 Text(entry.question)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(AppTheme.ink(colorScheme))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if let timeLabel = entry.formattedTranscriptTime {
-                    Text("@ \(timeLabel)")
-                        .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
+                    Text("@\(timeLabel)")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .foregroundStyle(AppTheme.signalOrange)
+                        .padding(.horizontal, 5)
                         .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .background(AppTheme.selectedChipFill(colorScheme), in: RoundedRectangle(cornerRadius: 2.5))
+                        .overlay(RoundedRectangle(cornerRadius: 2.5).strokeBorder(AppTheme.signalOrange.opacity(0.4), lineWidth: 0.75))
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .background(
-                AppTheme.brandAccent.opacity(colorScheme == .dark ? 0.16 : 0.09),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(AppTheme.brandAccent.opacity(0.22), lineWidth: 1)
-            )
+            .padding(.bottom, 5)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(AppTheme.hairline(colorScheme)).frame(height: 1)
+            }
 
-            VStack(alignment: .leading, spacing: 8) {
-                MarkdownText(text: entry.answer)
+            MarkdownText(text: entry.answer)
 
-                HStack {
-                    Spacer()
-                    Button {
-                        copyAnswer(entry)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: copiedEntryID == entry.id ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 10, weight: .medium))
-                            Text(copiedEntryID == entry.id ? "Copied" : "Copy")
-                                .font(.caption2.weight(.medium))
-                        }
-                        .foregroundStyle(copiedEntryID == entry.id ? .green : .secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(AppTheme.cardFill(colorScheme), in: Capsule())
+            HStack {
+                Spacer()
+                Button {
+                    copyAnswer(entry)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedEntryID == entry.id ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(copiedEntryID == entry.id ? "COPIED" : "COPY")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
                     }
-                    .buttonStyle(.plain)
-                    .help("Copy answer")
+                    .foregroundStyle(copiedEntryID == entry.id ? AppTheme.encoderMint : AppTheme.inkSecondary(colorScheme))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
                 }
+                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
+                .help("Copy answer")
             }
-            .padding(.horizontal, 4)
         }
+        .padding(10)
+        .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+        )
     }
 
     private var streamingCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(qaJob.question)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.primary)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(AppTheme.ink(colorScheme))
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    AppTheme.brandAccent.opacity(colorScheme == .dark ? 0.16 : 0.09),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(AppTheme.brandAccent.opacity(0.22), lineWidth: 1)
-                )
+                .padding(.bottom, 5)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(AppTheme.hairline(colorScheme)).frame(height: 1)
+                }
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 7) {
-                    ProgressView().controlSize(.small)
-                    Text(qaJob.answerText.isEmpty
-                         ? (isLive ? "Checking live transcript…" : "Checking transcript…")
-                         : "Answering…")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                if !qaJob.answerText.isEmpty {
-                    MarkdownText(text: qaJob.answerText)
-                }
+            HStack(spacing: 6) {
+                HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5, pulsing: true)
+                Text(qaJob.answerText.isEmpty
+                     ? (isLive ? "SCANNING LIVE TAPE…" : "SCANNING TAPE…")
+                     : "STREAMING ANSWER…")
+                    .font(AppTheme.monoLabel(9, weight: .bold))
+                    .tracking(0.5)
+                    .foregroundStyle(AppTheme.signalOrange)
             }
-            .padding(.horizontal, 4)
+            if !qaJob.answerText.isEmpty {
+                MarkdownText(text: qaJob.answerText)
+            }
         }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(AppTheme.signalOrange.opacity(0.45), lineWidth: 1)
+        )
     }
 
     private func errorCard(_ message: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Couldn't answer question", systemImage: "exclamationmark.triangle.fill")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.orange)
+            HStack(spacing: 6) {
+                HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5.5)
+                Text("QUERY FAILED")
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .foregroundStyle(AppTheme.ledAmber)
+            }
             Text(message)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                 .textSelection(.enabled)
             HStack(spacing: 8) {
                 if !lastSubmittedQuestion.isEmpty {
-                    Button("Retry") {
+                    Button {
                         submit(lastSubmittedQuestion)
+                    } label: {
+                        Text("RETRY")
+                            .font(AppTheme.monoLabel(9, weight: .bold))
+                            .foregroundStyle(AppTheme.ink(colorScheme))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
                     .disabled(!canAsk)
                 }
-                Button("Dismiss") {
+                Button {
                     qaJob.dismissError()
+                } label: {
+                    Text("DISMISS")
+                        .font(AppTheme.monoLabel(9, weight: .bold))
+                        .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                 }
                 .buttonStyle(.plain)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
             }
         }
-        .padding(12)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(colorScheme == .dark ? 0.12 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(AppTheme.ledAmber.opacity(colorScheme == .dark ? 0.12 : 0.10), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(AppTheme.ledAmber.opacity(0.38), lineWidth: 1)
         )
     }
 
     private func unavailableCard(_ reason: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Apple Intelligence Required", systemImage: "apple.intelligence")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.primary)
+        VStack(alignment: .leading, spacing: 7) {
+            Text("ON-DEVICE ML OFFLINE")
+                .font(AppTheme.monoLabel(9.5, weight: .bold))
+                .foregroundStyle(AppTheme.ink(colorScheme))
             Text(reason)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                 .lineSpacing(2)
         }
-        .padding(14)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppTheme.cardFill(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
         )
     }
@@ -791,46 +745,41 @@ private struct LiveMeetingQAView: View {
         let trimmed = questionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let sendDisabled = trimmed.isEmpty || !canAsk
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             TextField(
-                isLive ? "Ask about the live call…" : "Ask about this meeting…",
+                isLive ? "ASK LIVE TAPE…" : "ASK TAPE…",
                 text: $questionDraft,
                 axis: .vertical
             )
             .textFieldStyle(.plain)
-            .font(.callout)
+            .font(AppTheme.monoLabel(11, weight: .medium))
+            .foregroundStyle(AppTheme.ink(colorScheme))
             .lineLimit(1...4)
             .disabled(!canAsk)
             .onSubmit {
                 submit(questionDraft)
             }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(AppTheme.well(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
+            )
 
             Button {
                 submit(questionDraft)
             } label: {
-                Image(systemName: isAskingHere ? "ellipsis" : "arrow.up")
-                    .font(.system(size: 12, weight: .bold))
+                Image(systemName: isAskingHere ? "ellipsis" : "return")
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 26, height: 26)
-                    .background(
-                        sendDisabled ? Color.secondary.opacity(0.35) : AppTheme.brandAccent,
-                        in: Circle()
-                    )
+                    .frame(width: 30, height: 30)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 4))
             .disabled(sendDisabled)
+            .opacity(sendDisabled ? 0.42 : 1.0)
             .help("Ask question (Return)")
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(
-            Color(nsColor: .textBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 1),
-            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(AppTheme.hairline(colorScheme), lineWidth: 1)
-        )
     }
 
     private func submit(_ text: String) {
@@ -858,7 +807,7 @@ private struct LiveMeetingQAView: View {
     }
 }
 
-// MARK: - Template Selector Grid
+// MARK: - EP-133 6-Pad Template Selector Matrix
 
 private struct TemplateSelectorGrid: View {
     @Binding var selectedID: String
@@ -866,29 +815,37 @@ private struct TemplateSelectorGrid: View {
 
     private struct TemplateOption: Identifiable {
         let id: String
+        let index: String
         let shortTitle: String
-        let icon: String
     }
 
     private var options: [TemplateOption] {
-        var list = SummaryTemplate.all.map { tmpl in
-            TemplateOption(id: tmpl.id, shortTitle: Self.shortLabel(for: tmpl), icon: Self.icon(for: tmpl.id))
+        var list = SummaryTemplate.all.enumerated().map { idx, tmpl in
+            TemplateOption(
+                id: tmpl.id,
+                index: String(format: "%02d", idx + 1),
+                shortTitle: Self.shortLabel(for: tmpl)
+            )
         }
-        list.append(TemplateOption(id: customID, shortTitle: "Custom", icon: "slider.horizontal.3"))
+        list.append(TemplateOption(
+            id: customID,
+            index: String(format: "%02d", list.count + 1),
+            shortTitle: "CUSTOM"
+        ))
         return list
     }
 
     private let columns = [
-        GridItem(.flexible(), spacing: 7),
-        GridItem(.flexible(), spacing: 7)
+        GridItem(.flexible(), spacing: 6),
+        GridItem(.flexible(), spacing: 6)
     ]
 
     var body: some View {
-        LazyVGrid(columns: columns, spacing: 7) {
+        LazyVGrid(columns: columns, spacing: 6) {
             ForEach(options) { option in
-                TemplateChip(
+                TemplatePad(
+                    index: option.index,
                     title: option.shortTitle,
-                    icon: option.icon,
                     isSelected: selectedID == option.id
                 ) {
                     selectedID = option.id
@@ -899,85 +856,51 @@ private struct TemplateSelectorGrid: View {
 
     private static func shortLabel(for template: SummaryTemplate) -> String {
         switch template.id {
-        case "notes": return "Meeting notes"
-        case "actions": return "Action items"
-        case "brief": return "Exec brief"
-        case "minutes": return "Minutes"
-        case "email": return "Follow-up"
-        default: return template.name
-        }
-    }
-
-    private static func icon(for id: String) -> String {
-        switch id {
-        case "notes": return "doc.text"
-        case "actions": return "checklist"
-        case "brief": return "bolt.horizontal"
-        case "minutes": return "list.bullet.rectangle"
-        case "email": return "envelope"
-        default: return "sparkles"
+        case "notes": return "NOTES"
+        case "actions": return "ACTIONS"
+        case "brief": return "BRIEF"
+        case "minutes": return "MINUTES"
+        case "email": return "EMAIL"
+        default: return template.name.uppercased()
         }
     }
 }
 
-private struct TemplateChip: View {
+private struct TemplatePad: View {
+    let index: String
     let title: String
-    let icon: String
     let isSelected: Bool
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? AppTheme.brandAccent : .secondary)
-                    .frame(width: 14)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(index)
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .foregroundStyle(isSelected ? AppTheme.signalOrange : AppTheme.inkTertiary(colorScheme))
+                    Spacer()
+                    HardwareLED(color: AppTheme.signalOrange, isOn: isSelected, size: 5)
+                }
 
                 Text(title)
-                    .font(.caption.weight(isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.6)
+                    .foregroundStyle(AppTheme.ink(colorScheme))
                     .lineLimit(1)
-
-                Spacer(minLength: 0)
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
-                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(backgroundColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HardwareKeyButtonStyle(variant: isSelected ? .active : .standard, cornerRadius: 4))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .onHover { isHovered = $0 }
-    }
-
-    private var backgroundColor: Color {
-        if isSelected {
-            return AppTheme.brandAccent.opacity(colorScheme == .dark ? 0.18 : 0.10)
-        }
-        return isHovered ? AppTheme.hoverFill(colorScheme) : AppTheme.cardFill(colorScheme)
-    }
-
-    private var borderColor: Color {
-        if isSelected {
-            return AppTheme.brandAccent.opacity(colorScheme == .dark ? 0.55 : 0.42)
-        }
-        return AppTheme.hairline(colorScheme)
     }
 }
 
-// MARK: - Rich Markdown Renderer
+// MARK: - Rich Markdown Renderer (TE Typographic Hierarchy)
 
 /// Renders the Markdown the model produces: headings, checkboxes, bullet/numbered lists, quotes, rules, and inline styles.
 struct MarkdownText: View {
@@ -990,9 +913,9 @@ struct MarkdownText: View {
                 lineView(line, isFirst: idx == 0)
             }
         }
-        .font(.system(size: 13.5))
-        .lineSpacing(4)
-        .foregroundStyle(.primary.opacity(0.92))
+        .font(.system(size: 12.5))
+        .lineSpacing(3.5)
+        .foregroundStyle(AppTheme.inkSecondary(colorScheme))
         .textSelection(.enabled)
     }
 
@@ -1014,51 +937,63 @@ struct MarkdownText: View {
         } else if line.hasPrefix("#") {
             let level = line.prefix { $0 == "#" }.count
             let heading = String(line.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces)
-            Text(inline(heading))
+            Text(inline(heading.uppercased()))
                 .font(headingFont(for: level))
-                .foregroundStyle(.primary)
-                .padding(.top, isFirst ? 0 : (level <= 2 ? 10 : 6))
+                .tracking(0.8)
+                .foregroundStyle(level <= 2 ? AppTheme.signalOrange : AppTheme.ink(colorScheme))
+                .padding(.top, isFirst ? 0 : (level <= 2 ? 8 : 5))
                 .padding(.bottom, 1)
         } else if line.hasPrefix("> ") {
             let quote = String(line.dropFirst(2))
-            HStack(alignment: .top, spacing: 9) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(AppTheme.brandAccent.opacity(0.45))
-                    .frame(width: 2.5)
+            HStack(alignment: .top, spacing: 8) {
+                Rectangle()
+                    .fill(AppTheme.signalOrange)
+                    .frame(width: 2)
                 Text(inline(quote))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.inkSecondary(colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.vertical, 2)
         } else if let checkbox = checkboxMarker(line) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Image(systemName: checkbox.checked ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 12))
-                    .foregroundStyle(checkbox.checked ? Color.green : AppTheme.brandAccent.opacity(0.75))
+                Image(systemName: checkbox.checked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(checkbox.checked ? AppTheme.encoderMint : AppTheme.signalOrange)
                 Text(inline(checkbox.rest))
+                    .foregroundStyle(AppTheme.ink(colorScheme).opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.leading, indent)
         } else if let marker = listMarker(line) {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text(marker.symbol)
-                    .font(.system(size: marker.isNumbered ? 12.5 : 13, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(marker.isNumbered ? AnyShapeStyle(.secondary) : AnyShapeStyle(AppTheme.brandAccent.opacity(0.75)))
+            HStack(alignment: .top, spacing: 7) {
+                if marker.isNumbered {
+                    Text(marker.symbol)
+                        .font(AppTheme.monoLabel(10.5, weight: .bold))
+                        .foregroundStyle(AppTheme.signalOrange)
+                        .padding(.top, 1.5)
+                } else {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(AppTheme.signalOrange)
+                        .frame(width: 4.5, height: 4.5)
+                        .padding(.top, 6)
+                }
                 Text(inline(marker.rest))
+                    .foregroundStyle(AppTheme.ink(colorScheme).opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.leading, indent)
         } else {
             Text(inline(line))
+                .foregroundStyle(AppTheme.ink(colorScheme).opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private func headingFont(for level: Int) -> Font {
         switch level {
-        case 1: return .system(size: 16, weight: .bold)
-        case 2: return .system(size: 14, weight: .semibold)
-        default: return .system(size: 13.5, weight: .semibold)
+        case 1: return AppTheme.monoLabel(11, weight: .bold)
+        case 2: return AppTheme.monoLabel(10, weight: .bold)
+        default: return AppTheme.monoLabel(9.5, weight: .bold)
         }
     }
 

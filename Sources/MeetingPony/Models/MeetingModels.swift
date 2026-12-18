@@ -58,17 +58,17 @@ struct SpeakerProfile: Identifiable, Codable, Hashable {
     }
 
     static let palette: [String] = [
-        "#3B82F6", // Blue
-        "#10B981", // Emerald
-        "#8B5CF6", // Violet
-        "#F59E0B", // Amber
-        "#EC4899", // Pink
-        "#06B6D4", // Cyan
-        "#EF4444", // Red
-        "#84CC16"  // Lime
+        "#FF5500", // Signal Orange (OP-1 Encoder 1)
+        "#2D7FF9", // Cobalt Blue (OP-1 Encoder 2)
+        "#EAB308", // Ochre Yellow (OP-1 Encoder 3)
+        "#22C55E", // Tape Mint (OP-1 Encoder 4)
+        "#8E8E98", // Anodized Grey
+        "#06B6D4", // Telemetry Cyan
+        "#F97316", // Warm Amber
+        "#A855F7"  // Studio Violet
     ]
 
-    static let localUserColorHex = "#6366F1" // Indigo
+    static let localUserColorHex = "#22C55E" // Tape Mint
 }
 
 // MARK: - Transcript Segment

@@ -35,8 +35,10 @@ struct SpeakerEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Circle().fill(speaker.color).frame(width: 10, height: 10)
-                Text("Speaker Details").font(.headline)
+                RoundedRectangle(cornerRadius: 2).fill(speaker.color).frame(width: 10, height: 10)
+                Text("SPEAKER CHANNEL")
+                    .font(AppTheme.monoLabel(10.5, weight: .bold))
+                    .tracking(0.8)
             }
 
             if let match, let profile = library.profile(match.profileID) {
@@ -87,6 +89,7 @@ struct SpeakerEditor: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(willRemember ? "Save & Remember" : "Save Name", action: save)
                     .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.signalOrange)
                     .disabled(!canSave)
             }
             .controlSize(.small)
@@ -241,7 +244,14 @@ struct SpeakerProfileMenu: View {
                 removing = profile
             }
         } label: {
-            Image(systemName: "ellipsis.circle").font(.title3)
+            Text("OPT ▾")
+                .font(AppTheme.monoLabel(9.5, weight: .bold))
+                .tracking(0.5)
+                .foregroundStyle(AppTheme.oledInk)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 3.5))
+                .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
         }
         .menuIndicator(.hidden)
         .menuStyle(.borderlessButton)
