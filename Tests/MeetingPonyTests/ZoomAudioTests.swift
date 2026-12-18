@@ -74,6 +74,14 @@ struct ZoomAudioTests {
         #expect(taps.first?[kAudioSubTapUIDKey as String] as? String == "test-tap")
     }
 
+    /// An aggregate that waits for the first tapped audio makes Core Audio hold up the tapped
+    /// apps' own device starts, so a call app couldn't open its microphone to join.
+    @Test func aggregateStartsWithoutWaitingForTappedAudio() {
+        let configuration = CoreAudioProcessTap.aggregateDescription(tapUID: "test-tap")
+        let autoStart = configuration[kAudioAggregateDeviceTapAutoStartKey as String] as? Bool
+        #expect(autoStart != true)
+    }
+
     @MainActor @Test func micActivityCannotHideMissingRemoteAudio() async throws {
         let meters = LiveMeters()
         meters.start(wallClock: false)

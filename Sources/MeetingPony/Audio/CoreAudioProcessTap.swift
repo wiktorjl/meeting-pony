@@ -220,13 +220,18 @@ final class CoreAudioProcessTap: SystemAudioTapping {
 
     /// The tap is the aggregate's only input and supplies its clock. Adding the
     /// default output device can also add a headset's microphone as input 0.
+    ///
+    /// The aggregate runs as soon as recording starts and reads silence until the tapped apps
+    /// play. With tap auto-start it would instead wait for their first audio, and while it
+    /// waits Core Audio holds up those apps' own device starts: Zoom, which opens its
+    /// microphone before it plays anything, stayed on "Connecting…" until recording stopped.
     static func aggregateDescription(tapUID: String) -> [String: Any] {
         [
             kAudioAggregateDeviceNameKey as String: "Meeting Pony Tap Device",
             kAudioAggregateDeviceUIDKey as String: "com.meetingpony.tap.aggregate.\(UUID().uuidString)",
             kAudioAggregateDeviceIsPrivateKey as String: true,
             kAudioAggregateDeviceIsStackedKey as String: false,
-            kAudioAggregateDeviceTapAutoStartKey as String: true,
+            kAudioAggregateDeviceTapAutoStartKey as String: false,
             kAudioAggregateDeviceTapListKey as String: [
                 [kAudioSubTapUIDKey as String: tapUID]
             ]
