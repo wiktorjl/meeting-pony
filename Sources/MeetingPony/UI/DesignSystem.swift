@@ -201,14 +201,16 @@ struct HardwareLED: View {
     }
 
     private func ledDot(lit: Bool) -> some View {
-        Circle()
-            .fill(lit ? color : AppTheme.inkTertiary(colorScheme).opacity(0.32))
+        let glowOpacity: Double = colorScheme == .dark ? 0.72 : 0.28
+        let glowRadius: CGFloat = colorScheme == .dark ? 3.0 : 1.2
+        return Circle()
+            .fill(lit ? color : AppTheme.inkTertiary(colorScheme).opacity(0.35))
             .frame(width: size, height: size)
-            .shadow(color: lit ? color.opacity(0.75) : .clear, radius: lit ? 3.5 : 0)
+            .shadow(color: lit ? color.opacity(glowOpacity) : .clear, radius: lit ? glowRadius : 0)
     }
 }
 
-/// Tactile Teenage Engineering keycap button style (flat matte key, 1px bevel, 1px press depression).
+/// Tactile Teenage Engineering keycap button style (flat matte key, crisp 1px top highlight, 1px press depression).
 struct HardwareKeyButtonStyle: ButtonStyle {
     enum Variant {
         case standard
@@ -228,18 +230,19 @@ struct HardwareKeyButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(fillColor(pressed: pressed))
             )
+            .overlay(alignment: .top) {
+                if !pressed {
+                    Rectangle()
+                        .fill(topBevelColor)
+                        .frame(height: 1)
+                        .padding(.horizontal, cornerRadius)
+                        .padding(.top, 1)
+                }
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(borderColor, lineWidth: 1)
             )
-            .overlay(alignment: .top) {
-                if !pressed {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(topBevelColor, lineWidth: 0.75)
-                        .clipShape(Rectangle().offset(y: -1))
-                        .opacity(0.8)
-                }
-            }
             .shadow(
                 color: pressed ? .clear : shadowColor,
                 radius: 0,

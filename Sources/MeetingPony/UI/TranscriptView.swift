@@ -20,6 +20,8 @@ struct TranscriptView: View {
     /// Auto-follow the live edge unless the user scrolls up to review earlier text.
     @State private var followLive = true
     @State private var userIsScrolling = false
+    @State private var scrollPosition = ScrollPosition(edge: .top)
+    @State private var lastProgrammaticScrollAt: Date = .distantPast
     private var paused: Bool { isLive && controller.phase.isPaused }
 
     private var displayedSegments: [TranscriptSegment] {
@@ -132,6 +134,7 @@ struct TranscriptView: View {
                 .padding(.bottom, 20)
                 .frame(maxWidth: .infinity)
             }
+            .scrollPosition($scrollPosition)
             .background(AppTheme.chassis(colorScheme))
             .task(id: targetSegmentID) {
                 guard let target = targetSegmentID else { return }
@@ -141,6 +144,7 @@ struct TranscriptView: View {
                 if isLive { followLive = false }
                 await Task.yield()
                 guard !Task.isCancelled else { return }
+                lastProgrammaticScrollAt = Date()
                 proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: 0.25))
                 try? await Task.sleep(for: .seconds(3))
             }
@@ -150,41 +154,71 @@ struct TranscriptView: View {
             .onScrollGeometryChange(for: TranscriptScrollMetrics.self) { geo in
                 TranscriptScrollMetrics(
                     offsetY: geo.visibleRect.minY,
+                    visibleHeight: geo.visibleRect.height,
                     visibleMaxY: geo.visibleRect.maxY,
                     contentHeight: geo.contentSize.height
                 )
             } action: { old, new in
                 guard isLive else { return }
+                let recentlyProgrammatic = Date().timeIntervalSince(lastProgrammaticScrollAt) < 0.35
                 let scrolledUp = new.offsetY < old.offsetY - 1.0
                 let scrolledDown = new.offsetY > old.offsetY + 1.0
-                let contentShrank = new.contentHeight < old.contentHeight - 0.5
+                let contentChanged = abs(new.contentHeight - old.contentHeight) >= 1.0
+                let contentGrew = new.contentHeight > old.contentHeight + 0.5
+                let viewportShrank = new.visibleHeight < old.visibleHeight - 1.0
 
-                if scrolledUp && (!contentShrank || !new.isAtBottom) {
+                if userIsScrolling && scrolledUp && !new.isAtBottom {
+                    // Trackpad / scrollbar / drag scroll upward — pause auto-follow.
                     if followLive { followLive = false }
-                } else if scrolledDown && new.isAtBottom && !followLive {
+                } else if !recentlyProgrammatic && !contentChanged && !viewportShrank && new.offsetY < old.offsetY - 6.0 && !new.isAtBottom {
+                    // Discrete mouse wheel or keyboard PageUp while content size didn't change — pause auto-follow.
+                    if followLive { followLive = false }
+                } else if !followLive && new.isAtBottom && (userIsScrolling || scrolledDown) {
+                    // User scrolled back down to the live edge — resume auto-following.
                     followLive = true
+                } else if followLive && !paused && !userIsScrolling && editingSegmentID == nil && !new.isAtBottom && (contentGrew || viewportShrank) {
+                    // Content grew (new turn, wrapped line, translation, live captions) after layout — keep pinned to bottom.
+                    scrollToBottom(proxy)
+                }
+            }
+            .onAppear {
+                if isLive && !paused {
+                    followLive = true
+                    scheduleScrollToBottom(proxy)
                 }
             }
             .onChange(of: meeting.id) { _, _ in
                 filteredSpeakerID = nil
                 followLive = true
+                if isLive && !paused {
+                    scheduleScrollToBottom(proxy)
+                }
             }
             .onChange(of: isLive) { _, live in
-                if live { followLive = true }
+                if live {
+                    followLive = true
+                    scheduleScrollToBottom(proxy)
+                }
+            }
+            .onChange(of: paused) { _, isPaused in
+                if isLive && !isPaused && followLive {
+                    scheduleScrollToBottom(proxy)
+                }
             }
             .onChange(of: meeting.segments.count) { _, _ in
-                scrollToBottomIfFollowing(proxy)
+                scheduleScrollToBottom(proxy)
             }
             .onChange(of: meeting.segments.last?.text) { _, _ in
-                scrollToBottomIfFollowing(proxy)
+                scheduleScrollToBottom(proxy)
+            }
+            .onChange(of: meeting.segments.last?.translatedText) { _, _ in
+                scheduleScrollToBottom(proxy)
             }
             .overlay(alignment: .bottom) {
                 if isLive && !paused && !followLive && editingSegmentID == nil {
                     Button {
                         followLive = true
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            proxy.scrollTo(Self.bottomID, anchor: .bottom)
-                        }
+                        scrollToBottom(proxy, animated: true)
                     } label: {
                         HStack(spacing: 7) {
                             HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5.5, pulsing: true)
@@ -228,8 +262,29 @@ struct TranscriptView: View {
     }
 
     private func scrollToBottomIfFollowing(_ proxy: ScrollViewProxy) {
+        scheduleScrollToBottom(proxy)
+    }
+
+    private func scheduleScrollToBottom(_ proxy: ScrollViewProxy) {
         guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil else { return }
-        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+        // Run after the current SwiftUI layout pass so newly added/wrapped lines are included in the bottom edge.
+        DispatchQueue.main.async {
+            guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil else { return }
+            scrollToBottom(proxy)
+        }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = false) {
+        lastProgrammaticScrollAt = Date()
+        if animated {
+            withAnimation(.easeOut(duration: 0.22)) {
+                scrollPosition.scrollTo(edge: .bottom)
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            }
+        } else {
+            scrollPosition.scrollTo(edge: .bottom)
+            proxy.scrollTo(Self.bottomID, anchor: .bottom)
+        }
     }
 
     private static let bottomID = "transcript-bottom"
@@ -237,6 +292,7 @@ struct TranscriptView: View {
 
 private struct TranscriptScrollMetrics: Equatable {
     let offsetY: CGFloat
+    let visibleHeight: CGFloat
     let visibleMaxY: CGFloat
     let contentHeight: CGFloat
 

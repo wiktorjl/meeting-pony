@@ -254,7 +254,8 @@ struct SpeakerProfileMenu: View {
                 .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
         }
         .menuIndicator(.hidden)
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .fixedSize()
         .accessibilityLabel("Manage \(profile.name)")
         .help("Rename, merge, or forget this speaker profile")

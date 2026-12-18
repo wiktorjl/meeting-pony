@@ -332,14 +332,9 @@ struct MainWindowView: View {
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(AppTheme.ink(colorScheme))
                     .frame(width: 24, height: 22)
-                    .background(AppTheme.keyFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(AppTheme.keyBorder(colorScheme), lineWidth: 1)
-                    )
-                    .shadow(color: AppTheme.keyShadow(colorScheme), radius: 0, y: 1)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(HardwareKeyButtonStyle())
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Import audio or run demo call")
@@ -474,87 +469,107 @@ struct MainWindowView: View {
 
     @ToolbarContentBuilder
     private func toolbar(compact: Bool) -> some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            switch controller.phase {
-            case .recording, .paused:
-                let paused = controller.phase.isPaused
-                RecordingStatusPill(meters: controller.meters, paused: paused)
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 6) {
+                switch controller.phase {
+                case .recording, .paused:
+                    let paused = controller.phase.isPaused
+                    RecordingStatusPill(meters: controller.meters, paused: paused)
 
-                Button {
-                    controller.togglePause()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: paused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text(paused ? "RESUME" : "PAUSE")
-                            .font(AppTheme.monoLabel(10, weight: .bold))
-                            .tracking(0.5)
-                    }
-                    .foregroundStyle(AppTheme.ink(colorScheme))
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                }
-                .buttonStyle(HardwareKeyButtonStyle())
-                .help(paused ? "Resume recording (⇧⌘P)" : "Pause recording (⇧⌘P)")
-
-                Button {
-                    controller.stopRecording()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 9, weight: .bold))
-                        Text("STOP")
-                            .font(AppTheme.monoLabel(10, weight: .bold))
-                            .tracking(0.6)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                }
-                .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
-                .help("Stop recording (⌘R)")
-
-            case .starting:
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("ARMING…")
-                        .font(AppTheme.monoLabel(10, weight: .semibold))
-                        .foregroundStyle(AppTheme.inkSecondary(colorScheme))
-                }
-                .padding(.horizontal, 8)
-                if controller.canCancelStart {
                     Button {
-                        controller.cancelStart()
-                    } label: {
-                        Text("CANCEL")
-                            .font(AppTheme.monoLabel(10, weight: .bold))
-                            .foregroundStyle(AppTheme.ink(colorScheme))
-                            .padding(.horizontal, 9)
-                            .frame(height: 26)
-                    }
-                    .buttonStyle(HardwareKeyButtonStyle())
-                    .help("Cancel before recording starts (⌘R)")
-                }
-
-            case .finalizing:
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("WRITING TAPE…")
-                        .font(AppTheme.monoLabel(10, weight: .semibold))
-                        .foregroundStyle(AppTheme.inkSecondary(colorScheme))
-                }
-                .padding(.horizontal, 8)
-
-            case .idle:
-                sourceMenu
-
-                if !controller.selectedSource.isMicrophoneOnly {
-                    Button {
-                        controller.captureMicrophone.toggle()
+                        controller.togglePause()
                     } label: {
                         HStack(spacing: 5) {
-                            HardwareLED(color: AppTheme.encoderMint, isOn: controller.captureMicrophone, size: 5)
-                            Text("MIC")
+                            Image(systemName: paused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(paused ? "RESUME" : "PAUSE")
+                                .font(AppTheme.monoLabel(10, weight: .bold))
+                                .tracking(0.5)
+                        }
+                        .foregroundStyle(AppTheme.ink(colorScheme))
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                    }
+                    .buttonStyle(HardwareKeyButtonStyle())
+                    .help(paused ? "Resume recording (⇧⌘P)" : "Pause recording (⇧⌘P)")
+
+                    Button {
+                        controller.stopRecording()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("STOP")
+                                .font(AppTheme.monoLabel(10, weight: .bold))
+                                .tracking(0.6)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                    }
+                    .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+                    .help("Stop recording (⌘R)")
+
+                case .starting:
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("ARMING…")
+                            .font(AppTheme.monoLabel(10, weight: .semibold))
+                            .foregroundStyle(AppTheme.inkSecondary(colorScheme))
+                    }
+                    .padding(.horizontal, 8)
+                    if controller.canCancelStart {
+                        Button {
+                            controller.cancelStart()
+                        } label: {
+                            Text("CANCEL")
+                                .font(AppTheme.monoLabel(10, weight: .bold))
+                                .foregroundStyle(AppTheme.ink(colorScheme))
+                                .padding(.horizontal, 9)
+                                .frame(height: 26)
+                        }
+                        .buttonStyle(HardwareKeyButtonStyle())
+                        .help("Cancel before recording starts (⌘R)")
+                    }
+
+                case .finalizing:
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("WRITING TAPE…")
+                            .font(AppTheme.monoLabel(10, weight: .semibold))
+                            .foregroundStyle(AppTheme.inkSecondary(colorScheme))
+                    }
+                    .padding(.horizontal, 8)
+
+                case .idle:
+                    sourceMenu
+
+                    if !controller.selectedSource.isMicrophoneOnly {
+                        Button {
+                            controller.captureMicrophone.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                HardwareLED(color: AppTheme.encoderMint, isOn: controller.captureMicrophone, size: 5)
+                                Text("MIC")
+                                    .font(AppTheme.monoLabel(10, weight: .bold))
+                                    .tracking(0.5)
+                            }
+                            .foregroundStyle(AppTheme.ink(colorScheme))
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                        }
+                        .buttonStyle(HardwareKeyButtonStyle())
+                        .help(controller.captureMicrophone
+                              ? "Local microphone ON (records even when muted in call)"
+                              : "Enable local microphone capture")
+                    }
+
+                    Button {
+                        controller.autoRecordZoom.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            HardwareLED(color: AppTheme.ledAmber, isOn: controller.autoRecordZoom, size: 5)
+                            Text("AUTO")
                                 .font(AppTheme.monoLabel(10, weight: .bold))
                                 .tracking(0.5)
                         }
@@ -563,124 +578,118 @@ struct MainWindowView: View {
                         .frame(height: 26)
                     }
                     .buttonStyle(HardwareKeyButtonStyle())
-                    .help(controller.captureMicrophone
-                          ? "Local microphone ON (records even when muted in call)"
-                          : "Enable local microphone capture")
-                }
+                    .help(controller.autoRecordZoom
+                          ? "Automatically recording Zoom calls (click to turn off)"
+                          : "Arm automatic Zoom call recording")
 
-                Button {
-                    controller.autoRecordZoom.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        HardwareLED(color: AppTheme.ledAmber, isOn: controller.autoRecordZoom, size: 5)
-                        Text("AUTO")
-                            .font(AppTheme.monoLabel(10, weight: .bold))
-                            .tracking(0.5)
-                    }
-                    .foregroundStyle(AppTheme.ink(colorScheme))
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                }
-                .buttonStyle(HardwareKeyButtonStyle())
-                .help(controller.autoRecordZoom
-                      ? "Automatically recording Zoom calls (click to turn off)"
-                      : "Arm automatic Zoom call recording")
+                    languageMenu
 
-                languageMenu
-
-                Button {
-                    controller.startLiveConferenceCall()
-                } label: {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(.white)
-                            .frame(width: 6.5, height: 6.5)
-                        Text("REC")
-                            .font(AppTheme.monoLabel(10.5, weight: .bold))
-                            .tracking(0.7)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 26)
-                }
-                .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
-                .help("Start transcribing \(controller.captureScopeDescription) (⌘R)")
-            }
-
-            finishMenu
-
-            if !showSpeakers, let meeting = selectedMeeting {
-                Menu {
-                    Button {
-                        controller.copyMarkdownToClipboard(meeting: meeting)
-                        showToast(icon: "doc.on.doc", text: "Copied Markdown")
-                    } label: {
-                        Label("Copy as Markdown", systemImage: "doc.on.doc")
-                    }
+                    toolbarDivider
 
                     Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(
-                            meeting.formattedTranscriptText(englishOnly: controller.englishOnlyTranscript),
-                            forType: .string
-                        )
-                        showToast(icon: "text.alignleft", text: "Copied Transcript")
+                        controller.startLiveConferenceCall()
                     } label: {
-                        Label("Copy Plain Transcript", systemImage: "text.alignleft")
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(.white)
+                                .frame(width: 6.5, height: 6.5)
+                            Text("REC")
+                                .font(AppTheme.monoLabel(10.5, weight: .bold))
+                                .tracking(0.7)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .frame(height: 26)
                     }
-                    .disabled(meeting.segments.isEmpty)
+                    .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+                    .help("Start transcribing \(controller.captureScopeDescription) (⌘R)")
+                }
 
-                    Divider()
+                toolbarDivider
 
+                finishMenu
+
+                if !showSpeakers, let meeting = selectedMeeting {
+                    exportMenu(for: meeting)
+
+                    let inspectorOpen = compact ? showCompactSummary : showSummary
                     Button {
-                        controller.exportMarkdownFile(meeting: meeting)
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            if compact { showCompactSummary.toggle() } else { showSummary.toggle() }
+                        }
                     } label: {
-                        Label("Export Markdown…", systemImage: "square.and.arrow.up")
-                    }
-                } label: {
-                    Text("EXP")
-                        .font(AppTheme.monoLabel(10, weight: .bold))
-                        .tracking(0.5)
+                        HStack(spacing: 5) {
+                            HardwareLED(color: AppTheme.signalOrange, isOn: inspectorOpen, size: 5)
+                            Text("CO-PROC")
+                                .font(AppTheme.monoLabel(9.5, weight: .bold))
+                                .tracking(0.5)
+                        }
                         .foregroundStyle(AppTheme.ink(colorScheme))
                         .padding(.horizontal, 8)
                         .frame(height: 26)
-                        .background(AppTheme.keyFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(AppTheme.keyBorder(colorScheme), lineWidth: 1)
-                        )
-                        .shadow(color: AppTheme.keyShadow(colorScheme), radius: 0, y: 1)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Copy or export recording")
-
-                let inspectorOpen = compact ? showCompactSummary : showSummary
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        if compact { showCompactSummary.toggle() } else { showSummary.toggle() }
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        HardwareLED(color: AppTheme.signalOrange, isOn: inspectorOpen, size: 5)
-                        Text("CO-PROC")
-                            .font(AppTheme.monoLabel(9.5, weight: .bold))
-                            .tracking(0.5)
+                    .buttonStyle(HardwareKeyButtonStyle())
+                    .popover(isPresented: $showCompactSummary) {
+                        summaryPanel(for: meeting)
+                            .frame(width: 360, height: 500)
                     }
-                    .foregroundStyle(AppTheme.ink(colorScheme))
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
+                    .accessibilityLabel("Ask & Summary")
+                    .help("Show or hide Co-Processor (Ask & Summary)")
                 }
-                .buttonStyle(HardwareKeyButtonStyle())
-                .popover(isPresented: $showCompactSummary) {
-                    summaryPanel(for: meeting)
-                        .frame(width: 360, height: 500)
-                }
-                .accessibilityLabel("Ask & Summary")
-                .help("Show or hide Co-Processor (Ask & Summary)")
             }
+            .padding(.horizontal, 4)
         }
+        .sharedBackgroundVisibility(.hidden)
+    }
+
+    private var toolbarDivider: some View {
+        Rectangle()
+            .fill(AppTheme.hairline(colorScheme))
+            .frame(width: 1, height: 16)
+            .padding(.horizontal, 1)
+    }
+
+    private func exportMenu(for meeting: MeetingRecord) -> some View {
+        Menu {
+            Button {
+                controller.copyMarkdownToClipboard(meeting: meeting)
+                showToast(icon: "doc.on.doc", text: "Copied Markdown")
+            } label: {
+                Label("Copy as Markdown", systemImage: "doc.on.doc")
+            }
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(
+                    meeting.formattedTranscriptText(englishOnly: controller.englishOnlyTranscript),
+                    forType: .string
+                )
+                showToast(icon: "text.alignleft", text: "Copied Transcript")
+            } label: {
+                Label("Copy Plain Transcript", systemImage: "text.alignleft")
+            }
+            .disabled(meeting.segments.isEmpty)
+
+            Divider()
+
+            Button {
+                controller.exportMarkdownFile(meeting: meeting)
+            } label: {
+                Label("Export Markdown…", systemImage: "square.and.arrow.up")
+            }
+        } label: {
+            Text("EXP")
+                .font(AppTheme.monoLabel(10, weight: .bold))
+                .tracking(0.5)
+                .foregroundStyle(AppTheme.ink(colorScheme))
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+        }
+        .menuStyle(.button)
+        .buttonStyle(HardwareKeyButtonStyle())
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Copy or export recording")
     }
 
     private var finishMenu: some View {
@@ -704,14 +713,9 @@ struct MainWindowView: View {
             .foregroundStyle(AppTheme.ink(colorScheme))
             .padding(.horizontal, 8)
             .frame(height: 26)
-            .background(AppTheme.keyFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .strokeBorder(AppTheme.keyBorder(colorScheme), lineWidth: 1)
-            )
-            .shadow(color: AppTheme.keyShadow(colorScheme), radius: 0, y: 1)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(HardwareKeyButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Switch hardware finish: Field Aluminum (Light) / OP-XY Stealth (Dark) (⇧⌘T)")
@@ -751,14 +755,9 @@ struct MainWindowView: View {
             .foregroundStyle(AppTheme.ink(colorScheme))
             .padding(.horizontal, 9)
             .frame(height: 26)
-            .background(AppTheme.keyFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .strokeBorder(AppTheme.keyBorder(colorScheme), lineWidth: 1)
-            )
-            .shadow(color: AppTheme.keyShadow(colorScheme), radius: 0, y: 1)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(HardwareKeyButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Choose audio source, microphone options, or automatic Zoom recording")
@@ -770,9 +769,16 @@ struct MainWindowView: View {
         return source.name
     }
 
+    private func compactLanguageCode(_ lang: SupportedSpeechLanguage) -> String {
+        let base = Locale(identifier: lang.id).language.languageCode?.identifier.uppercased()
+        if let base, !base.isEmpty { return base }
+        return String(lang.shortName.prefix(2)).uppercased()
+    }
+
     private var languageMenu: some View {
         let current = controller.selectedLanguage
         let showArrowEN = !current.isEnglish && controller.liveTranslateToEnglish && current.translationState.canTranslateToEnglish
+        let code = compactLanguageCode(current)
         return Menu {
             if !current.isEnglish {
                 if current.translationState.canTranslateToEnglish {
@@ -807,24 +813,19 @@ struct MainWindowView: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Text(showArrowEN ? "\(current.shortName.uppercased())→EN" : current.shortName.uppercased())
+            Text(showArrowEN ? "\(code)→EN" : code)
                 .font(AppTheme.monoLabel(10, weight: .bold))
                 .tracking(0.5)
                 .lineLimit(1)
                 .foregroundStyle(AppTheme.ink(colorScheme))
                 .padding(.horizontal, 8)
                 .frame(height: 26)
-                .background(AppTheme.keyFill(colorScheme), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(AppTheme.keyBorder(colorScheme), lineWidth: 1)
-                )
-                .shadow(color: AppTheme.keyShadow(colorScheme), radius: 0, y: 1)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(HardwareKeyButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Choose spoken language and live English translation")
+        .help("Spoken language (\(current.displayName)) and live English translation")
     }
 
     private func languageMenuLabel(for lang: SupportedSpeechLanguage) -> String {
