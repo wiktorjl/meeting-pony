@@ -137,6 +137,13 @@ final class VoiceDiarizer: @unchecked Sendable {
         activity = SpeakerActivityModelStore.shared.loadedModels.map { SpeakerActivityStream(models: $0) }
     }
 
+    /// Audio time (seconds) the speaker activity model has processed. Unlimited without the model:
+    /// voiceprints are then computed from stored audio when each sentence is attributed.
+    var processedThrough: TimeInterval {
+        lock.lock(); let stream = activity; lock.unlock()
+        return stream?.coveredSeconds ?? .infinity
+    }
+
     /// Flushes buffered audio through the streaming model (call once capture has stopped).
     func finishInput() {
         lock.lock(); let stream = activity; lock.unlock()

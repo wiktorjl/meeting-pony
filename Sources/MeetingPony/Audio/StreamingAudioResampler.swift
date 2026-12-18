@@ -1,17 +1,19 @@
 import AVFoundation
 import Foundation
 
-/// Rock-solid, stateful streaming audio resampler that converts any PCM format
-/// (48kHz/44.1kHz/96kHz/16kHz, mono or multi-channel, Float32 or Int16, interleaved or non-interleaved)
-/// to 16kHz mono Float32 without using AVAudioConverter's stateful `.noDataNow` path (which can stall).
+/// Converts capture buffers to 16 kHz mono Float32, the format every consumer (speech recognition,
+/// speaker models, meters) expects, plus a meter level.
+///
+/// Input may be any common PCM layout (Float32, Int16 or Int32, interleaved or not, any channel
+/// count). Channels are averaged to mono, then a streaming `AVAudioConverter` resamples with an
+/// anti-aliasing filter whose state carries across buffers. Without that filter, speech energy
+/// above 8 kHz (sibilants, clicks) folds back into the band the recognizer listens to.
 final class StreamingAudioResampler: @unchecked Sendable {
     let targetSampleRate: Double = 16_000
     let targetFormat: AVAudioFormat
 
     private let lock = NSLock()
-    private var phase: Double = 0
-    private var prevSample: Float = 0
-    private var hasPrevSample = false
+    private var converter: AVAudioConverter?
 
     init() {
         self.targetFormat = AVAudioFormat(
@@ -22,27 +24,76 @@ final class StreamingAudioResampler: @unchecked Sendable {
         )!
     }
 
+    /// Starts a new stream: the next buffer is not filtered together with earlier audio.
     func reset() {
         lock.lock()
         defer { lock.unlock() }
-        phase = 0
-        prevSample = 0
-        hasPrevSample = false
+        converter = nil
     }
 
-    /// Converts an arbitrary input `AVAudioPCMBuffer` into 16kHz mono Float32 `AVAudioPCMBuffer`
-    /// plus a perceptually scaled audio level in `0.0...1.0` (dB scale from -58 dB to -8 dB).
+    /// Converts `input` to 16 kHz mono Float32 plus a perceptually scaled level in `0.0...1.0`
+    /// (-58 dB to -8 dB). Returns nil for an empty or unsupported buffer. The converter holds back
+    /// a few samples (under 1 ms) of filter delay, so output timing trails input by that much.
     func convertTo16kMono(_ input: AVAudioPCMBuffer) -> (buffer: AVAudioPCMBuffer, level: Float)? {
+        guard let mono = Self.mixToMono(input) else { return nil }
+        let output: AVAudioPCMBuffer
+        if abs(mono.format.sampleRate - targetSampleRate) < 1 {
+            guard let copy = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: mono.frameLength),
+                  let src = mono.floatChannelData?[0], let dst = copy.floatChannelData?[0] else { return nil }
+            dst.update(from: src, count: Int(mono.frameLength))
+            copy.frameLength = mono.frameLength
+            output = copy
+        } else {
+            guard let resampled = resample(mono) else { return nil }
+            output = resampled
+        }
+        let count = Int(output.frameLength)
+        guard count > 0, let samples = output.floatChannelData?[0] else { return nil }
+
+        var sumSq: Float = 0
+        for i in 0..<count { sumSq += samples[i] * samples[i] }
+        return (output, Self.perceptualLevel(fromRMS: sqrt(sumSq / Float(count))))
+    }
+
+    private func resample(_ mono: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        lock.lock()
+        defer { lock.unlock() }
+        if converter?.inputFormat.sampleRate != mono.format.sampleRate {
+            converter = AVAudioConverter(from: mono.format, to: targetFormat)
+            converter?.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+        }
+        guard let converter else { return nil }
+        // Room for this buffer's share plus the samples the filter held back last time.
+        let expected = Double(mono.frameLength) * targetSampleRate / mono.format.sampleRate
+        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(expected.rounded(.up)) + 64) else {
+            return nil
+        }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: out, error: &error) { _, inputStatus in
+            // One buffer per call. `.noDataNow` keeps the stream open for the next buffer.
+            if supplied {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            inputStatus.pointee = .haveData
+            return mono
+        }
+        return status == .error ? nil : out
+    }
+
+    /// Averages every channel into one non-interleaved Float32 buffer at the input's sample rate.
+    private static func mixToMono(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let frameCount = Int(input.frameLength)
-        guard frameCount > 0 else { return nil }
-
         let srcFormat = input.format
-        let srcRate = srcFormat.sampleRate
         let channels = max(1, Int(srcFormat.channelCount))
-        guard srcRate > 0 else { return nil }
-
-        // 1. Extract mono Float32 samples from any common PCM layout
-        var mono = [Float](repeating: 0, count: frameCount)
+        guard frameCount > 0, srcFormat.sampleRate > 0,
+              let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: srcFormat.sampleRate,
+                                             channels: 1, interleaved: false),
+              let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(frameCount)),
+              let mono = monoBuffer.floatChannelData?[0] else { return nil }
+        monoBuffer.frameLength = AVAudioFrameCount(frameCount)
         let invCh = 1.0 / Float(channels)
 
         switch srcFormat.commonFormat {
@@ -60,10 +111,7 @@ final class StreamingAudioResampler: @unchecked Sendable {
             } else {
                 guard let chData = input.floatChannelData else { return nil }
                 if channels == 1 {
-                    let src = chData[0]
-                    mono.withUnsafeMutableBufferPointer { dst in
-                        dst.baseAddress?.update(from: src, count: frameCount)
-                    }
+                    mono.update(from: chData[0], count: frameCount)
                 } else {
                     for i in 0..<frameCount {
                         var sum: Float = 0
@@ -118,69 +166,7 @@ final class StreamingAudioResampler: @unchecked Sendable {
         default:
             return nil
         }
-
-        // 2. Resample to 16,000 Hz using stateful fractional phase accumulator + light anti-aliasing box filter
-        let outputSamples: [Float]
-        if abs(srcRate - targetSampleRate) < 1.0 {
-            outputSamples = mono
-        } else {
-            lock.lock()
-            let step = srcRate / targetSampleRate
-            let estimatedOut = Int(Double(frameCount) / step) + 4
-            var out: [Float] = []
-            out.reserveCapacity(max(1, estimatedOut))
-
-            var pos = phase
-            let filterRadius = max(1, Int(floor(step * 0.5)))
-
-            while pos < Double(frameCount) {
-                let idx = Int(floor(pos))
-                let frac = Float(pos - Double(idx))
-
-                if step >= 2.0 {
-                    // Box anti-aliasing average across the decimation window around `idx`
-                    let lo = max(0, idx - filterRadius)
-                    let hi = min(frameCount - 1, idx + filterRadius)
-                    var acc: Float = 0
-                    for k in lo...hi { acc += mono[k] }
-                    out.append(acc / Float(hi - lo + 1))
-                } else {
-                    let s0: Float
-                    if idx < 0 {
-                        s0 = hasPrevSample ? prevSample : mono[0]
-                    } else {
-                        s0 = mono[min(idx, frameCount - 1)]
-                    }
-                    let s1 = mono[min(idx + 1, frameCount - 1)]
-                    out.append(s0 + (s1 - s0) * frac)
-                }
-                pos += step
-            }
-
-            phase = pos - Double(frameCount)
-            prevSample = mono[frameCount - 1]
-            hasPrevSample = true
-            lock.unlock()
-            outputSamples = out
-        }
-
-        guard !outputSamples.isEmpty,
-              let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(outputSamples.count)),
-              let dst = outBuf.floatChannelData?[0] else {
-            return nil
-        }
-        outBuf.frameLength = AVAudioFrameCount(outputSamples.count)
-
-        var sumSq: Float = 0
-        for i in 0..<outputSamples.count {
-            let v = outputSamples[i]
-            dst[i] = v
-            sumSq += v * v
-        }
-
-        let rms = sqrt(sumSq / Float(outputSamples.count))
-        let level = Self.perceptualLevel(fromRMS: rms)
-        return (outBuf, level)
+        return monoBuffer
     }
 
     /// Maps RMS amplitude to a natural perceptual 0.0...1.0 meter scale (-58 dB floor to -8 dB ceiling).
@@ -191,34 +177,5 @@ final class StreamingAudioResampler: @unchecked Sendable {
         let maxDB: Float = -8.0
         let normalized = (db - minDB) / (maxDB - minDB)
         return max(0, min(1, normalized))
-    }
-
-    /// Direct, zero-state conversion from 16kHz mono Float32 -> 16kHz mono Int16 (SpeechAnalyzer's native format).
-    static func convert16kFloatToInt16(_ input: AVAudioPCMBuffer, targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
-        let count = Int(input.frameLength)
-        guard count > 0,
-              let src = input.floatChannelData?[0],
-              let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(count)) else {
-            return nil
-        }
-        outBuf.frameLength = AVAudioFrameCount(count)
-
-        if targetFormat.isInterleaved {
-            guard let dst = outBuf.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: Int16.self) else {
-                return nil
-            }
-            for i in 0..<count {
-                let clamped = max(-1.0, min(1.0, src[i]))
-                dst[i] = Int16(clamped * 32767.0)
-            }
-        } else if let dst = outBuf.int16ChannelData?[0] {
-            for i in 0..<count {
-                let clamped = max(-1.0, min(1.0, src[i]))
-                dst[i] = Int16(clamped * 32767.0)
-            }
-        } else {
-            return nil
-        }
-        return outBuf
     }
 }

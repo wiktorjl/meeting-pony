@@ -775,10 +775,12 @@ final class MeetingController: ObservableObject {
                 meters.demoProgress = 0
 
                 let channelSource: AudioChannelSource = (mode == .liveDemo) ? .liveDemo : .importedAudio
+                let realTime = speedMultiplier > 0
                 let rTranscriber = LiveTranscriber()
                 self.remoteTranscriber = rTranscriber
                 try await rTranscriber.start(
                     localeIdentifier: sessionLocale,
+                    liveDictation: realTime,
                     onEvent: { [weak self] event in
                         Task { @MainActor [weak self] in
                             self?.handleRemoteTranscriptionEvent(event, source: channelSource)
@@ -798,10 +800,16 @@ final class MeetingController: ObservableObject {
 
                 let activeDiarizer = self.diarizer
                 let remoteMeter = meters.remoteAccumulator
+                // A full-speed import reads only as far ahead as recognition and the speaker model
+                // have got, so every sentence still finds its audio when it is attributed.
+                let readAhead = realTime ? nil : ReadAheadLimit {
+                    min(rTranscriber.finalizedThrough, activeDiarizer.processedThrough)
+                }
                 try fileStreamer.start(
                     fileURL: fileURL,
                     playAudioOutLoud: playOutLoud,
                     speedMultiplier: speedMultiplier,
+                    readAhead: readAhead,
                     onBuffer: { buffer, level in
                         remoteMeter.push(level)
                         rTranscriber.appendBuffer(buffer)
@@ -1242,8 +1250,10 @@ final class MeetingController: ObservableObject {
         _ = await (activityModel, embedder)
     }
 
+    /// Whether call audio was carrying voice while the mic heard this speech. It doesn't matter if the
+    /// call tap is open right now: Pause and Stop close it first, then flush the mic's last sentence.
     private func isMicEcho(_ event: LiveTranscriptionEvent) -> Bool {
-        guard isRemoteTapActive, let mic = localTranscriber,
+        guard activeSource?.isMicrophoneOnly == false, let mic = localTranscriber,
               let end = mic.uptime(forAudioTime: event.endTime),
               let start = mic.uptime(forAudioTime: event.isFinal ? event.startTime : max(event.startTime, event.endTime - 1.5))
         else { return false }

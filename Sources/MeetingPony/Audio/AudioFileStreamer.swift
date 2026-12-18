@@ -1,6 +1,39 @@
 @preconcurrency import AVFoundation
 import Foundation
 
+/// Keeps a file that is read faster than real time close to what its consumers have processed.
+///
+/// Reading ahead without a limit queues the whole file in memory, and the speaker buffers only keep
+/// recent audio (10 minutes of samples, 15 minutes of speaker activity). A long import then reached
+/// its early sentences after their audio was gone, and gave them all to one speaker.
+struct ReadAheadLimit: Sendable {
+    /// Seconds of audio the reader may be ahead of `processedThrough`: a few megabytes, far inside
+    /// those buffers, and longer than anyone talks without the recognizer finishing a sentence.
+    var maxLead: TimeInterval = 120
+    /// A consumer that makes no progress for this long has stopped (for example, a failed
+    /// recognizer). The reader then stops waiting instead of holding the file back forever.
+    var stallTimeout: TimeInterval = 20
+    /// Audio time, in seconds, that every consumer has finished with.
+    let processedThrough: @Sendable () -> TimeInterval
+
+    /// Waits until `fed` is within `maxLead` of the consumers. Returns false if they stalled.
+    func waitUntilWithinLead(of fed: TimeInterval) async -> Bool {
+        var progress = processedThrough()
+        var lastAdvance = ProcessInfo.processInfo.systemUptime
+        while fed - progress > maxLead, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(20))
+            let now = processedThrough()
+            if now > progress {
+                progress = now
+                lastAdvance = ProcessInfo.processInfo.systemUptime
+            } else if ProcessInfo.processInfo.systemUptime - lastAdvance > stallTimeout {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 /// Streams an audio file (such as the bundled multi-speaker demo call or an imported recording)
 /// in real-time chunks (or fast-forward) through the exact same transcription & speaker-diarization pipeline
 /// as a live conference call, optionally playing the audio out loud through the Mac's speakers.
@@ -26,8 +59,9 @@ final class AudioFileStreamer {
             pending?.resume()
         }
 
-        func waitIfPaused() async {
-            guard lock.withLock({ paused }) else { return }
+        /// Returns true if it waited for a resume.
+        func waitIfPaused() async -> Bool {
+            guard lock.withLock({ paused }) else { return false }
             await withCheckedContinuation { continuation in
                 let waiting = lock.withLock {
                     if paused { waiter = continuation }
@@ -35,6 +69,7 @@ final class AudioFileStreamer {
                 }
                 if !waiting { continuation.resume() }
             }
+            return true
         }
     }
 
@@ -57,11 +92,13 @@ final class AudioFileStreamer {
         audioPlayer = nil
     }
 
-    /// Streams `url` chunk-by-chunk (100ms chunks) at `speedMultiplier` (1.0 = real time, 0 = as fast as possible).
+    /// Streams `url` chunk-by-chunk (100ms chunks) at `speedMultiplier` (1.0 = real time, 0 = as fast as
+    /// possible). `readAhead` holds a fast read back to what its consumers have processed.
     func start(
         fileURL: URL,
         playAudioOutLoud: Bool,
         speedMultiplier: Double = 1.0,
+        readAhead: ReadAheadLimit? = nil,
         onBuffer: @escaping @Sendable (AVAudioPCMBuffer, Float) -> Void,
         onProgress: @escaping @Sendable (TimeInterval, TimeInterval) -> Void,
         onFinished: @escaping @Sendable () -> Void
@@ -87,9 +124,17 @@ final class AudioFileStreamer {
         streamTask = Task.detached(priority: .userInitiated) {
             let chunkFrames: AVAudioFrameCount = AVAudioFrameCount(max(1600, Int(sourceFormat.sampleRate * 0.1)))
             var elapsedSeconds: TimeInterval = 0
+            var readAhead = readAhead
+            // In real time, each chunk is due at a fixed point on a clock started at the first chunk
+            // (and again after each pause), so processing time and sleep overshoot (about 7 ms per
+            // sleep) don't pile up and leave the transcript seconds behind the audio playing out loud.
+            var clock: (uptime: TimeInterval, audio: TimeInterval)?
 
             while !Task.isCancelled {
-                await playback.waitIfPaused()
+                if let limit = readAhead, !(await limit.waitUntilWithinLead(of: elapsedSeconds)) {
+                    readAhead = nil
+                }
+                if await playback.waitIfPaused() { clock = nil }
                 if Task.isCancelled { return }
                 guard let readBuf = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: chunkFrames) else {
                     break
@@ -113,8 +158,11 @@ final class AudioFileStreamer {
                 onProgress(min(elapsedSeconds, totalDuration), totalDuration)
 
                 if speedMultiplier > 0 {
-                    let sleepNs = UInt64((chunkDuration / speedMultiplier) * 1_000_000_000)
-                    try? await Task.sleep(nanoseconds: sleepNs)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let start = clock ?? (uptime: now, audio: elapsedSeconds - chunkDuration)
+                    clock = start
+                    let due = start.uptime + (elapsedSeconds - start.audio) / speedMultiplier
+                    if due > now { try? await Task.sleep(for: .seconds(due - now)) }
                 }
             }
 

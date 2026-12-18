@@ -110,6 +110,48 @@ struct VoicePipelineTests {
         #expect(controller.errorBanner == nil)
     }
 
+    /// An import reads the file faster than real time, and the speaker model keeps 15 minutes of
+    /// results. Read too far ahead, a long file's first sentences found theirs gone and all went to
+    /// one speaker: the first 8 minutes of this 23.7-minute file did.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MEETINGPONY_TEST_MODELS"] == "1"))
+    func longImportKeepsSpeakersApartFromTheStart() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The three-speaker demo call, 20 times over.
+        let demo = try AVAudioFile(forReading: #require(AudioFileStreamer.bundledDemoCallURL()))
+        let call = try #require(AVAudioPCMBuffer(pcmFormat: demo.processingFormat, frameCapacity: AVAudioFrameCount(demo.length)))
+        try demo.read(into: call)
+        let url = directory.appendingPathComponent("long.wav")
+        do {
+            let output = try AVAudioFile(forWriting: url, settings: demo.fileFormat.settings)
+            for _ in 0..<20 { try output.write(from: call) }
+        }
+        let controller = MeetingController(store: MeetingStore(directoryURL: directory.appendingPathComponent("meetings")))
+        let meeting = try await transcribe(url, using: controller)
+        // Every repetition is the same audio, so who speaks when should match the last repetition,
+        // whose speaker activity is still held when it is attributed.
+        let period = Double(demo.length) / demo.processingFormat.sampleRate
+        func speaker(at time: TimeInterval) -> UUID? {
+            meeting.segments.last { $0.startTime <= time && time < $0.endTime }?.speakerId
+        }
+        func agreement(of repetition: Int, with reference: Int) -> Double {
+            var same = 0, compared = 0
+            for offset in stride(from: 0.0, to: period, by: 0.1) {
+                guard let a = speaker(at: Double(repetition) * period + offset),
+                      let b = speaker(at: Double(reference) * period + offset) else { continue }
+                compared += 1
+                if a == b { same += 1 }
+            }
+            return compared > 0 ? Double(same) / Double(compared) : 0
+        }
+        // Without a read-ahead limit, minutes 3.6 to 8.3 agreed 39 to 76 %, the rest 97 % or more.
+        for repetition in 0..<19 {
+            let share = agreement(of: repetition, with: 19)
+            #expect(share >= 0.8, "repetition \(repetition) agrees \(Int(share * 100)) %")
+        }
+    }
+
     private func clip(_ file: AVAudioFile, from: Double, to: Double, at url: URL) throws -> URL {
         let rate = file.processingFormat.sampleRate
         file.framePosition = AVAudioFramePosition(from * rate)

@@ -220,18 +220,28 @@ final class SpeakerActivityStream: @unchecked Sendable {
         var mass = [Float](repeating: 0, count: Self.slotCount)
         lock.lock()
         defer { lock.unlock() }
-        let available = probs.count / Self.slotCount
-        let f0 = max(0, Int((start / frameSeconds).rounded(.down)) - baseFrame)
-        let f1 = min(available, max(f0 + 1, Int((end / frameSeconds).rounded(.up)) - baseFrame))
-        guard f0 < f1 else { return mass }
+        guard let frames = Self.retainedFrames(from: start, to: end, frameSeconds: frameSeconds,
+                                               baseFrame: baseFrame, available: probs.count / Self.slotCount)
+        else { return mass }
         let fs = Float(frameSeconds)
         probs.withUnsafeBufferPointer { p in
-            for f in f0..<f1 {
+            for f in frames {
                 let row = f * Self.slotCount
                 for k in 0..<Self.slotCount { mass[k] += p[row + k] * fs }
             }
         }
         return mass
+    }
+
+    /// Indexes into the retained history for [start, end): at least one frame for a very short word,
+    /// and nil when the range is outside the history. (A range that ended before the history used to
+    /// read its first frame, which belongs to a different time and possibly a different speaker.)
+    static func retainedFrames(from start: Double, to end: Double, frameSeconds: Double,
+                               baseFrame: Int, available: Int) -> Range<Int>? {
+        let first = Int((start / frameSeconds).rounded(.down)) - baseFrame
+        let last = max(first + 1, Int((end / frameSeconds).rounded(.up)) - baseFrame)
+        let lower = max(0, first), upper = min(available, last)
+        return lower < upper ? lower..<upper : nil
     }
 
     /// WeSpeaker assumes that its input contains only one voice. Keep 10 ms frames

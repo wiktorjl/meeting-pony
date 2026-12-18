@@ -100,12 +100,24 @@ final class LiveTranscriber: @unchecked Sendable {
     /// Host uptime corresponding to audio time 0 of this transcriber's stream.
     private var streamStartUptime: TimeInterval?
     private var receivedFrames: Int64 = 0
+    /// Start of the primary analyzer's volatile range: everything before it is final. It also
+    /// advances through silence. (The range's end only shows how much input the analyzer has taken.)
+    private var primaryFinalizedThrough: TimeInterval = 0
+    private var primaryEnded = false
 
     private var liveResults = LiveResultFilter()
 
+    /// Audio time (seconds) the sentence recognizer has finished with, or unlimited once it stops.
+    var finalizedThrough: TimeInterval {
+        stateLock.withLock { primaryEnded ? .infinity : primaryFinalizedThrough }
+    }
+
+    /// - Parameter liveDictation: Also run the low-latency dictation analyzer for live captions.
+    ///   Only worth it in real time; a file read at full speed would just do the recognition twice.
     func start(
         localeIdentifier: String = "en_US",
         farField: Bool = false,
+        liveDictation: Bool = true,
         onEvent: @escaping @Sendable (LiveTranscriptionEvent) -> Void,
         onError: @escaping @Sendable (Error) -> Void
     ) async throws {
@@ -160,8 +172,9 @@ final class LiveTranscriber: @unchecked Sendable {
                     try await req.downloadAndInstall()
                 }
             }
+            let runLiveDictation = liveDictation && useDictation
             var activeModules: [any SpeechModule] = [sTranscriber]
-            if useDictation, let dTranscriber = candidateDict {
+            if runLiveDictation, let dTranscriber = candidateDict {
                 activeModules.insert(dTranscriber, at: 0)
             }
 
@@ -170,6 +183,7 @@ final class LiveTranscriber: @unchecked Sendable {
             self.analyzerFormat = bestFormat
 
             let speechAnalyzer = SpeechAnalyzer(modules: [sTranscriber])
+            await trackProgress(of: speechAnalyzer)
             try await speechAnalyzer.prepareToAnalyze(in: bestFormat)
 
             let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
@@ -179,7 +193,7 @@ final class LiveTranscriber: @unchecked Sendable {
 
             // This second analyzer is an optimization. Its assets or startup can
             // fail independently of the primary recognizer (e.g. on a second input).
-            if useDictation, let dTranscriber = candidateDict {
+            if runLiveDictation, let dTranscriber = candidateDict {
                 do {
                     if dictStatus != .installed,
                        let request = try await AssetInventory.assetInstallationRequest(supporting: [dTranscriber]) {
@@ -211,6 +225,7 @@ final class LiveTranscriber: @unchecked Sendable {
                             let (words, avgConf) = Self.extractTimedWords(from: result.text, fallbackStart: startSec)
 
                             let utterance = self.stateLock.withLock { self.liveResults.finalize(through: endSec) }
+                            self.noteFinalized(through: startSec + durationSec)
                             if let dictAnalyzer, endSec.isFinite {
                                 // Re-align DictationTranscriber so its live text restarts after this sentence
                                 let through = CMTime(seconds: endSec, preferredTimescale: 16_000)
@@ -236,6 +251,7 @@ final class LiveTranscriber: @unchecked Sendable {
                         onError(error)
                     }
                 }
+                self?.markPrimaryEnded()
             }
 
             try await speechAnalyzer.start(inputSequence: stream)
@@ -252,6 +268,7 @@ final class LiveTranscriber: @unchecked Sendable {
             self.analyzerFormat = bestFormat
 
             let primaryAnalyzer = SpeechAnalyzer(modules: [dTranscriber])
+            await trackProgress(of: primaryAnalyzer)
             try await primaryAnalyzer.prepareToAnalyze(in: bestFormat)
 
             let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
@@ -278,6 +295,7 @@ final class LiveTranscriber: @unchecked Sendable {
                         if result.isFinal {
                             let (words, avgConf) = Self.extractTimedWords(from: result.text, fallbackStart: startSec)
                             let utterance = self.stateLock.withLock { self.liveResults.finalize(through: endSec) }
+                            self.noteFinalized(through: startSec + durationSec)
                             onEvent(
                                 LiveTranscriptionEvent(
                                     text: rawText,
@@ -298,10 +316,28 @@ final class LiveTranscriber: @unchecked Sendable {
                         onError(error)
                     }
                 }
+                self?.markPrimaryEnded()
             }
 
             try await primaryAnalyzer.start(inputSequence: stream)
         }
+    }
+
+    /// Progress comes from the volatile range, which also moves through silence, and from each
+    /// finished sentence in case a recognizer reports no range.
+    private func trackProgress(of analyzer: SpeechAnalyzer) async {
+        await analyzer.setVolatileRangeChangedHandler { [weak self] range, _, _ in
+            self?.noteFinalized(through: CMTimeGetSeconds(range.start))
+        }
+    }
+
+    private func noteFinalized(through seconds: TimeInterval) {
+        guard seconds.isFinite else { return }
+        stateLock.withLock { primaryFinalizedThrough = max(primaryFinalizedThrough, seconds) }
+    }
+
+    private func markPrimaryEnded() {
+        stateLock.withLock { primaryEnded = true }
     }
 
     private func startLiveDictation(
@@ -499,6 +535,8 @@ final class LiveTranscriber: @unchecked Sendable {
         isStopped = false
         streamStartUptime = nil
         receivedFrames = 0
+        primaryFinalizedThrough = 0
+        primaryEnded = false
         pendingSamples.removeAll(keepingCapacity: true)
         liveResults = LiveResultFilter()
         stateLock.unlock()

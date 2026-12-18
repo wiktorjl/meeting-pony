@@ -54,6 +54,8 @@ enum LatencyProbe {
 
         var feed: (@Sendable (AVAudioPCMBuffer) -> Void)!
         var finish: (@Sendable () async -> Void)!
+        // Full-speed modes read ahead only as far as the app's imports do.
+        var readAhead: ReadAheadLimit?
 
         let realtime = mode != "diarize"
         let diarizer = VoiceDiarizer()
@@ -68,7 +70,10 @@ enum LatencyProbe {
         if mode == "app" || mode == "diarize" {
             let lt = LiveTranscriber()
             let quiet = mode == "diarize"
-            try await lt.start(onEvent: { ev in
+            if !realtime {
+                readAhead = ReadAheadLimit { min(lt.finalizedThrough, diarizer.processedThrough) }
+            }
+            try await lt.start(liveDictation: realtime, onEvent: { ev in
                 if ev.isFinal && quiet {
                     for p in diarizer.assignSpeakers(for: ev) {
                         print(String(format: "%6.2f-%6.2f %@: %@", p.startTime, p.endTime, p.speaker.label, p.text))
@@ -136,6 +141,7 @@ enum LatencyProbe {
         let start = ProcessInfo.processInfo.systemUptime
         var fed = 0.0
         while file.framePosition < file.length {
+            if let limit = readAhead, !(await limit.waitUntilWithinLead(of: fed)) { readAhead = nil }
             guard let buf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: chunk) else { break }
             try file.read(into: buf, frameCount: chunk)
             if buf.frameLength == 0 { break }
