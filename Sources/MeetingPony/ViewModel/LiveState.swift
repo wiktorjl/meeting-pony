@@ -153,10 +153,14 @@ final class VoiceActivityTimeline: @unchecked Sendable {
         lock.unlock()
     }
 
-    func markActive(at uptime: TimeInterval) {
-        let b = Int(uptime * binsPerSecond)
+    /// Marks every bin that `duration` seconds of audio starting at `uptime` overlap, so the
+    /// timeline doesn't depend on how long the capture's buffers are.
+    func markActive(from uptime: TimeInterval, duration: TimeInterval) {
+        let first = Int((uptime * binsPerSecond).rounded(.down))
+        let end = Int(((uptime + max(0, duration)) * binsPerSecond).rounded(.up))
+        let last = min(max(first, end - 1), first + capacity - 1)
         lock.lock()
-        bins[b % capacity] = b
+        for b in first...last { bins[b % capacity] = b }
         lock.unlock()
     }
 

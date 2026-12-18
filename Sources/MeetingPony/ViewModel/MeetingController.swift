@@ -115,15 +115,17 @@ final class MeetingController: ObservableObject {
     @Published private(set) var isTranslatingMeeting = false
 
     @Published var phase: RecordingPhase = .idle
-    @Published var isRemoteTapActive: Bool = false
-    @Published var isMicCaptureActive: Bool = false
+    var isRemoteTapActive: Bool { callChannel.isCapturing }
+    var isMicCaptureActive: Bool { micChannel.isCapturing }
 
     /// High-frequency state lives in separate objects so it doesn't re-render the whole window.
-    let meters = LiveMeters()
+    let meters: LiveMeters
     let liveCaptions = LiveCaptions()
-    /// When call/system audio carried voice; used to reject mic pickup of the speakers (echo).
-    private let remoteVoiceActivity = VoiceActivityTimeline()
     var elapsedSeconds: TimeInterval { meters.elapsedSeconds }
+
+    /// The call's (or a file's) audio, and your microphone.
+    private let callChannel: AudioChannel
+    private let micChannel: AudioChannel
 
     @Published var errorBanner: String? = nil
     @Published private(set) var recognition: SpeakerRecognition
@@ -137,15 +139,10 @@ final class MeetingController: ObservableObject {
     private let store: MeetingStore
     private let summarizer = MeetingSummarizer()
     private let translator: any LiveTextTranslating
-    private let diarizer = VoiceDiarizer()
-    private let micDiarizer = VoiceDiarizer()
-    private let diarizationQueue = DispatchQueue(label: "com.meetingpony.diarization", qos: .userInitiated)
-    /// Mic attribution runs separately so waiting on one channel's speaker model never delays the other.
-    private let micDiarizationQueue = DispatchQueue(label: "com.meetingpony.diarization.mic", qos: .userInitiated)
 
     private let systemTap: any SystemAudioTapping
     private let sourceDiscovery: () -> [AudioCaptureSource]
-    private let micCapture = MicrophoneCapture()
+    private let microphone: any MicrophoneCapturing
     private let fileStreamer = AudioFileStreamer()
     private var activeSource: AudioCaptureSource?
     /// The call or app audio a live recording captures (not the microphone), while recording.
@@ -158,12 +155,6 @@ final class MeetingController: ObservableObject {
     private let zoomChanges: () -> AsyncStream<ZoomCallDetector.Change>
     private var zoomMonitor: Task<Void, Never>?
 
-    private var remoteTranscriber: LiveTranscriber?
-    private var localTranscriber: LiveTranscriber?
-    private var activeRemoteLocaleIdentifier: String = "en_US"
-    private var activeLocalLocaleIdentifier: String = "en_US"
-    private var activeTranslateRemote: Bool = false
-    private var activeTranslateLocal: Bool = false
     private var segmentTranslationTail: Task<Void, Never>?
     /// Bumped when a line's original text is edited, so translations of the old wording,
     /// including ones still in flight, are discarded instead of reaching copies and exports.
@@ -172,17 +163,20 @@ final class MeetingController: ObservableObject {
     private var hasNotifiedMissingPackThisSession = false
 
     @Published private(set) var activeMeetingID: UUID?
-    private var localSpeakerProfile: SpeakerProfile?
-    private var lastRemoteSpeakerPredictAt: TimeInterval = 0
-    private var lastMicSpeakerPredictAt: TimeInterval = 0
 
     init(store: MeetingStore = MeetingStore(), zoomDefaults: UserDefaults? = nil,
          systemTap: any SystemAudioTapping = CoreAudioProcessTap(),
+         microphone: any MicrophoneCapturing = MicrophoneCapture(),
          zoomChanges: @escaping () -> AsyncStream<ZoomCallDetector.Change> = ZoomCallDetector.changes,
          translator: any LiveTextTranslating = AppleLiveTranslator(),
          sourceDiscovery: @escaping () -> [AudioCaptureSource] = AudioSourceDiscovery.discoverSources) {
+        let meters = LiveMeters()
+        self.meters = meters
+        callChannel = AudioChannel(kind: .call, meter: meters.remoteAccumulator)
+        micChannel = AudioChannel(kind: .microphone, meter: meters.micAccumulator)
         self.store = store
         self.systemTap = systemTap
+        self.microphone = microphone
         self.sourceDiscovery = sourceDiscovery
         self.zoomChanges = zoomChanges
         self.zoomDefaults = zoomDefaults
@@ -512,14 +506,34 @@ final class MeetingController: ObservableObject {
 
     private func beginSpeakerSession(_ id: UUID) {
         recognition.beginMeeting(id)
-        diarizer.reset()
-        micDiarizer.reset()
+        callChannel.beginSession()
+        micChannel.beginSession()
         liveCaptions.items = []
         cancelVolatileTranslations()
         hasNotifiedMissingPackThisSession = false
-        localSpeakerProfile = nil
-        lastRemoteSpeakerPredictAt = 0
-        lastMicSpeakerPredictAt = 0
+    }
+
+    /// Starts `channel`'s recognizer for this recording. Its results arrive on the main actor.
+    private func startTranscriber(on channel: AudioChannel, localeIdentifier: String, farField: Bool = false,
+                                  liveDictation: Bool = true, errorPrefix: String) async throws -> LiveTranscriber {
+        let transcriber = LiveTranscriber()
+        channel.transcriber = transcriber
+        try await transcriber.start(
+            localeIdentifier: localeIdentifier,
+            farField: farField,
+            liveDictation: liveDictation,
+            onEvent: { [weak self] event in
+                Task { @MainActor [weak self] in
+                    self?.handleTranscriptionEvent(event, on: channel)
+                }
+            },
+            onError: { [weak self] error in
+                Task { @MainActor [weak self] in
+                    self?.errorBanner = "\(errorPrefix): \(error.localizedDescription)"
+                }
+            }
+        )
+        return transcriber
     }
 
     func startLiveConferenceCall() {
@@ -553,10 +567,11 @@ final class MeetingController: ObservableObject {
                 let anyTranslation = (!source.isMicrophoneOnly && remoteWillTranslate)
                     || ((source.isMicrophoneOnly || includeMic) && localWillTranslate)
 
-                activeRemoteLocaleIdentifier = remoteLocale
-                activeLocalLocaleIdentifier = localLocale
-                activeTranslateRemote = remoteWillTranslate
-                activeTranslateLocal = localWillTranslate
+                callChannel.localeIdentifier = remoteLocale
+                callChannel.translatesToEnglish = remoteWillTranslate
+                callChannel.segmentSource = .remoteCall
+                micChannel.localeIdentifier = localLocale
+                micChannel.translatesToEnglish = localWillTranslate
 
                 let record = MeetingRecord(
                     title: (automatic ? "Zoom · " : "") + Self.shortTimestamp(),
@@ -572,11 +587,6 @@ final class MeetingController: ObservableObject {
                 await prepareSpeakerModel()
                 try Task.checkCancellation()
                 beginSpeakerSession(record.id)
-                // Room / external-speaker mic acoustics are slightly softer than digital loopback
-                micDiarizer.similarityThreshold = 0.855
-                micDiarizer.minVoicedDurationForNewSpeaker = 1.1
-                micDiarizer.labelPrefix = "Speaker"
-                micDiarizer.paletteOffset = 0
                 meters.demoProgress = nil
 
                 // Ask for permission and prepare speech recognition before opening any input.
@@ -584,26 +594,11 @@ final class MeetingController: ObservableObject {
                 // captured yet; inputs open below with no suspension point before `.recording`.
                 var micTranscriber: LiveTranscriber?
                 if source.isMicrophoneOnly || includeMic {
-                    let granted = await MicrophoneCapture.requestPermission()
+                    let granted = await microphone.requestPermission()
                     try Task.checkCancellation()
                     if granted {
-                        let lTranscriber = LiveTranscriber()
-                        self.localTranscriber = lTranscriber
-                        try await lTranscriber.start(
-                            localeIdentifier: localLocale,
-                            farField: true,
-                            onEvent: { [weak self] event in
-                                Task { @MainActor [weak self] in
-                                    self?.handleLocalTranscriptionEvent(event)
-                                }
-                            },
-                            onError: { [weak self] error in
-                                Task { @MainActor [weak self] in
-                                    self?.errorBanner = "Microphone transcription error: \(error.localizedDescription)"
-                                }
-                            }
-                        )
-                        micTranscriber = lTranscriber
+                        micTranscriber = try await startTranscriber(on: micChannel, localeIdentifier: localLocale, farField: true,
+                                                                    errorPrefix: "Microphone transcription error")
                     } else if source.isMicrophoneOnly {
                         throw NSError(
                             domain: "MicrophoneCapture",
@@ -618,36 +613,22 @@ final class MeetingController: ObservableObject {
                 // Remote call audio, unless the user chose Microphone-Only (Room / External Speakers)
                 var callTranscriber: LiveTranscriber?
                 if !source.isMicrophoneOnly {
-                    let rTranscriber = LiveTranscriber()
-                    self.remoteTranscriber = rTranscriber
-                    try await rTranscriber.start(
-                        localeIdentifier: remoteLocale,
-                        onEvent: { [weak self] event in
-                            Task { @MainActor [weak self] in
-                                self?.handleRemoteTranscriptionEvent(event, source: .remoteCall)
-                            }
-                        },
-                        onError: { [weak self] error in
-                            Task { @MainActor [weak self] in
-                                self?.errorBanner = "Remote transcription error: \(error.localizedDescription)"
-                            }
-                        }
-                    )
-                    callTranscriber = rTranscriber
+                    callTranscriber = try await startTranscriber(on: callChannel, localeIdentifier: remoteLocale,
+                                                                 errorPrefix: "Remote transcription error")
                 }
 
                 try Task.checkCancellation()
                 if let callTranscriber {
-                    try startRemoteTap(source: source, transcriber: callTranscriber)
+                    try startCallCapture(source: source, transcriber: callTranscriber)
                 }
                 if let micTranscriber {
                     do {
-                        try startMicrophone(transcriber: micTranscriber)
+                        try startMicrophoneCapture(transcriber: micTranscriber)
                     } catch {
                         if source.isMicrophoneOnly { throw error }
                         // Finish the unused transcriber in the background: awaiting it here
                         // would leave the call tap running before Stop is available.
-                        self.localTranscriber = nil
+                        micChannel.transcriber = nil
                         Task { await micTranscriber.stopAndFinalize() }
                         errorBanner = "Microphone couldn't start (\(error.localizedDescription)); transcribing \(source.name) only."
                     }
@@ -672,26 +653,38 @@ final class MeetingController: ObservableObject {
         }
     }
 
-    private func startRemoteTap(source: AudioCaptureSource, transcriber: LiveTranscriber) throws {
-        let remoteMeter = meters.remoteAccumulator
-        remoteVoiceActivity.reset()
-        try systemTap.start(source: source) { [diarizer, remoteVoiceActivity] buffer, level in
-            remoteMeter.push(level)
-            if level > 0.28 { remoteVoiceActivity.markActive(at: ProcessInfo.processInfo.systemUptime) }
-            transcriber.appendBuffer(buffer)
-            diarizer.appendAudio(buffer)
+    private func startCallCapture(source: AudioCaptureSource, transcriber: LiveTranscriber) throws {
+        let channel = callChannel
+        try systemTap.start(source: source, onAudio: channel.sink(for: transcriber)) { [weak self] event in
+            Task { @MainActor [weak self] in self?.captureChanged(event, on: channel) }
         }
-        isRemoteTapActive = true
+        channel.isCapturing = true
     }
 
-    private func startMicrophone(transcriber: LiveTranscriber) throws {
-        let micMeter = meters.micAccumulator
-        try micCapture.start { [micDiarizer] buffer, level in
-            micMeter.push(level)
-            transcriber.appendBuffer(buffer)
-            micDiarizer.appendAudio(buffer)
+    private func startMicrophoneCapture(transcriber: LiveTranscriber) throws {
+        let channel = micChannel
+        try microphone.start(onAudio: channel.sink(for: transcriber)) { [weak self] event in
+            Task { @MainActor [weak self] in self?.captureChanged(event, on: channel) }
         }
-        isMicCaptureActive = true
+        channel.isCapturing = true
+    }
+
+    /// Says when an input stops delivering audio mid-recording, and clears it when audio returns.
+    private func captureChanged(_ event: CaptureEvent, on channel: AudioChannel) {
+        guard channel.isCapturing else { return }
+        switch event {
+        case .interrupted:
+            let message = channel.kind == .call
+                ? "Call audio stopped arriving. Meeting Pony is reconnecting to it, and the recording continues."
+                : "Your microphone stopped sending audio. The recording continues, and your microphone is picked up again as soon as it’s available."
+            channel.interruptionMessage = message
+            errorBanner = message
+        case .resumed:
+            if let message = channel.interruptionMessage, errorBanner == message { errorBanner = nil }
+            channel.interruptionMessage = nil
+        case .switchedDevice:
+            PerfLog.shared.log("MIC_SWITCHED_DEVICE")
+        }
     }
 
     // MARK: - Live Demo Conference Call (Real Multi-Speaker Audio Pipeline)
@@ -754,10 +747,11 @@ final class MeetingController: ObservableObject {
                 let willTranslate = (mode != .liveDemo)
                     && !SupportedSpeechLanguage.isEnglishLocale(sessionLocale)
                     && liveTranslateToEnglish
-                activeRemoteLocaleIdentifier = sessionLocale
-                activeLocalLocaleIdentifier = sessionLocale
-                activeTranslateRemote = willTranslate
-                activeTranslateLocal = false
+                callChannel.localeIdentifier = sessionLocale
+                callChannel.translatesToEnglish = willTranslate
+                callChannel.segmentSource = (mode == .liveDemo) ? .liveDemo : .importedAudio
+                micChannel.localeIdentifier = sessionLocale
+                micChannel.translatesToEnglish = false
 
                 let record = MeetingRecord(
                     title: title,
@@ -774,47 +768,27 @@ final class MeetingController: ObservableObject {
                 beginSpeakerSession(record.id)
                 meters.demoProgress = 0
 
-                let channelSource: AudioChannelSource = (mode == .liveDemo) ? .liveDemo : .importedAudio
                 let realTime = speedMultiplier > 0
-                let rTranscriber = LiveTranscriber()
-                self.remoteTranscriber = rTranscriber
-                try await rTranscriber.start(
-                    localeIdentifier: sessionLocale,
-                    liveDictation: realTime,
-                    onEvent: { [weak self] event in
-                        Task { @MainActor [weak self] in
-                            self?.handleRemoteTranscriptionEvent(event, source: channelSource)
-                        }
-                    },
-                    onError: { [weak self] error in
-                        Task { @MainActor [weak self] in
-                            self?.errorBanner = "Transcription error: \(error.localizedDescription)"
-                        }
-                    }
-                )
+                let transcriber = try await startTranscriber(on: callChannel, localeIdentifier: sessionLocale,
+                                                             liveDictation: realTime, errorPrefix: "Transcription error")
 
                 meters.start(wallClock: false)
-                isRemoteTapActive = true
-                isMicCaptureActive = false
+                callChannel.isCapturing = true
+                micChannel.isCapturing = false
                 phase = .recording(mode)
 
-                let activeDiarizer = self.diarizer
-                let remoteMeter = meters.remoteAccumulator
                 // A full-speed import reads only as far ahead as recognition and the speaker model
                 // have got, so every sentence still finds its audio when it is attributed.
+                let speakerModel = callChannel.diarizer
                 let readAhead = realTime ? nil : ReadAheadLimit {
-                    min(rTranscriber.finalizedThrough, activeDiarizer.processedThrough)
+                    min(transcriber.finalizedThrough, speakerModel.processedThrough)
                 }
                 try fileStreamer.start(
                     fileURL: fileURL,
                     playAudioOutLoud: playOutLoud,
                     speedMultiplier: speedMultiplier,
                     readAhead: readAhead,
-                    onBuffer: { buffer, level in
-                        remoteMeter.push(level)
-                        rTranscriber.appendBuffer(buffer)
-                        activeDiarizer.appendAudio(buffer)
-                    },
+                    onAudio: callChannel.sink(for: transcriber),
                     onProgress: { [weak self] elapsed, total in
                         Task { @MainActor [weak self] in
                             guard let self, self.activeMeetingID == record.id, self.phase.isRecording else { return }
@@ -851,13 +825,13 @@ final class MeetingController: ObservableObject {
         switch mode {
         case .liveCall:
             stopLiveInputs()
-            remoteTranscriber?.pause()
-            localTranscriber?.pause()
+            callChannel.transcriber?.pause()
+            micChannel.transcriber?.pause()
             cancelVolatileTranslations()
             liveCaptions.items = []
         case .liveDemo, .audioImport:
             fileStreamer.pause()
-            isRemoteTapActive = false
+            callChannel.isCapturing = false
         }
         if let m = meetings.firstIndex(where: { $0.id == activeMeetingID }) {
             meetings[m].durationSeconds = max(meetings[m].durationSeconds, elapsedSeconds)
@@ -873,13 +847,13 @@ final class MeetingController: ObservableObject {
             // Keep the analyzers and speaker clusters. Their timelines only
             // advance when buffers arrive, so the paused interval is omitted.
             do {
-                if let remoteTranscriber {
-                    remoteTranscriber.resume()
-                    try startRemoteTap(source: source, transcriber: remoteTranscriber)
+                if let transcriber = callChannel.transcriber {
+                    transcriber.resume()
+                    try startCallCapture(source: source, transcriber: transcriber)
                 }
-                if let localTranscriber {
-                    localTranscriber.resume()
-                    try startMicrophone(transcriber: localTranscriber)
+                if let transcriber = micChannel.transcriber {
+                    transcriber.resume()
+                    try startMicrophoneCapture(transcriber: transcriber)
                 }
                 errorBanner = nil
             } catch {
@@ -889,17 +863,17 @@ final class MeetingController: ObservableObject {
             }
         case .liveDemo, .audioImport:
             fileStreamer.resume()
-            isRemoteTapActive = true
+            callChannel.isCapturing = true
         }
         meters.resume()
         phase = .recording(mode)
     }
 
     private func stopLiveInputs() {
-        isRemoteTapActive = false
-        isMicCaptureActive = false
+        callChannel.isCapturing = false
+        micChannel.isCapturing = false
         systemTap.stop()
-        micCapture.stop()
+        microphone.stop()
     }
 
     func stopRecording() {
@@ -1027,169 +1001,126 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Transcription Event Handling
 
-    private func handleRemoteTranscriptionEvent(_ event: LiveTranscriptionEvent, source: AudioChannelSource) {
+    /// Results from either input's recognizer. The microphone's are first checked for echo of the
+    /// call, and in "Mic = Only You" mode they all belong to you.
+    private func handleTranscriptionEvent(_ event: LiveTranscriptionEvent, on channel: AudioChannel) {
         guard event.isFinal || !phase.isPaused else { return }
-        PerfLog.shared.log(String(format: "UI_APPLY remote %@ hop=%.0fms words=%d", event.isFinal ? "FINAL" : "live", (PerfLog.now - event.emittedAt) * 1000, event.text.split(separator: " ").count))
+        let isMic = channel.kind == .microphone
+        PerfLog.shared.log(String(format: "UI_APPLY %@ %@ hop=%.0fms words=%d", isMic ? "mic" : "remote", event.isFinal ? "FINAL" : "live",
+                                  (PerfLog.now - event.emittedAt) * 1000, event.text.split(separator: " ").count))
         guard let meetingID = activeMeetingID,
               let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
 
-        if event.isFinal {
-            let activeDiarizer = self.diarizer
-            diarizationQueue.async { [weak self] in
-                let pieces = activeDiarizer.assignSpeakers(for: event)
-                let samples = activeDiarizer.profileSamples(for: pieces)
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          self.activeMeetingID == meetingID,
-                          let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-                    for piece in pieces {
-                        self.upsertSpeaker(piece.speaker, inMeetingAt: curIdx)
-                        if let res = self.appendOrMergeSegment(
-                            speakerId: piece.speaker.id,
-                            text: piece.text,
-                            startTime: piece.startTime,
-                            endTime: piece.endTime,
-                            source: source,
-                            confidence: event.confidence,
-                            inMeetingAt: curIdx
-                        ), self.activeTranslateRemote {
-                            self.enqueueSegmentTranslation(
-                                meetingID: meetingID,
-                                segmentID: res.segmentID,
-                                pieceText: piece.text,
-                                appendToExisting: res.appended,
-                                localeIdentifier: self.activeRemoteLocaleIdentifier
-                            )
-                        }
-                    }
-                    self.recognize(samples, inMeetingAt: curIdx)
-                    self.clearLiveCaption(id: "remote", through: event.utterance)
-                    self.store.save(self.meetings[curIdx])
-                }
+        if isMic {
+            // Reject the mic hearing the call / video through the Mac's speakers: if system audio was
+            // carrying voice during most of this mic speech, it's echo, not another person.
+            let echoReason = isMicEcho(event) ? "overlaps-call-audio"
+                : (event.isFinal && isEchoOfRecentRemoteSegment(text: event.text, in: meetings[idx]) ? "repeats-call-text" : nil)
+            if let echoReason {
+                clearLiveCaption(on: channel, through: event.utterance)
+                // Counts only: dropped words never reach the transcript, so they must not reach a log file.
+                PerfLog.shared.log("MIC_ECHO_DROPPED \(event.isFinal ? "FINAL" : "live") words=\(event.text.split(separator: " ").count) reason=\(echoReason)")
+                return
             }
+            if activeSource?.isMicrophoneOnly != true && micSpeakerMode == .onlyYou {
+                recordAsYou(event, on: channel, meetingID: meetingID, inMeetingAt: idx)
+                return
+            }
+        }
+
+        if event.isFinal {
+            attributeSpeakers(of: event, on: channel, meetingID: meetingID)
         } else {
-            showLiveCaption(event, source: source, inMeetingAt: idx)
+            showLiveCaption(event, on: channel, inMeetingAt: idx)
         }
     }
 
-    private func handleLocalTranscriptionEvent(_ event: LiveTranscriptionEvent) {
-        guard event.isFinal || !phase.isPaused else { return }
-        PerfLog.shared.log(String(format: "UI_APPLY mic %@ hop=%.0fms words=%d", event.isFinal ? "FINAL" : "live", (PerfLog.now - event.emittedAt) * 1000, event.text.split(separator: " ").count))
-        guard let meetingID = activeMeetingID,
-              let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-
-        // Reject the mic hearing the call / video through the Mac's speakers: if system audio was
-        // carrying voice during most of this mic speech, it's echo, not another person.
-        let echoReason = isMicEcho(event) ? "overlaps-call-audio"
-            : (event.isFinal && isEchoOfRecentRemoteSegment(text: event.text, in: meetings[idx]) ? "repeats-call-text" : nil)
-        if let echoReason {
-            clearLiveCaption(id: "local", through: event.utterance)
-            // Counts only: dropped words never reach the transcript, so they must not reach a log file.
-            PerfLog.shared.log("MIC_ECHO_DROPPED \(event.isFinal ? "FINAL" : "live") words=\(event.text.split(separator: " ").count) reason=\(echoReason)")
-            return
-        }
-
-        let shouldDiarizeMic = activeSource?.isMicrophoneOnly == true || micSpeakerMode == .recognizeMultiple
-
-        if shouldDiarizeMic {
-            if event.isFinal {
-                let activeMicDiarizer = self.micDiarizer
-                micDiarizationQueue.async { [weak self] in
-                    let pieces = activeMicDiarizer.assignSpeakers(for: event)
-                    let samples = activeMicDiarizer.profileSamples(for: pieces)
-                    Task { @MainActor [weak self] in
-                        guard let self,
-                              self.activeMeetingID == meetingID,
-                              let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-                        for piece in pieces {
-                            let speaker = self.resolveMicSpeakerLabel(piece.speaker, meeting: self.meetings[curIdx])
-                            self.upsertSpeaker(speaker, inMeetingAt: curIdx)
-                            if let res = self.appendOrMergeSegment(
-                                speakerId: speaker.id,
-                                text: piece.text,
-                                startTime: piece.startTime,
-                                endTime: piece.endTime,
-                                source: .localMicrophone,
-                                confidence: event.confidence,
-                                inMeetingAt: curIdx
-                            ), self.activeTranslateLocal {
-                                self.enqueueSegmentTranslation(
-                                    meetingID: meetingID,
-                                    segmentID: res.segmentID,
-                                    pieceText: piece.text,
-                                    appendToExisting: res.appended,
-                                    localeIdentifier: self.activeLocalLocaleIdentifier
-                                )
-                            }
-                        }
-                        self.recognize(samples, inMeetingAt: curIdx)
-                        self.clearLiveCaption(id: "local", through: event.utterance)
-                        self.store.save(self.meetings[curIdx])
+    /// Splits a finished sentence between speakers on the channel's queue, then records the pieces.
+    private func attributeSpeakers(of event: LiveTranscriptionEvent, on channel: AudioChannel, meetingID: UUID) {
+        let diarizer = channel.diarizer
+        channel.attributionQueue.async { [weak self] in
+            let pieces = diarizer.assignSpeakers(for: event)
+            let samples = diarizer.profileSamples(for: pieces)
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.activeMeetingID == meetingID,
+                      let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+                for piece in pieces {
+                    let speaker = channel.kind == .microphone
+                        ? self.resolveMicSpeakerLabel(piece.speaker, meeting: self.meetings[curIdx])
+                        : piece.speaker
+                    self.upsertSpeaker(speaker, inMeetingAt: curIdx)
+                    if let res = self.appendOrMergeSegment(
+                        speakerId: speaker.id,
+                        text: piece.text,
+                        startTime: piece.startTime,
+                        endTime: piece.endTime,
+                        source: channel.segmentSource,
+                        confidence: event.confidence,
+                        inMeetingAt: curIdx
+                    ), channel.translatesToEnglish {
+                        self.enqueueSegmentTranslation(
+                            meetingID: meetingID,
+                            segmentID: res.segmentID,
+                            pieceText: piece.text,
+                            appendToExisting: res.appended,
+                            localeIdentifier: channel.localeIdentifier
+                        )
                     }
                 }
-            } else {
-                showLiveCaption(event, source: .localMicrophone, inMeetingAt: idx)
+                self.recognize(samples, inMeetingAt: curIdx)
+                self.clearLiveCaption(on: channel, through: event.utterance)
+                self.store.save(self.meetings[curIdx])
             }
+        }
+    }
+
+    /// "Mic = Only You": every microphone line is yours, without asking the speaker model.
+    private func recordAsYou(_ event: LiveTranscriptionEvent, on channel: AudioChannel, meetingID: UUID, inMeetingAt idx: Int) {
+        let you = channel.fixedSpeaker ?? SpeakerProfile(label: "You", colorHex: SpeakerProfile.localUserColorHex, isLocalUser: true)
+        channel.fixedSpeaker = you
+        upsertSpeaker(you, inMeetingAt: idx)
+        guard event.isFinal else {
+            showLiveCaption(event, on: channel, inMeetingAt: idx, fixedSpeaker: you)
             return
         }
-
-        // Single-speaker headset mode ("Mic = Only You")
-        let youProfile: SpeakerProfile
-        if let existing = localSpeakerProfile {
-            youProfile = existing
-        } else {
-            let created = SpeakerProfile(
-                label: "You",
-                colorHex: SpeakerProfile.localUserColorHex,
-                isLocalUser: true
+        if let res = appendOrMergeSegment(
+            speakerId: you.id,
+            text: event.text,
+            startTime: event.startTime,
+            endTime: event.endTime,
+            source: channel.segmentSource,
+            confidence: event.confidence,
+            inMeetingAt: idx
+        ), channel.translatesToEnglish {
+            enqueueSegmentTranslation(
+                meetingID: meetingID,
+                segmentID: res.segmentID,
+                pieceText: event.text,
+                appendToExisting: res.appended,
+                localeIdentifier: channel.localeIdentifier
             )
-            localSpeakerProfile = created
-            youProfile = created
         }
-
-        upsertSpeaker(youProfile, inMeetingAt: idx)
-
-        if event.isFinal {
-            if let res = appendOrMergeSegment(
-                speakerId: youProfile.id,
-                text: event.text,
-                startTime: event.startTime,
-                endTime: event.endTime,
-                source: .localMicrophone,
-                confidence: event.confidence,
-                inMeetingAt: idx
-            ), activeTranslateLocal {
-                enqueueSegmentTranslation(
-                    meetingID: meetingID,
-                    segmentID: res.segmentID,
-                    pieceText: event.text,
-                    appendToExisting: res.appended,
-                    localeIdentifier: activeLocalLocaleIdentifier
-                )
-            }
-            if let spIdx = meetings[idx].speakers.firstIndex(where: { $0.id == youProfile.id }) {
-                meetings[idx].speakers[spIdx].segmentCount += 1
-                meetings[idx].speakers[spIdx].totalSpeakingSeconds += max(0.3, event.endTime - event.startTime)
-            }
-            clearLiveCaption(id: "local", through: event.utterance)
-            store.save(meetings[idx])
-        } else {
-            showLiveCaption(event, source: .localMicrophone, inMeetingAt: idx, fixedSpeaker: youProfile)
+        if let spIdx = meetings[idx].speakers.firstIndex(where: { $0.id == you.id }) {
+            meetings[idx].speakers[spIdx].segmentCount += 1
+            meetings[idx].speakers[spIdx].totalSpeakingSeconds += max(0.3, event.endTime - event.startTime)
         }
+        clearLiveCaption(on: channel, through: event.utterance)
+        store.save(meetings[idx])
     }
 
-    private func clearLiveCaption(id: String, through utterance: Int) {
-        if liveCaptions.remove(id: id, through: utterance) { cancelVolatileTranslation(id: id) }
+    private func clearLiveCaption(on channel: AudioChannel, through utterance: Int) {
+        if liveCaptions.remove(id: channel.captionID, through: utterance) { cancelVolatileTranslation(id: channel.captionID) }
     }
 
     /// Publish words before waiting for speaker activity. Each sentence starts in its own
     /// provisional row until its own audio identifies a speaker, so a new person's first
     /// words never land in the previous speaker's line, even on the same channel.
-    private func showLiveCaption(_ event: LiveTranscriptionEvent, source: AudioChannelSource,
+    private func showLiveCaption(_ event: LiveTranscriptionEvent, on channel: AudioChannel,
                                  inMeetingAt idx: Int, fixedSpeaker: SpeakerProfile? = nil) {
-        let mic = source == .localMicrophone
-        let id = mic ? "local" : "remote"
-        let translate = mic ? activeTranslateLocal : activeTranslateRemote
+        let mic = channel.kind == .microphone
+        let id = channel.captionID
+        let translate = channel.translatesToEnglish
         let meetingID = meetings[idx].id
         let current = liveCaptions.items.first { $0.id == id }
         // Results from the two recognizers can arrive out of order around a sentence end.
@@ -1200,7 +1131,7 @@ final class MeetingController: ObservableObject {
             id: id, speakerId: fixedSpeaker?.id ?? UUID(),
             speakerLabel: fixedSpeaker?.label ?? (mic ? "Microphone" : "Speaker"),
             colorHex: fixedSpeaker?.colorHex ?? VolatileCaption.provisionalColorHex,
-            text: event.text, startTime: event.startTime, source: source, translatesToEnglish: translate,
+            text: event.text, startTime: event.startTime, source: channel.segmentSource, translatesToEnglish: translate,
             utterance: event.utterance, isProvisional: fixedSpeaker == nil
         )
         caption.text = event.text
@@ -1208,21 +1139,18 @@ final class MeetingController: ObservableObject {
         if let speaker = meetings[idx].speaker(for: caption.speakerId) { caption.speakerLabel = speaker.label }
         liveCaptions.upsert(caption)
         if translate {
-            scheduleVolatileTranslation(captionID: id, text: event.text,
-                                        localeIdentifier: mic ? activeLocalLocaleIdentifier : activeRemoteLocaleIdentifier,
+            scheduleVolatileTranslation(captionID: id, text: event.text, localeIdentifier: channel.localeIdentifier,
                                         hasExistingTranslation: caption.translatedText != nil)
         }
         guard fixedSpeaker == nil else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
-        let lastPrediction = mic ? lastMicSpeakerPredictAt : lastRemoteSpeakerPredictAt
-        let model = mic ? micDiarizer : diarizer
-        guard previous == nil || now - lastPrediction >= (model.usesSpeakerActivityModel ? 0.4 : 0.9) else { return }
-        if mic { lastMicSpeakerPredictAt = now } else { lastRemoteSpeakerPredictAt = now }
-        let queue = mic ? micDiarizationQueue : diarizationQueue
+        let model = channel.diarizer
+        guard previous == nil || now - channel.lastSpeakerPredictAt >= (model.usesSpeakerActivityModel ? 0.4 : 0.9) else { return }
+        channel.lastSpeakerPredictAt = now
         let utterance = event.utterance
         let start = caption.startTime, end = event.endTime
-        queue.async { [weak self] in
+        channel.attributionQueue.async { [weak self] in
             guard let raw = model.predictLiveSpeaker(startTime: start, endTime: end) else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.activeMeetingID == meetingID,
@@ -1250,15 +1178,17 @@ final class MeetingController: ObservableObject {
         _ = await (activityModel, embedder)
     }
 
-    /// Whether call audio was carrying voice while the mic heard this speech. It doesn't matter if the
+    /// Whether call audio was carrying voice while the mic heard this speech. Both inputs stamp
+    /// their audio with its capture time, so this compares the same moments. It doesn't matter if the
     /// call tap is open right now: Pause and Stop close it first, then flush the mic's last sentence.
     private func isMicEcho(_ event: LiveTranscriptionEvent) -> Bool {
-        guard activeSource?.isMicrophoneOnly == false, let mic = localTranscriber,
+        guard activeSource?.isMicrophoneOnly == false, let mic = micChannel.transcriber,
+              let callVoice = callChannel.voiceActivity,
               let end = mic.uptime(forAudioTime: event.endTime),
               let start = mic.uptime(forAudioTime: event.isFinal ? event.startTime : max(event.startTime, event.endTime - 1.5))
         else { return false }
-        // Small margin for acoustic + buffering delay between the speaker output and the mic
-        return remoteVoiceActivity.activeFraction(from: start - 0.15, to: end) >= 0.4
+        // Small margin: the tap hears call audio before the speakers play it and the mic picks it up.
+        return callVoice.activeFraction(from: start - 0.15, to: end) >= 0.4
     }
 
     /// Use distinct mic labels from the first word of a call, even if the mic speaks first.
@@ -1472,7 +1402,7 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Speaker Profiles
 
-    func isFixedMicSpeaker(_ id: UUID) -> Bool { localSpeakerProfile?.id == id }
+    func isFixedMicSpeaker(_ id: UUID) -> Bool { micChannel.fixedSpeaker?.id == id }
 
     /// While recording, a speaker can be named before enough clear speech has been heard.
     func canRememberLater(meetingID: UUID, speakerID: UUID) -> Bool {
@@ -1598,8 +1528,9 @@ final class MeetingController: ObservableObject {
         }
 
         if activeMeetingID == meetingID {
-            diarizer.renameSpeaker(id: speakerID, newLabel: cleaned)
-            micDiarizer.renameSpeaker(id: speakerID, newLabel: cleaned)
+            for channel in [callChannel, micChannel] {
+                channel.diarizer.renameSpeaker(id: speakerID, newLabel: cleaned)
+            }
             for c in liveCaptions.items where c.speakerId == speakerID {
                 liveCaptions.update(id: c.id) { $0.speakerLabel = cleaned }
             }
@@ -1768,27 +1699,24 @@ final class MeetingController: ObservableObject {
         meters.stop()
         stopLiveInputs()
         fileStreamer.stop()
+        let channels = [callChannel, micChannel]
         // Let the speaker model commit the last second of audio before the final sentences arrive
-        diarizer.finishInput()
-        micDiarizer.finishInput()
+        for channel in channels { channel.diarizer.finishInput() }
 
-        if let r = remoteTranscriber {
-            await r.stopAndFinalize()
-            remoteTranscriber = nil
+        // The call first, then the microphone, whose last sentences are checked against the call.
+        for channel in channels {
+            if let transcriber = channel.transcriber {
+                await transcriber.stopAndFinalize()
+                channel.transcriber = nil
+            }
         }
-        if let l = localTranscriber {
-            await l.stopAndFinalize()
-            localTranscriber = nil
-        }
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            diarizationQueue.async { cont.resume() }
-        }
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            micDiarizationQueue.async { cont.resume() }
+        for channel in channels {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                channel.attributionQueue.async { cont.resume() }
+            }
         }
         await Task.yield()
-        diarizer.discardAudio()
-        micDiarizer.discardAudio()
+        for channel in channels { channel.diarizer.discardAudio() }
     }
 
     private static func shortTimestamp() -> String {

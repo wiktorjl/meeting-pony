@@ -371,7 +371,9 @@ final class LiveTranscriber: @unchecked Sendable {
 
     /// Accepts 16 kHz Float32 mono buffers, batches into 40 ms chunks,
     /// and converts directly to SpeechAnalyzer's native 16 kHz Int16 format.
-    func appendBuffer(_ buffer: AVAudioPCMBuffer) {
+    /// - Parameter hostTime: When the buffer's first sample was captured (`systemUptime` clock).
+    ///   Without it, the buffer is taken to have just ended.
+    func appendBuffer(_ buffer: AVAudioPCMBuffer, capturedAt hostTime: TimeInterval? = nil) {
         guard let src = buffer.floatChannelData?[0] else { return }
         let count = Int(buffer.frameLength)
         guard count > 0 else { return }
@@ -382,10 +384,11 @@ final class LiveTranscriber: @unchecked Sendable {
             return
         }
         let dictContinuation = dictationContinuation
-        receivedFrames += Int64(count)
         if streamStartUptime == nil {
-            streamStartUptime = ProcessInfo.processInfo.systemUptime - Double(receivedFrames) / 16_000
+            let bufferStart = hostTime ?? ProcessInfo.processInfo.systemUptime - Double(count) / 16_000
+            streamStartUptime = bufferStart - Double(receivedFrames) / 16_000
         }
+        receivedFrames += Int64(count)
 
         pendingSamples.append(contentsOf: UnsafeBufferPointer(start: src, count: count))
 

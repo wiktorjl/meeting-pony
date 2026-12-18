@@ -55,13 +55,14 @@ struct RecordingControlTests {
     /// of a hardware tap. No user call, microphone or audio permissions are needed.
     private final class TestTap: SystemAudioTapping {
         var source: AudioCaptureSource?
-        var input: (@Sendable (AVAudioPCMBuffer, Float) -> Void)?
+        var input: (@Sendable (CapturedAudio) -> Void)?
         var failStart = false
 
-        func start(source: AudioCaptureSource, onBuffer: @escaping @Sendable (AVAudioPCMBuffer, Float) -> Void) throws {
+        func start(source: AudioCaptureSource, onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+                   onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
             if failStart { throw CoreAudioTapError.failedToStartDevice(-1) }
             self.source = source
-            input = onBuffer
+            input = onAudio
         }
 
         func stop() { input = nil }
@@ -74,7 +75,8 @@ struct RecordingControlTests {
             for _ in 0..<(seconds * 10) {
                 try file.read(into: buffer, frameCount: count)
                 let converted = try #require(resampler.convertTo16kMono(buffer))
-                input(converted.buffer, converted.level)
+                input(CapturedAudio(buffer: converted.buffer, level: converted.level,
+                                    hostTime: ProcessInfo.processInfo.systemUptime))
             }
         }
     }

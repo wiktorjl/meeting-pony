@@ -221,9 +221,9 @@ enum PipelineVerifier {
                     fileURL: demoURL,
                     playAudioOutLoud: false,
                     speedMultiplier: 0,
-                    onBuffer: { buf, _ in
-                        diarizer.appendAudio(buf)
-                        transcriber.appendBuffer(buf)
+                    onAudio: { audio in
+                        diarizer.appendAudio(audio.buffer)
+                        transcriber.appendBuffer(audio.buffer)
                     },
                     onProgress: { _, _ in },
                     onFinished: {

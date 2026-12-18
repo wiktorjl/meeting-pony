@@ -99,7 +99,7 @@ final class AudioFileStreamer {
         playAudioOutLoud: Bool,
         speedMultiplier: Double = 1.0,
         readAhead: ReadAheadLimit? = nil,
-        onBuffer: @escaping @Sendable (AVAudioPCMBuffer, Float) -> Void,
+        onAudio: @escaping @Sendable (CapturedAudio) -> Void,
         onProgress: @escaping @Sendable (TimeInterval, TimeInterval) -> Void,
         onFinished: @escaping @Sendable () -> Void
     ) throws {
@@ -151,7 +151,9 @@ final class AudioFileStreamer {
 
                 let chunkDuration = Double(readBuf.frameLength) / sourceFormat.sampleRate
                 if let converted = resampler.convertTo16kMono(readBuf) {
-                    onBuffer(converted.buffer, converted.level)
+                    // A file has no capture time; stamp the chunk as if it had just been heard.
+                    onAudio(CapturedAudio(buffer: converted.buffer, level: converted.level,
+                                          hostTime: ProcessInfo.processInfo.systemUptime - chunkDuration))
                 }
 
                 elapsedSeconds += chunkDuration

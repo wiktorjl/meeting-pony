@@ -39,7 +39,7 @@ struct FileStreamingTests {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             do {
                 try streamer.start(fileURL: url, playAudioOutLoud: false, speedMultiplier: speed, readAhead: readAhead,
-                                   onBuffer: { buffer, _ in onFed(measure.add(Double(buffer.frameLength) / 16_000)) },
+                                   onAudio: { audio in onFed(measure.add(Double(audio.buffer.frameLength) / 16_000)) },
                                    onProgress: { _, _ in }, onFinished: { continuation.resume() })
             } catch {
                 continuation.resume(throwing: error)

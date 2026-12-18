@@ -25,7 +25,8 @@ struct CaptureScopeTests {
 
     private final class RecordingTap: SystemAudioTapping {
         var started: [AudioCaptureSource] = []
-        func start(source: AudioCaptureSource, onBuffer: @escaping @Sendable (AVAudioPCMBuffer, Float) -> Void) throws {
+        func start(source: AudioCaptureSource, onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+                   onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
             started.append(source)
         }
         func stop() {}
