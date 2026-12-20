@@ -51,6 +51,7 @@ jobs:
           ./scripts/package.sh
 
       - name: Upload workflow artifacts
+        id: upload-dmg
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MeetingPony-macos-arm64
@@ -60,6 +61,13 @@ jobs:
             dist/*.sha256
           retention-days: 30
           if-no-files-found: error
+
+      - name: Link installer in the run summary
+        env:
+          ARTIFACT_URL: ${{ steps.upload-dmg.outputs.artifact-url }}
+        run: |
+          printf '### Meeting Pony for Apple Silicon\n\n[Download the installer artifact](%s) and extract it to open the `.dmg`.\n' \
+            "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Sign, notarize & publish release

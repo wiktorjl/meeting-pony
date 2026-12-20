@@ -111,7 +111,7 @@ struct PlaybackPhrase {
         var rawOwners: [(lo: Int, hi: Int)] = []
         for (idx, phrase) in nearby.enumerated() {
             rawReference += phrase.words
-            rawOwners += repeatElement((idx, idx), count: phrase.words.count)
+            rawOwners += repeatElement((lo: idx, hi: idx), count: phrase.words.count)
         }
 
         // Normalize compound-word splits symmetrically ("Chat GPT" <-> "ChatGPT").
