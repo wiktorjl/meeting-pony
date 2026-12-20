@@ -323,7 +323,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var sourceName: String
     var speakers: [SpeakerProfile]
     var segments: [TranscriptSegment]
+    /// Older, manually generated digests are kept separately from the automatic overview.
     var summary: MeetingSummary?
+    var topicSummary: RecordingSummary?
     var liveNotes: MeetingNotes?
     var microphoneEchoes: MicrophoneEchoes?
     var qaHistory: [MeetingQAEntry]
@@ -367,7 +369,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory, tags
-        case languageIdentifier, translationTargetLanguage, editedAt, liveNotes, microphoneEchoes
+        case languageIdentifier, translationTargetLanguage, editedAt, liveNotes, topicSummary, microphoneEchoes
     }
 
     init(from decoder: Decoder) throws {
@@ -384,6 +386,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         microphoneEchoes = try c.decodeIfPresent(MicrophoneEchoes.self, forKey: .microphoneEchoes)
         if let notes = try? c.decode(MeetingNotes.self, forKey: .liveNotes), notes.isValid(for: segments) {
             liveNotes = notes
+        }
+        if let saved = try? c.decode(RecordingSummary.self, forKey: .topicSummary), saved.isValid(for: segments) {
+            topicSummary = saved
         }
         qaHistory = try c.decodeIfPresent([MeetingQAEntry].self, forKey: .qaHistory) ?? []
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
@@ -462,8 +467,12 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         }
         lines.append("")
 
+        let hasTopicSummary = topicSummary.map { !$0.topics.isEmpty } ?? false
+        if hasTopicSummary, let topicSummary {
+            lines += ["## Summary", "", safe(topicSummary.report(in: self).text), ""]
+        }
         if let summary, !summary.text.isEmpty {
-            lines.append("## Summary")
+            lines.append(hasTopicSummary ? "## Previously saved summary" : "## Summary")
             lines.append("")
             if summaryPredatesEdits {
                 lines.append("> Generated before the transcript was last edited, so it may include wording that was since corrected.")
@@ -473,9 +482,6 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
             lines.append("")
         }
 
-        if let liveNotes, !liveNotes.items.isEmpty, summary == nil {
-            lines += ["## Meeting notes", "", safe(report(.notes).text), ""]
-        }
         lines.append("## Transcript")
         lines.append("")
         for seg in segments {

@@ -120,7 +120,9 @@ final class MeetingController: ObservableObject {
     @Published var translationPackNotice: String? = nil
     @Published private(set) var isTranslatingMeeting = false
 
-    @Published var phase: RecordingPhase = .idle
+    @Published var phase: RecordingPhase = .idle {
+        didSet { if phase != oldValue { updateSummaryClock() } }
+    }
     var isRemoteTapActive: Bool { callChannel.isCapturing }
     var isMicCaptureActive: Bool { micChannel.isCapturing }
 
@@ -141,8 +143,6 @@ final class MeetingController: ObservableObject {
 
     @Published var errorBanner: String? = nil
     @Published private(set) var recognition: SpeakerRecognition
-    /// Streaming summary state, isolated so token updates don't re-render the transcript.
-    let summaryJob = SummaryJob()
     /// Streaming live/recorded Q&A state, isolated so token updates only re-render the Q&A view.
     let qaJob = QAJob()
 
@@ -165,7 +165,7 @@ final class MeetingController: ObservableObject {
     private var volatileTranslationTasks: [String: Task<Void, Never>] = [:]
     private var hasNotifiedMissingPackThisSession = false
 
-    @Published private(set) var activeMeetingID: UUID?
+    @Published var activeMeetingID: UUID?
 
     init(store: MeetingStore = MeetingStore(), preferences: UserDefaults? = nil,
          systemTap: any SystemAudioTapping = CoreAudioProcessTap(),
@@ -205,7 +205,10 @@ final class MeetingController: ObservableObject {
         meetings = store.loadAll().map { record in
             var m = record
             m.resolveLegacySpeakers(profiles: profiles)
-            if m.hidePlaybackEchoes() != nil { m.liveNotes = nil }
+            if m.hidePlaybackEchoes() != nil {
+                m.liveNotes = nil
+                m.topicSummary = nil
+            }
             return m
         }
         selectedMeetingID = meetings.first?.id
@@ -355,6 +358,7 @@ final class MeetingController: ObservableObject {
                 meetings[mIdx].translationTargetLanguage = "en"
                 meetings[mIdx].liveNotes = nil
                 noteTasks.removeValue(forKey: meetingID)?.cancel()
+                invalidateSummary(for: mIdx, from: sIdx)
             } catch {
                 break
             }
@@ -406,6 +410,7 @@ final class MeetingController: ObservableObject {
                 continue
             }
             noteTasks.removeValue(forKey: id)?.cancel()
+            summaryTasks.removeValue(forKey: id)?.task.cancel()
             if qaJob.meetingID == id { cancelQuestion() }
             if recognition.meetingID == id { recognition.beginMeeting(nil) }
             if selectedMeetingID == id { nextIndex = kept.count }
@@ -856,6 +861,7 @@ final class MeetingController: ObservableObject {
 
     private func reviseNotes(for id: UUID, from index: Int) {
         guard let m = meetings.firstIndex(where: { $0.id == id }) else { return }
+        invalidateSummary(for: m, from: index)
         noteTasks.removeValue(forKey: id)?.cancel()
         if (meetings[m].liveNotes?.processed ?? 0) > index {
             if let checkpoint = noteCheckpoint, checkpoint.id == id, checkpoint.prefix.processed <= index {
@@ -872,11 +878,17 @@ final class MeetingController: ObservableObject {
         guard let index = meetings.firstIndex(where: { $0.id == id }) else { return }
         if rebuild {
             noteTasks.removeValue(forKey: id)?.cancel()
+            invalidateSummary(for: index, from: 0)
             meetings[index].liveNotes = nil
             if noteCheckpoint?.id == id { noteCheckpoint = nil }
         }
-        guard noteTasks[id] == nil, !meetings[index].segments.isEmpty,
-              meetings[index].liveNotes?.processed != meetings[index].segments.count else { return }
+        guard noteTasks[id] == nil, !meetings[index].segments.isEmpty else { return }
+        if meetings[index].liveNotes?.processed == meetings[index].segments.count {
+            // Saved recordings, corrections and the last lines after pause/stop
+            // don't have another recording tick to wait for.
+            if id != activeMeetingID || !phase.isRecording { refreshSummary(for: id) }
+            return
+        }
         noteTasks[id] = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             guard let snapshot = self?.meetings.first(where: { $0.id == id }) else { return }
@@ -906,34 +918,100 @@ final class MeetingController: ObservableObject {
         while let task = noteTasks[id] { await task.value }
     }
 
-    // MARK: - Summary
+    // MARK: - Automatic recording summary
 
-    func summarize(meetingID: UUID, templateName: String, systemPrompt: String) {
-        guard !summaryJob.isRunning,
-              let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+    var summaryRefreshInterval: Duration = .seconds(5)
+    var useOnDeviceSummaryModel = true
+    private var summaryClock: Task<Void, Never>?
+    private var summaryTasks: [UUID: (processed: Int, task: Task<Void, Never>)] = [:]
 
-        let started = Date()
-        summaryJob.begin(meetingID: meetingID)
-        let job = summaryJob
-        Task {
-            do {
-                let report = try await summarizer.digest(meeting: meeting, systemPrompt: systemPrompt,
-                                                         preferEnglishTranslation: englishOnlyTranscript) { partial in
-                    await MainActor.run { job.text = partial }
-                }
-                if let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
-                    var summary = MeetingSummary(text: report.text, templateName: templateName,
-                                                 systemPrompt: systemPrompt, generatedAt: started)
-                    summary.citations = report.citations
-                    summary.through = meeting.segments.map(\.endTime).max()
-                    meetings[idx].summary = summary
-                    store.save(meetings[idx])
-                }
-                job.finish(error: nil)
-            } catch {
-                job.finish(error: error.localizedDescription)
+    private func updateSummaryClock() {
+        summaryClock?.cancel()
+        summaryClock = nil
+        guard let id = activeMeetingID else { return }
+        guard phase.isRecording else {
+            if phase.isPaused { refreshSummary(for: id) }
+            return
+        }
+        // Run independently of the selected tab and of the rate of speech.
+        let interval = summaryRefreshInterval
+        summaryClock = Task { [weak self] in
+            let clock = ContinuousClock()
+            var next = clock.now
+            while !Task.isCancelled {
+                next += interval
+                do { try await clock.sleep(until: next) } catch { return }
+                guard let self, self.activeMeetingID == id, self.phase.isRecording else { return }
+                self.refreshSummary(for: id)
+                if next < clock.now - interval { next = clock.now }
             }
         }
+    }
+
+    private func invalidateSummary(for meetingIndex: Int, from index: Int) {
+        let id = meetings[meetingIndex].id
+        if let job = summaryTasks[id], job.processed > index {
+            summaryTasks.removeValue(forKey: id)?.task.cancel()
+        }
+        if (meetings[meetingIndex].topicSummary?.processed ?? 0) > index {
+            meetings[meetingIndex].topicSummary = nil
+        }
+    }
+
+    func refreshSummary(for id: UUID) {
+        guard let snapshot = meetings.first(where: { $0.id == id }), !snapshot.segments.isEmpty,
+              snapshot.topicSummary?.processed != snapshot.segments.count,
+              summaryTasks[id]?.processed != snapshot.segments.count else { return }
+        summaryTasks[id]?.task.cancel()
+        let useModel = useOnDeviceSummaryModel
+        let fallbackDelay: Duration = summaryRefreshInterval > .seconds(1)
+            ? summaryRefreshInterval - .seconds(1)
+            : .milliseconds(250)
+        let task = Task { [weak self] in
+            let worker = Task.detached(priority: .utility) {
+                let notes = MeetingNotes.updating(snapshot.liveNotes, from: snapshot, english: snapshot.notesUseEnglish)
+                return SummaryInput(meeting: snapshot, notes: notes)
+            }
+            let input = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self else { return }
+            let canRefine = useModel && input.evidence.count >= 2 && MeetingSummarizer.unavailableReason == nil
+            let hasDisplayedSummary = snapshot.topicSummary.map { !$0.topics.isEmpty } ?? false
+            if !hasDisplayedSummary || !canRefine {
+                self.publishSummary(input.local, for: id)
+            }
+            if canRefine {
+                let fallback: Task<Void, Never>? = hasDisplayedSummary ? Task { [weak self] in
+                    do { try await Task.sleep(for: fallbackDelay) } catch { return }
+                    guard !Task.isCancelled, let self else { return }
+                    self.publishSummary(input.local, for: id)
+                } : nil
+                defer { fallback?.cancel() }
+                let refined = try? await input.organizedOnDevice()
+                fallback?.cancel()
+                guard !Task.isCancelled else { return }
+                if let refined {
+                    self.publishSummary(refined, for: id)
+                } else if hasDisplayedSummary {
+                    self.publishSummary(input.local, for: id)
+                }
+            }
+            if !Task.isCancelled { self.summaryTasks[id] = nil }
+        }
+        summaryTasks[id] = (snapshot.segments.count, task)
+    }
+
+    func drainSummary(for id: UUID) async {
+        refreshSummary(for: id)
+        while let job = summaryTasks[id] { await job.task.value }
+    }
+
+    private func publishSummary(_ summary: RecordingSummary, for id: UUID) {
+        guard let index = meetings.firstIndex(where: { $0.id == id }),
+              meetings[index].topicSummary != summary else { return }
+        meetings[index].topicSummary = summary
+        store.save(meetings[index])
     }
 
     // MARK: - Live & Recorded Q&A
@@ -959,7 +1037,7 @@ final class MeetingController: ObservableObject {
         qaJob.begin(meetingID: meetingID, question: trimmed)
         questionTimeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(12)) } catch { return }
-            self?.cancelQuestion(message: "This question took too long. Try a shorter question or use Live Notes.")
+            self?.cancelQuestion(message: "This question took too long. Try a shorter question or open Summary.")
         }
         questionTask = Task {
             do {

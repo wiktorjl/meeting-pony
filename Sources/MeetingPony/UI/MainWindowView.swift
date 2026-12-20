@@ -4,7 +4,6 @@ import Translation
 
 enum DeckDetailTab: String, CaseIterable, Identifiable {
     case transcript
-    case notes
     case summary
     case ask
 
@@ -13,7 +12,6 @@ enum DeckDetailTab: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .transcript: return "TRANSCRIPT"
-        case .notes: return "NOTES"
         case .summary: return "SUMMARY"
         case .ask: return "ASK"
         }
@@ -218,8 +216,8 @@ struct MainWindowView: View {
                     } trailing: {
                         HStack(spacing: 6) {
                             if selectedMeeting != nil {
-                                Button(detailTab == .notes ? "TRANSCRIPT" : "NOTES") {
-                                    detailTab = detailTab == .notes ? .transcript : .notes
+                                Button(detailTab == .summary ? "TRANSCRIPT" : "SUMMARY") {
+                                    detailTab = detailTab == .summary ? .transcript : .summary
                                 }
                                 .buttonStyle(.plain)
                                 .font(AppTheme.monoLabel(9, weight: .bold))
@@ -272,8 +270,8 @@ struct MainWindowView: View {
                     alertBanners(compact: true)
 
                     if let meeting = selectedMeeting {
-                        if detailTab == .notes {
-                            notes(for: meeting)
+                        if detailTab == .summary {
+                            summary(for: meeting)
                         } else {
                             TranscriptView(
                                 controller: controller,
@@ -327,7 +325,7 @@ struct MainWindowView: View {
     }
 
     private var compactStreamTitle: String {
-        if detailTab == .notes && selectedMeeting != nil { return selectedIsLive ? "LIVE NOTES" : "NOTES" }
+        if detailTab == .summary && selectedMeeting != nil { return selectedIsLive ? "LIVE SUMMARY" : "SUMMARY" }
         if selectedIsLive { return "LIVE TRANSCRIPT" }
         if let meeting = selectedMeeting {
             return meeting.title.uppercased()
@@ -428,7 +426,6 @@ struct MainWindowView: View {
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
                 .help("Record all system audio and your microphone, even when muted in a call (⌘R)")
 
-                captureLabel
                 Spacer(minLength: 4)
                 languageMenu
             }
@@ -580,7 +577,6 @@ struct MainWindowView: View {
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
                 .help("Record all system audio and your microphone, even when muted in a call (⌘R)")
 
-                captureLabel
                 languageMenu
             }
 
@@ -590,8 +586,7 @@ struct MainWindowView: View {
             if !showVoices, let meeting = selectedMeeting {
                 HStack(spacing: 4) {
                     modeSwitchButton(.transcript, badge: nil)
-                    modeSwitchButton(.notes, badge: nil)
-                    modeSwitchButton(.summary, badge: meeting.summary != nil ? "•" : nil)
+                    modeSwitchButton(.summary, badge: nil)
                     modeSwitchButton(.ask, badge: meeting.qaHistory.isEmpty ? nil : "\(meeting.qaHistory.count)")
                 }
 
@@ -963,27 +958,18 @@ struct MainWindowView: View {
                 switch detailTab {
                 case .transcript:
                     VStack(spacing: 0) {
-                        GeometryReader { geo in
-                            HStack(spacing: 0) {
-                                TranscriptView(
-                                    controller: controller,
-                                    meeting: meeting,
-                                    isLive: selectedIsLive,
-                                    isCompact: false,
-                                    targetSegmentID: $transcriptTarget,
-                                    onBrowseSpeaker: browseSpeaker,
-                                    searchQuery: searchText,
-                                    activeTagFilter: selectedTag,
-                                    onSelectTag: toggleTagFilter,
-                                    onToast: { icon, text in showToast(icon: icon, text: text) }
-                                )
-                                if selectedIsLive && geo.size.width >= 710 {
-                                    Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                                    notes(for: meeting)
-                                        .frame(width: min(340, geo.size.width * 0.39))
-                                }
-                            }
-                        }
+                        TranscriptView(
+                            controller: controller,
+                            meeting: meeting,
+                            isLive: selectedIsLive,
+                            isCompact: false,
+                            targetSegmentID: $transcriptTarget,
+                            onBrowseSpeaker: browseSpeaker,
+                            searchQuery: searchText,
+                            activeTagFilter: selectedTag,
+                            onSelectTag: toggleTagFilter,
+                            onToast: { icon, text in showToast(icon: icon, text: text) }
+                        )
 
                         // Slim docked quick-ask bar at bottom of transcript (submitting opens Ask tab)
                         ExpandedQuickAskDock(
@@ -995,17 +981,16 @@ struct MainWindowView: View {
                             }
                         )
                     }
-                case .notes:
-                    notes(for: meeting)
-                case .summary, .ask:
-                    SummaryPanelView(
+                case .summary:
+                    summary(for: meeting)
+                case .ask:
+                    LiveMeetingQAView(
                         controller: controller,
-                        job: controller.summaryJob,
                         qaJob: controller.qaJob,
                         onJump: { openTurn(meetingID: meeting.id, segmentID: $0) },
                         meeting: meeting,
-                        isLive: selectedIsLive,
-                        mode: detailTab,
+                        isLive: selectedIsLive && !controller.phase.isPaused,
+                        unavailableReason: MeetingSummarizer.unavailableReason,
                         onToast: { icon, text in showToast(icon: icon, text: text) }
                     )
                 }
@@ -1022,30 +1007,18 @@ struct MainWindowView: View {
         .background(AppTheme.surfacePrimary)
     }
 
-    private func notes(for meeting: MeetingRecord) -> some View {
-        LiveNotesView(controller: controller, meeting: meeting, isLive: selectedIsLive) { segmentID in
-            openTurn(meetingID: meeting.id, segmentID: segmentID)
-        }
+    private func summary(for meeting: MeetingRecord) -> some View {
+        LiveSummaryView(
+            controller: controller,
+            meeting: meeting,
+            isLive: selectedIsLive,
+            onJump: { openTurn(meetingID: meeting.id, segmentID: $0) },
+            onCopy: { showToast(icon: "doc.on.doc", text: "Copied summary") }
+        )
         .id(meeting.id)
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .frame(maxWidth: 740)
-        .frame(maxWidth: .infinity)
-        .background(AppTheme.surfaceRail)
     }
 
     // MARK: - Shared Hardware Menus & Buttons
-
-    private var captureLabel: some View {
-        Text("SYSTEM + MIC")
-            .font(AppTheme.monoLabel(9.5, weight: .bold))
-            .foregroundStyle(AppTheme.inkSecondary)
-            .padding(.horizontal, 8)
-            .frame(height: 25)
-            .recessedWell(cornerRadius: 4)
-            .accessibilityLabel(controller.captureScopeDescription)
-            .help("Records all system sounds and your microphone, even when muted in a call.")
-    }
 
     private func compactLanguageCode(_ lang: SupportedSpeechLanguage) -> String {
         let base = Locale(identifier: lang.id).language.languageCode?.identifier.uppercased()
