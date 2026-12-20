@@ -123,6 +123,8 @@ Every build, ad-hoc included, is signed with the hardened runtime by `scripts/si
 
 ### Releases
 
+Every branch push builds an Apple Silicon DMG. Open [Build macOS DMG](https://github.com/wiktorjl/meeting-pony/actions/workflows/build-dmg.yml), select a successful run, and download **MeetingPony-macos-arm64**. Extract the artifact, open the `.dmg`, and drag **Meeting Pony** into **Applications**.
+
 Every push to `main` updates the rolling **Latest Build** pre-release, and a `v*` tag publishes a versioned release. The build job has read-only repository access. A separate publish job verifies the build, then signs and publishes it. To ship Developer ID-signed, notarized releases, add these repository secrets:
 
 | Secret | Value |
