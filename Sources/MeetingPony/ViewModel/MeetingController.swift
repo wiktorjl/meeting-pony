@@ -334,7 +334,9 @@ final class MeetingController: ObservableObject {
             return
         }
 
-        let targets: [(UUID, String)] = meetings[idx].segments.compactMap { seg in
+        // The archive can change while checking translation availability.
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        let targets: [(UUID, String)] = meeting.segments.compactMap { seg in
             seg.hasTranslation ? nil : (seg.id, seg.text)
         }
         guard !targets.isEmpty else { return }
@@ -379,38 +381,63 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Navigation
 
-    /// Removes the meeting from disk first. If that fails it stays listed and saved, and the
-    /// error is shown, rather than reporting a deletion that would be undone at the next launch.
     @discardableResult
     func deleteMeeting(id: UUID) -> MeetingRecord? {
-        guard activeMeetingID != id,
-              let idx = meetings.firstIndex(where: { $0.id == id }) else { return nil }
-        do {
-            try store.delete(id: id)
-        } catch {
-            errorBanner = "Couldn’t delete “\(meetings[idx].title)”. It’s still saved on this Mac. \(error.localizedDescription)"
-            return nil
-        }
-        noteTasks.removeValue(forKey: id)?.cancel()
-        if qaJob.meetingID == id { cancelQuestion() }
-        let removed = meetings.remove(at: idx)
-        if recognition.meetingID == id { recognition.beginMeeting(nil) }
-        if selectedMeetingID == id {
-            if idx < meetings.count {
-                selectedMeetingID = meetings[idx].id
-            } else {
-                selectedMeetingID = meetings.last?.id
+        deleteMeetings(ids: [id]).first
+    }
+
+    /// Publish one archive update and return only successful deletions for Undo.
+    func deleteMeetings(ids: Set<UUID>) -> [MeetingRecord] {
+        var kept: [MeetingRecord] = []
+        var removed: [MeetingRecord] = []
+        var failures: [(title: String, error: Error)] = []
+        var nextIndex: Int?
+        for meeting in meetings {
+            let id = meeting.id
+            guard id != activeMeetingID, ids.contains(id) else {
+                kept.append(meeting)
+                continue
             }
+            do {
+                try store.delete(id: id)
+            } catch {
+                failures.append((meeting.title, error))
+                kept.append(meeting)
+                continue
+            }
+            noteTasks.removeValue(forKey: id)?.cancel()
+            if qaJob.meetingID == id { cancelQuestion() }
+            if recognition.meetingID == id { recognition.beginMeeting(nil) }
+            if selectedMeetingID == id { nextIndex = kept.count }
+            removed.append(meeting)
+        }
+        if let first = failures.first {
+            let subject = failures.count == 1 ? "“\(first.title)”" : "\(failures.count) transcripts"
+            errorBanner = "Couldn’t delete \(subject). \(first.error.localizedDescription)"
+        }
+        guard !removed.isEmpty else { return [] }
+        meetings = kept
+        if let nextIndex {
+            selectedMeetingID = nextIndex < kept.count ? kept[nextIndex].id : kept.last?.id
         }
         return removed
     }
 
     func restoreMeeting(_ meeting: MeetingRecord) {
-        guard !meetings.contains(where: { $0.id == meeting.id }) else { return }
-        meetings.append(meeting)
-        meetings.sort { $0.createdAt > $1.createdAt }
-        selectedMeetingID = meeting.id
-        store.save(meeting)
+        restoreMeetings([meeting], selecting: meeting.id)
+    }
+
+    func restoreMeetings(_ records: [MeetingRecord], selecting selection: UUID?) {
+        var existing = Set(meetings.map(\.id))
+        let restored = records.filter { existing.insert($0.id).inserted }
+        guard !restored.isEmpty else { return }
+        meetings = (meetings + restored).sorted { $0.createdAt > $1.createdAt }
+        if let selection, restored.contains(where: { $0.id == selection }) {
+            selectedMeetingID = selection
+        } else if selectedMeetingID == nil {
+            selectedMeetingID = meetings.first?.id
+        }
+        restored.forEach(store.save)
     }
 
     /// All distinct tags currently used across recordings (sorted alphabetically, case-insensitive).

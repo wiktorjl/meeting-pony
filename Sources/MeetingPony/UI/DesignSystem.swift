@@ -735,51 +735,41 @@ struct DeckWindowAccessor: NSViewRepresentable {
 // MARK: - Chronological Sidebar Grouping
 
 struct MeetingDateSection: Identifiable {
-    let id: String
+    enum Period: String, CaseIterable {
+        case active = "Live Now"
+        case today = "Today"
+        case yesterday = "Yesterday"
+        case pastWeek = "Past Week"
+        case pastMonth = "Past Month"
+        case older = "Older"
+    }
+
+    let id: Period
     let title: String
     let meetings: [MeetingRecord]
 
-    static func group(_ meetings: [MeetingRecord], activeID: UUID?, paused: Bool = false) -> [MeetingDateSection] {
-        let calendar = Calendar.current
-        let now = Date()
+    static func group(_ meetings: [MeetingRecord], activeID: UUID?, paused: Bool = false,
+                      now: Date = .now, calendar: Calendar = .current) -> [MeetingDateSection] {
+        // Compare whole local days so a recording never moves sections partway through a day.
+        let today = calendar.startOfDay(for: now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        let weekAgo = calendar.date(byAdding: .day, value: -7, to: today) ?? yesterday
+        let monthAgo = calendar.date(byAdding: .day, value: -30, to: today) ?? weekAgo
 
-        var buckets: [(id: String, title: String, items: [MeetingRecord])] = []
-        var indexByID: [String: Int] = [:]
-
-        for meeting in meetings {
-            let key: String
-            let title: String
-
-            if meeting.id == activeID {
-                key = "0-live"
-                title = paused ? "PAUSED" : "LIVE NOW"
-            } else if calendar.isDateInToday(meeting.createdAt) {
-                key = "1-today"
-                title = "TODAY"
-            } else if calendar.isDateInYesterday(meeting.createdAt) {
-                key = "2-yesterday"
-                title = "YESTERDAY"
-            } else if let weekAgo = calendar.date(byAdding: .day, value: -7, to: now),
-                      meeting.createdAt >= weekAgo {
-                key = "3-week"
-                title = "LAST 7 DAYS"
-            } else {
-                let comps = calendar.dateComponents([.year, .month], from: meeting.createdAt)
-                let y = comps.year ?? 0
-                let m = comps.month ?? 0
-                key = String(format: "4-%04d-%02d", 9999 - y, 99 - m)
-                title = meeting.createdAt.formatted(.dateTime.month(.wide).year()).uppercased()
-            }
-
-            if let idx = indexByID[key] {
-                buckets[idx].items.append(meeting)
-            } else {
-                indexByID[key] = buckets.count
-                buckets.append((id: key, title: title, items: [meeting]))
-            }
+        let buckets = Dictionary(grouping: meetings) { meeting -> Period in
+            if meeting.id == activeID { return .active }
+            if meeting.createdAt >= today { return .today }
+            if meeting.createdAt >= yesterday { return .yesterday }
+            if meeting.createdAt >= weekAgo { return .pastWeek }
+            if meeting.createdAt >= monthAgo { return .pastMonth }
+            return .older
         }
 
-        return buckets.map { MeetingDateSection(id: $0.id, title: $0.title, meetings: $0.items) }
+        return Period.allCases.compactMap { period in
+            guard let items = buckets[period] else { return nil }
+            let title = period == .active && paused ? "Paused" : period.rawValue
+            return MeetingDateSection(id: period, title: title, meetings: items)
+        }
     }
 }
 
