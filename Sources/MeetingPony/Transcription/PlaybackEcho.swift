@@ -6,10 +6,12 @@ struct PlaybackPhrase {
     let start: Double
     let end: Double
     let words: [String]
+    let speakerId: UUID?
 
-    init(_ text: String, from start: Double, to end: Double) {
+    init(_ text: String, from start: Double, to end: Double, speakerId: UUID? = nil) {
         self.start = start
         self.end = end
+        self.speakerId = speakerId
         var tokens: [String] = []
         var token = ""
         for character in text.lowercased() where character != "'" && character != "’" {
@@ -29,8 +31,10 @@ struct PlaybackPhrase {
     }
 
     init(_ segment: TranscriptSegment) {
-        self.init(segment.text, from: segment.startTime, to: segment.endTime)
+        self.init(segment.text, from: segment.startTime, to: segment.endTime, speakerId: segment.speakerId)
     }
+
+    static let timingSlack: Double = 0.25
 
     private static let negatives: Set<String> = [
         "not", "no", "never", "neither", "cannot", "disagree", "isnt", "dont", "arent", "wont",
@@ -39,74 +43,208 @@ struct PlaybackPhrase {
     private static let protected: Set<String> = negatives.union([
         "yes", "today", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
     ])
+    private static let backchannels: Set<String> = [
+        "yes", "yeah", "yep", "yup", "no", "nope", "nah", "right", "ok", "okay", "sure", "true",
+        "agreed", "agree", "exactly", "correct", "thanks", "thank", "hello", "hi", "hey", "bye",
+        "goodbye", "wait", "sorry", "really", "good", "nice", "great", "cool", "fine", "gotcha",
+        "done", "uh", "um", "hmm", "mm", "mmhmm", "uhhuh"
+    ]
+
+    static func isBackchannel(_ word: String) -> Bool {
+        backchannels.contains(word)
+    }
 
     enum Match { case none, needsContext, strong }
+
+    /// Merge adjacent words whose concatenation appears as a single word in `target`
+    /// (e.g. "Chat GPT" vs "ChatGPT"), keeping the parallel phrase-index spans aligned.
+    private static func fuseCompounds(_ tokens: [String], owners: [(lo: Int, hi: Int)],
+                                      matching target: Set<String>) -> ([String], [(lo: Int, hi: Int)]) {
+        var outWords: [String] = []
+        var outOwners: [(lo: Int, hi: Int)] = []
+        outWords.reserveCapacity(tokens.count)
+        outOwners.reserveCapacity(owners.count)
+        var i = 0
+        while i < tokens.count {
+            if i + 1 < tokens.count {
+                let combined = tokens[i] + tokens[i + 1]
+                if target.contains(combined) {
+                    outWords.append(combined)
+                    if !owners.isEmpty { outOwners.append((owners[i].lo, owners[i + 1].hi)) }
+                    i += 2
+                    continue
+                }
+            }
+            outWords.append(tokens[i])
+            if !owners.isEmpty { outOwners.append(owners[i]) }
+            i += 1
+        }
+        return (outWords, outOwners)
+    }
+
+    private static func coveredDuration(of start: Double, to end: Double, by phrases: ArraySlice<PlaybackPhrase>, slack: Double) -> Double {
+        var coverage = 0.0
+        var coveredThrough = start
+        for phrase in phrases {
+            let lo = phrase.start - slack
+            let hi = phrase.end + slack
+            guard hi > coveredThrough else { continue }
+            let until = min(hi, end)
+            coverage += max(0, until - max(lo, coveredThrough))
+            coveredThrough = max(coveredThrough, until)
+        }
+        return coverage
+    }
 
     /// Align a mic phrase to a substring of the concurrently playing words.
     /// No bag-of-words or speaker-name matching. A standalone "yes" needs
     /// independent evidence, and a distinct mic clause must survive.
     func match(in playback: [PlaybackPhrase], preview: Bool = false) -> Match {
         guard !words.isEmpty, end > start else { return .none }
-        let nearby = playback.filter { $0.end > start && $0.start < end && !$0.words.isEmpty }
+        let slack = Self.timingSlack
+        let nearby = playback
+            .filter { $0.end > start - slack && $0.start < end + slack && !$0.words.isEmpty }
+            .sorted { $0.start < $1.start }
         guard !nearby.isEmpty else { return .none }
-        var coverage = 0.0
-        var coveredThrough = start
-        var reference: [String] = []
-        for phrase in nearby {
-            let until = min(phrase.end, end)
-            coverage += max(0, until - max(phrase.start, coveredThrough))
-            coveredThrough = max(coveredThrough, until)
-            reference += phrase.words
+
+        var rawReference: [String] = []
+        var rawOwners: [(lo: Int, hi: Int)] = []
+        for (idx, phrase) in nearby.enumerated() {
+            rawReference += phrase.words
+            rawOwners += repeatElement((idx, idx), count: phrase.words.count)
         }
-        guard coverage >= (end - start) * (preview ? 0.38 : 0.60) else { return .none }
+
+        // Normalize compound-word splits symmetrically ("Chat GPT" <-> "ChatGPT").
+        let (localWords, _) = Self.fuseCompounds(words, owners: [], matching: Set(rawReference))
+        let (reference, owners) = Self.fuseCompounds(rawReference, owners: rawOwners, matching: Set(localWords))
 
         // A preview may be a few words ahead on either input. Only the
         // provisional display may use a partial match.
-        if preview, words.count >= 3, reference.count >= 3 {
-            let tail = min(5, min(words.count, reference.count))
-            if words.suffix(tail).elementsEqual(reference.suffix(tail)) { return .strong }
+        if preview, localWords.count >= 3, reference.count >= 3 {
+            let coverage = Self.coveredDuration(of: start, to: end, by: nearby[...], slack: slack)
+            if coverage >= (end - start) * 0.38 {
+                let tail = min(5, min(localWords.count, reference.count))
+                if localWords.suffix(tail).elementsEqual(reference.suffix(tail)) { return .strong }
+            }
         }
 
         // Edit distance to the best contiguous portion of the reference. Free
         // prefixes and suffixes let one long sentence match several short ones.
-        guard words.count <= 160, reference.count <= 480 else { return .none }
+        guard localWords.count <= 160, reference.count <= 480 else { return .none }
         var prev = Array(repeating: 0, count: reference.count + 1)
+        var prevOrigin = Array(0...reference.count)
         var next = prev
-        for (i, word) in words.enumerated() {
+        var nextOrigin = prevOrigin
+        for (i, word) in localWords.enumerated() {
             next[0] = i + 1
+            nextOrigin[0] = 0
             for j in reference.indices {
-                next[j + 1] = word == reference[j] ? prev[j] : min(prev[j], prev[j + 1], next[j]) + 1
+                if word == reference[j] {
+                    next[j + 1] = prev[j]
+                    nextOrigin[j + 1] = prevOrigin[j]
+                } else {
+                    let sub = prev[j]
+                    let del = prev[j + 1]
+                    let ins = next[j]
+                    if sub <= del && sub <= ins {
+                        next[j + 1] = sub + 1
+                        nextOrigin[j + 1] = prevOrigin[j]
+                    } else if del <= ins {
+                        next[j + 1] = del + 1
+                        nextOrigin[j + 1] = prevOrigin[j + 1]
+                    } else {
+                        next[j + 1] = ins + 1
+                        nextOrigin[j + 1] = nextOrigin[j]
+                    }
+                }
             }
             swap(&prev, &next)
+            swap(&prevOrigin, &nextOrigin)
         }
-        let errors = prev.min() ?? words.count
+
+        // Pick the minimum-error alignment, breaking ties toward the span with
+        // the strongest time overlap and closest length to the mic phrase.
+        let errors = prev.min() ?? localWords.count
+        var bestRange: Range<Int>?
+        var bestCoverage = -1.0
+        var bestStrictCoverage = -1.0
+        var bestSpanDiff = Int.max
+        for col in 1...reference.count where prev[col] == errors {
+            let lo = prevOrigin[col]
+            guard lo < col else { continue }
+            let firstPhrase = owners[lo].lo
+            let lastPhrase = owners[col - 1].hi
+            let slice = nearby[firstPhrase...lastPhrase]
+            let cov = Self.coveredDuration(of: start, to: end, by: slice, slack: slack)
+            let strict = Self.coveredDuration(of: start, to: end, by: slice, slack: 0)
+            let spanDiff = abs((col - lo) - localWords.count)
+            if strict > bestStrictCoverage
+                || (strict == bestStrictCoverage && cov > bestCoverage)
+                || (strict == bestStrictCoverage && cov == bestCoverage && spanDiff < bestSpanDiff) {
+                bestStrictCoverage = strict
+                bestCoverage = cov
+                bestSpanDiff = spanDiff
+                bestRange = lo..<col
+            }
+        }
+        guard let matchedRange = bestRange,
+              bestCoverage >= (end - start) * (preview ? 0.38 : 0.60) else { return .none }
+        let matchedReference = Array(reference[matchedRange])
+
         if errors == 0 {
-            return words.count >= 4 || (preview && words.count >= 2) ? .strong : .needsContext
+            if localWords.count >= 4 || (preview && localWords.count >= 2) { return .strong }
+            if localWords.count == 3,
+               bestStrictCoverage >= (end - start) * 0.75,
+               !localWords.contains(where: Self.protected.contains),
+               !localWords.allSatisfy(Self.backchannels.contains) {
+                return .strong
+            }
+            return .needsContext
         }
         // Do not treat a contradiction, a new number or a changed deadline as a
         // recognition variant of playback, even with many words in common.
-        if words.count >= 4, abs(words.count - reference.count) <= 2,
-           words.contains(where: Self.negatives.contains) != reference.contains(where: Self.negatives.contains) {
+        if localWords.count >= 4, abs(localWords.count - matchedReference.count) <= 2,
+           localWords.contains(where: Self.negatives.contains) != matchedReference.contains(where: Self.negatives.contains) {
             return .none
         }
-        if words.contains(where: { word in
-            !reference.contains(word) && (Self.protected.contains(word) || word.first?.isNumber == true)
+        if localWords.contains(where: { word in
+            !matchedReference.contains(word) && (Self.protected.contains(word) || word.first?.isNumber == true)
         }) { return .none }
-        if preview && words.count >= 4 && errors * 3 <= words.count { return .strong }
+        if preview && localWords.count >= 4 && errors * 3 <= localWords.count { return .strong }
         // Very short slices can straddle two different sentence boundaries.
         // Only allow a small recognition difference with a nearby long match.
-        if errors == 1 && words.count == 3 && words.filter(reference.contains).count >= 2 {
+        if errors == 1 && (localWords.count == 3 || localWords.count == 4) &&
+           localWords.filter(matchedReference.contains).count >= localWords.count - 1 {
             return .needsContext
         }
-        if errors == 1 && words.count == 2, let last = words.last, reference.contains(last),
-           words[0].count >= 3, reference.contains(where: { words[0].difference(from: $0).count == 1 }) {
-            return .needsContext
+        if errors == 1 && localWords.count == 2 {
+            let pairMatches: (String, String) -> Bool = { exact, fuzzy in
+                matchedReference.contains(exact) && fuzzy.count >= 3 &&
+                    matchedReference.contains(where: { fuzzy.difference(from: $0).count == 1 })
+            }
+            if pairMatches(localWords[1], localWords[0]) || pairMatches(localWords[0], localWords[1]) {
+                return .needsContext
+            }
         }
-        guard words.count >= 5, errors * 10 <= words.count * 3 else { return .none }
+        guard localWords.count >= 5, errors * 10 <= localWords.count * 3 else { return .none }
         // A microphone can pick up the call and then an independent local
         // comment. Do not drop a new ending just because the prefix matched.
-        if !words.suffix(2).contains(where: reference.contains) { return .none }
-        return errors * 7 <= words.count ? .strong : .needsContext
+        if !localWords.suffix(2).contains(where: matchedReference.contains) { return .none }
+        if errors * 5 <= localWords.count { return .strong }
+        // A long verbatim run (e.g. "$200" vs "two hundred dollars" followed by
+        // the exact rest of the sentence) is unmistakably playback.
+        var longestExact = 0
+        var runLengths = Array(repeating: 0, count: matchedReference.count + 1)
+        for word in localWords {
+            var nextRun = Array(repeating: 0, count: matchedReference.count + 1)
+            for j in matchedReference.indices where word == matchedReference[j] {
+                let len = runLengths[j] + 1
+                nextRun[j + 1] = len
+                if len > longestExact { longestExact = len }
+            }
+            runLengths = nextRun
+        }
+        return longestExact >= 6 ? .strong : .needsContext
     }
 }
 
@@ -172,7 +310,8 @@ extension MeetingRecord {
     /// result can explain a mic sentence already stored several seconds earlier.
     /// Returns the earliest changed index so live notes can replay that suffix.
     @discardableResult
-    mutating func hidePlaybackEchoes(near interval: ClosedRange<Double>? = nil) -> Int? {
+    mutating func hidePlaybackEchoes(near interval: ClosedRange<Double>? = nil,
+                                     acousticMatches: Set<UUID> = []) -> Int? {
         guard microphoneEchoes?.restored != true else { return nil }
         let lo = (interval?.lowerBound ?? -.infinity) - 12
         let hi = (interval?.upperBound ?? .infinity) + 12
@@ -183,29 +322,114 @@ extension MeetingRecord {
         let system = region.filter { $0.source == .remoteCall }.map(PlaybackPhrase.init)
         guard !system.isEmpty else { return nil }
 
+        let slack = PlaybackPhrase.timingSlack
         // Advance with the transcript so opening a long saved recording doesn't
         // scan the entire system channel for each microphone sentence.
         var cursor = system.startIndex
+        func nearbySystem(from start: Double, to end: Double) -> ArraySlice<PlaybackPhrase> {
+            while cursor < system.endIndex && system[cursor].end <= start - slack { cursor += 1 }
+            return system[cursor...].prefix { $0.start < end + slack }
+        }
+
         var anchors: [TranscriptSegment] = []
         var uncertain: [TranscriptSegment] = []
         for line in region where line.source == .localMicrophone && line.reviewed != true {
-            while cursor < system.endIndex && system[cursor].end <= line.startTime { cursor += 1 }
-            let nearby = system[cursor...].prefix { $0.start < line.endTime }
+            let nearby = nearbySystem(from: line.startTime, to: line.endTime)
             switch PlaybackPhrase(line).match(in: Array(nearby)) {
-            case .strong: anchors.append(line)
-            case .needsContext: uncertain.append(line)
-            case .none: break
+            case .strong:
+                anchors.append(line)
+            case .needsContext:
+                if acousticMatches.contains(line.id) {
+                    anchors.append(line)
+                } else {
+                    uncertain.append(line)
+                }
+            case .none:
+                break
             }
         }
-        let adjacent = (anchors + (microphoneEchoes?.lines.suffix(12) ?? [])).sorted { $0.startTime < $1.startTime }
-        var next = adjacent.startIndex
-        let short = uncertain.filter { line in
-            while next < adjacent.endIndex && adjacent[next].endTime < line.startTime - 0.65 { next += 1 }
-            return adjacent[next...].prefix { $0.startTime <= line.endTime + 0.65 }.contains { anchor in
-                anchor.speakerId == line.speakerId &&
-                min(abs(anchor.endTime - line.startTime), abs(anchor.startTime - line.endTime)) <= 0.65
+
+        // Consecutive same-speaker fragments split by stray punctuation (e.g. "can make fun."
+        // + "Phone calls.") can form a strong playback match when scored together.
+        if uncertain.count >= 2 {
+            var promoted = Set<UUID>()
+            var runStart = 0
+            while runStart < uncertain.count {
+                var runEnd = runStart
+                while runEnd + 1 < uncertain.count,
+                      uncertain[runEnd + 1].speakerId == uncertain[runStart].speakerId,
+                      uncertain[runEnd + 1].startTime - uncertain[runEnd].endTime <= 0.65,
+                      runEnd - runStart + 1 < 4 {
+                    runEnd += 1
+                }
+                if runEnd > runStart {
+                    let run = uncertain[runStart...runEnd]
+                    let combinedText = run.map(\.text).joined(separator: " ")
+                    let start = run.first!.startTime
+                    let end = run.last!.endTime
+                    let nearby = system.filter { $0.end > start - slack && $0.start < end + slack }
+                    if PlaybackPhrase(combinedText, from: start, to: end).match(in: nearby) == .strong {
+                        for line in run {
+                            promoted.insert(line.id)
+                            anchors.append(line)
+                        }
+                    }
+                }
+                runStart = runEnd + 1
+            }
+            if !promoted.isEmpty {
+                uncertain.removeAll { promoted.contains($0.id) }
             }
         }
+
+        func systemSpeakers(for line: TranscriptSegment) -> Set<UUID> {
+            let strict = Set(system.compactMap { phrase -> UUID? in
+                guard phrase.end > line.startTime && phrase.start < line.endTime else { return nil }
+                return phrase.speakerId
+            })
+            if !strict.isEmpty { return strict }
+            return Set(system.compactMap { phrase -> UUID? in
+                guard phrase.end > line.startTime - slack && phrase.start < line.endTime + slack else { return nil }
+                return phrase.speakerId
+            })
+        }
+
+        let priorEchoes = (microphoneEchoes?.lines ?? []).filter { $0.endTime >= lo - 1 && $0.startTime <= hi + 1 }
+        var known = (anchors + priorEchoes).sorted { $0.startTime < $1.startTime }
+        var knownSpeakers: [UUID: Set<UUID>] = [:]
+        for line in known { knownSpeakers[line.id] = systemSpeakers(for: line) }
+
+        var short: [TranscriptSegment] = []
+        var remaining = uncertain
+        while !remaining.isEmpty && !known.isEmpty {
+            var nextRemaining: [TranscriptSegment] = []
+            var newlyMatched: [TranscriptSegment] = []
+            for line in remaining {
+                let words = PlaybackPhrase(line).words
+                let isStandaloneBackchannel = words.count == 1 && PlaybackPhrase.isBackchannel(words[0])
+                let lineSys = systemSpeakers(for: line)
+                let matched = known.contains { anchor in
+                    let gap = max(0, max(line.startTime - anchor.endTime, anchor.startTime - line.endTime))
+                    guard gap <= 0.65 else { return false }
+                    if anchor.speakerId == line.speakerId { return true }
+                    guard !isStandaloneBackchannel, !lineSys.isEmpty,
+                          let anchorSys = knownSpeakers[anchor.id], !anchorSys.isEmpty else { return false }
+                    return lineSys.isDisjoint(with: anchorSys)
+                }
+                if matched {
+                    newlyMatched.append(line)
+                    short.append(line)
+                    knownSpeakers[line.id] = lineSys
+                } else {
+                    nextRemaining.append(line)
+                }
+            }
+            guard !newlyMatched.isEmpty else { break }
+            known.append(contentsOf: newlyMatched)
+            known.sort { $0.startTime < $1.startTime }
+            remaining = nextRemaining
+        }
+
         let ids = Set((anchors + short).map(\.id))
         guard !ids.isEmpty, let first = region.firstIndex(where: { ids.contains($0.id) }) else { return nil }
         let removed = region.filter { ids.contains($0.id) }

@@ -134,7 +134,8 @@ final class MeetingController: ObservableObject {
     private let micChannel: AudioChannel
     private var echoDetector: AcousticEchoDetector?
     private var playback = LivePlayback()
-    private var pendingMic: [LiveTranscriptionEvent] = []
+    private var pendingMic: [(event: LiveTranscriptionEvent, possibleEcho: Bool)] = []
+    private var possibleAcousticEchoes: Set<UUID> = []
     private var committedSystemTime = 0.0
     private var activeGate: LiveInputGate?
 
@@ -204,7 +205,7 @@ final class MeetingController: ObservableObject {
         meetings = store.loadAll().map { record in
             var m = record
             m.resolveLegacySpeakers(profiles: profiles)
-            if m.microphoneEchoes == nil, m.hidePlaybackEchoes() != nil { m.liveNotes = nil }
+            if m.hidePlaybackEchoes() != nil { m.liveNotes = nil }
             return m
         }
         selectedMeetingID = meetings.first?.id
@@ -436,6 +437,7 @@ final class MeetingController: ObservableObject {
         playback = LivePlayback()
         committedSystemTime = 0
         pendingMic.removeAll()
+        possibleAcousticEchoes.removeAll()
         callChannel.beginSession()
         micChannel.beginSession()
         liveCaptions.items = []
@@ -986,7 +988,7 @@ final class MeetingController: ObservableObject {
                     // Hold it until the digital input catches up, never discard it
                     // based on the preview. Independent speech is not delayed.
                     if phase.isRecording && committedSystemTime + 0.2 < event.endTime {
-                        pendingMic.append(event)
+                        pendingMic.append((event, acousticEcho == .possible))
                         let end = event.endTime
                         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
                             guard let self, self.activeMeetingID == meetingID else { return }
@@ -1005,7 +1007,8 @@ final class MeetingController: ObservableObject {
         if event.text.isEmpty {
             clearLiveCaption(on: channel, through: event.utterance)
         } else if event.isFinal {
-            attributeSpeakers(of: event, on: channel, meetingID: meetingID)
+            attributeSpeakers(of: event, on: channel, meetingID: meetingID,
+                              possibleEcho: isMic && acousticEcho == .possible)
         } else {
             showLiveCaption(event, on: channel, inMeetingAt: idx)
         }
@@ -1013,13 +1016,16 @@ final class MeetingController: ObservableObject {
 
     private func releaseMicrophone(through time: Double) {
         guard !pendingMic.isEmpty, let id = activeMeetingID else { return }
-        let ready = pendingMic.filter { $0.endTime <= time }
-        pendingMic.removeAll { $0.endTime <= time }
-        for event in ready { attributeSpeakers(of: event, on: micChannel, meetingID: id) }
+        let ready = pendingMic.filter { $0.event.endTime <= time }
+        pendingMic.removeAll { $0.event.endTime <= time }
+        for item in ready {
+            attributeSpeakers(of: item.event, on: micChannel, meetingID: id, possibleEcho: item.possibleEcho)
+        }
     }
 
     /// Splits a finished sentence between speakers on the channel's queue, then records the pieces.
-    private func attributeSpeakers(of event: LiveTranscriptionEvent, on channel: AudioChannel, meetingID: UUID) {
+    private func attributeSpeakers(of event: LiveTranscriptionEvent, on channel: AudioChannel, meetingID: UUID,
+                                   possibleEcho: Bool = false) {
         let diarizer = channel.diarizer
         let pending = channel.pendingResults
         let isMic = channel.kind == .microphone
@@ -1031,7 +1037,8 @@ final class MeetingController: ObservableObject {
                 defer { pending.leave() }
                 guard let self, self.activeMeetingID == meetingID,
                       let index = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-                let retained = self.commit(event, pieces: pieces, channel: channel, inMeetingAt: index)
+                let retained = self.commit(event, pieces: pieces, channel: channel, inMeetingAt: index,
+                                           possibleEcho: possibleEcho)
                 self.clearLiveCaption(on: channel, through: event.utterance)
                 if isMic {
                     // Never enroll the loudspeaker as a second copy of someone's voice.
@@ -1139,7 +1146,7 @@ final class MeetingController: ObservableObject {
     }
 
     /// Use distinct mic labels from the first word of a call, even if the mic speaks first.
-    private func resolveMicSpeakerLabel(
+    func resolveMicSpeakerLabel(
         _ speaker: SpeakerProfile,
         meeting: MeetingRecord
     ) -> SpeakerProfile {
@@ -1153,7 +1160,7 @@ final class MeetingController: ObservableObject {
             return copy
         }
         var copy = speaker
-        let existingLabels = Set(meeting.speakers.map(\.label))
+        let existingLabels = Set(meeting.speakers.map(\.label) + (meeting.microphoneEchoes?.speakers.map(\.label) ?? []))
         if !existingLabels.contains("Room Speaker 1") {
             copy.label = "Room Speaker 1"
             copy.colorHex = SpeakerProfile.localUserColorHex
@@ -1169,7 +1176,7 @@ final class MeetingController: ObservableObject {
     /// Publish the whole recognition window once. Reconcile both arrival orders
     /// before starting translation, review, voice enrollment or notes for the lines.
     private func commit(_ event: LiveTranscriptionEvent, pieces: [AttributedSpeech], channel: AudioChannel,
-                        inMeetingAt index: Int) -> [TranscriptSegment] {
+                        inMeetingAt index: Int, possibleEcho: Bool = false) -> [TranscriptSegment] {
         var meeting = meetings[index]
         let oldCount = meeting.segments.count
         var firstChange = oldCount
@@ -1197,9 +1204,16 @@ final class MeetingController: ObservableObject {
                 added.append(line)
             }
         }
-        if echoDetector != nil, let changed = meeting.hidePlaybackEchoes(near: event.startTime...max(event.endTime, event.startTime)) {
+        if possibleEcho {
+            possibleAcousticEchoes.formUnion(added.map(\.id))
+        }
+        if echoDetector != nil,
+           let changed = meeting.hidePlaybackEchoes(near: event.startTime...max(event.endTime, event.startTime),
+                                                    acousticMatches: possibleAcousticEchoes) {
             firstChange = min(firstChange, changed)
-            added.removeAll { line in !meeting.segments.contains(where: { $0.id == line.id }) }
+            let remaining = Set(meeting.segments.map(\.id))
+            added.removeAll { !remaining.contains($0.id) }
+            possibleAcousticEchoes.formIntersection(remaining)
         }
         meetings[index] = meeting
         if firstChange < oldCount {
@@ -1729,6 +1743,7 @@ final class MeetingController: ObservableObject {
             if channel.kind == .call { releaseMicrophone(through: .infinity) }
         }
         playback = LivePlayback()
+        possibleAcousticEchoes.removeAll()
         for channel in channels { channel.diarizer.discardAudio() }
         echoDetector = nil
     }
