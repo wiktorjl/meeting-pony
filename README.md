@@ -2,73 +2,85 @@
 
 # Meeting Pony
 
-Meeting Pony is a native macOS app for Apple Silicon running macOS 26 or later. Press **Record** to capture all system audio and the default microphone together. On-device transcription and speaker recognition feed live topics, decisions, action items and open questions. Each note links back to the transcript.
+Meeting Pony is a native app for Apple Silicon Macs running macOS 26 or later. Record system audio, your microphone, or both. Follow a speaker-labeled transcript as it comes in, open the automatically updating **Summary**, or use **Ask** to find decisions and action items with links to the original sentences. Transcription, speaker recognition and summaries run on your Mac.
 
-![Meeting Pony workspace showing speaker-diarized transcript and on-device AI summary](assets/screenshot-workspace.png)
+![Meeting Pony’s full workspace with a speaker-labeled transcript, audio source selector and dated transcript sections](assets/screenshot-workspace.png)
+
+Download the Apple Silicon DMG from [Releases](https://github.com/wiktorjl/meeting-pony/releases), open it, and drag **Meeting Pony** into **Applications**.
 
 ## Screenshots
 
-### Live Transcription, Speaker Diarization & Live Q&A
+The screenshots use sample transcript data from the bundled demo call.
 
-![Live conference call transcription with real-time speaker recognition, streaming captions, and the live Ask panel](assets/screenshot-live.png)
+### Automatic summary
 
-### On-Device Q&A Over Your Transcript
+![Summary showing the meeting focus, purpose and topic key points with clickable speaker and timestamp references](assets/screenshot-summary.png)
 
-![Ask tab answering questions with speaker and timestamp citations directly from the transcript](assets/screenshot-qa.png)
+### Ask
+
+![Ask showing a list of action items, owners, deadlines and timestamp citations](assets/screenshot-qa.png)
+
+### Compact Call Deck
+
+<img src="assets/screenshot-live.png" width="400" alt="Compact Call Deck showing recording controls, a speaker-labeled transcript and a live caption">
 
 ## Key Capabilities
 
 - **System audio and microphone capture**
-  - One manual recording captures the system mix and your microphone on separate channels. Notification sounds, media and other apps are included. Meeting Pony excludes its own playback. The microphone follows the system’s default input as headsets connect or disconnect.
-  - Both inputs must start before recording begins. After 15 seconds without system audio, Meeting Pony shows a permission reminder. A system tap can deliver silence even when macOS reports a successful start.
+  - Choose **System + Mic (Calls)**, **System Audio Only** or **Microphone Only**. Meeting Pony remembers your choice and opens only the inputs you select. In combined mode it captures each input on a separate channel.
+  - System audio includes the whole system mix, including notification sounds, media and other apps. Meeting Pony excludes its own playback. The microphone follows the system’s default input as headsets connect or disconnect.
+  - The selected inputs must start before recording begins. With system audio enabled, Meeting Pony shows a permission reminder after 15 seconds without system audio. A system tap can deliver silence even when macOS reports a successful start.
   - Core Audio’s real-time callbacks copy samples into a lock-free ring. Conversion, transcription and speaker work run on other queues. Every buffer carries its capture time, and audio lost to a device switch or restart becomes silence of the same length, so the call and the microphone stay on one clock.
   - If call audio or the microphone stops arriving mid-recording, Meeting Pony says so and reconnects (recreating the tap, or moving to the current default input), and clears the notice once audio returns.
   - Imported files are read only as far ahead as transcription and the speaker model have got, so memory stays flat and long recordings keep their speakers apart from the first minute.
 - **Live transcription and translation**
   - [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) via [FluidAudio](https://github.com/FluidInference/FluidAudio) is the primary recognizer for supported languages. The app prepares its weights in the background on first use (about 630 MB). Audio stays on this Mac. The language menu shows download status and offers a retry after failure.
-  - Apple Speech supplies provisional captions while Ultra processes each input independently. Ultra finalizes text at pauses in speech and processes continuous speech in windows of up to nine seconds. Its word timings and confidence scores feed speaker attribution, transcript review and Live Notes. Pause and Stop flush the remaining speech.
+  - Apple Speech supplies provisional captions while Ultra processes each input independently. Ultra finalizes text at pauses and uses overlapping windows with word-aligned boundaries during continuous speech. Its word timings and confidence scores feed speaker attribution, transcript review and summaries. Pause and Stop flush the remaining speech.
   - If the selected language is unsupported by Ultra or a recording starts during the download, Apple Speech handles that input for the session. Apple can also fill gaps or take over after a recognition failure. A finalized passage only enters the transcript once. The live header identifies the active engine.
-  - On-device **Live Translate to English** translates non-English live captions and finalized turns using Apple's `Translation` framework, with an **English Only** toggle in the language menu and transcript header for display, copy and export. Notes and queries use available English translations, falling back to the original sentence when needed.
+  - On-device **Live Translate to English** translates non-English live captions and finalized turns using Apple's `Translation` framework, with an **English Only** toggle in the language menu and transcript header for display, copy and export. Summary and Ask use available English translations, falling back to the original sentence when needed.
   - Meters, clock and live captions live in small isolated observable objects (`LiveMeters`, `LiveCaptions`) updated at 20 Hz, so live updates never re-render the whole window.
 - **Speaker Recognition (`VoiceDiarizer` + `SpeakerActivityStream`)**:
   - NVIDIA Nemotron 3 Diarization (CoreML via [FluidAudio](https://github.com/FluidInference/FluidAudio); ~190 MB downloaded once on first launch) reports who is speaking every 10 ms, ~1 s behind the audio, for up to 8 speakers per audio channel. Each committed sentence is attributed word by word and split where the speaker changes.
   - Measured on real meeting audio (AMI), share of transcribed speech credited to the wrong person: 2.9 % for a 4-person meeting (per-sentence voiceprints: ~30 %) and 5.2 % for an 8-person mix (Streaming Sortformer, limited to 4 speakers, put ~25 % of that speech on the wrong person).
   - Falls back to per-sentence WeSpeaker embeddings, then MFCC/pitch voiceprints, if the model can't be loaded.
   - Each finalized sentence keeps its own time range, speaker and identifier. Consecutive sentences from the same speaker flow into short paragraphs. Click a sentence to edit just those words. A word or sentence without reliable voice evidence can appear as **Unidentified**. Its menu can assign just that line to a known or newly named speaker.
-  - Meeting Pony checks whether the microphone is hearing system playback. It compares acoustic delays, word order and speech times across inputs, even when one recognizer finishes first or splits a sentence differently. Different speakers can still have simultaneous live captions.
+  - In combined mode, Meeting Pony compares acoustic delays, word order and speech times across inputs to suppress duplicate mic echoes, including repeats split across sentences or speaker turns. Different speakers can still have simultaneous live captions.
   - **Remember this voice** saves a speaker profile locally. Automatic names are rechecked as more clear audio arrives. Manual names and confirmations take priority.
-- **Live Notes, Ask and Summary**
-  - **Notes** updates automatically from finalized sentences. Open it in either window layout. During live recording, wider windows also show notes beside the transcript. The current topic, key points, active decisions, assignments, owners, dates and outstanding questions are available during recording and in saved meetings. Expand **Earlier topics**, **Evidence** and **History** to inspect revisions, completed tasks, rejected proposals and answers. Click a timestamp to jump to the supporting sentence. This pauses transcript auto-follow.
-  - Topic titles and key points come from the transcript. The classifier recognizes explicit English phrasing and uses available English translations. It can miss implicit commitments, indirect answers and changes of subject. Relative dates stay as spoken. Check the linked evidence when wording, identity or timing is uncertain.
-  - **Ask** offers Catch Up, Actions, Decisions and Open Questions during a call. These use the same notes, without waiting for Apple Intelligence. A typed question uses the on-device language model to select transcript evidence. The app displays the selected sentences and checks their references. Unfinished captions and previous answers are excluded. Queries can be cancelled and time out after 12 seconds.
-  - **Summary** generates meeting notes, action items, a brief, minutes or a follow-up email from the current notes. **Custom** uses Apple Intelligence to draft text with supporting references. Check generated wording against the sources. A saved answer or digest is a snapshot and can be marked as outdated after edits.
-  - Notes, transcript corrections and source references are saved with the meeting. Older recordings build notes when opened. A legacy paragraph without individual sentence times links to the start of its saved transcript line.
+- **Summary and Ask**
+  - **Summary** checks for newly finalized speech every five seconds during recording and refreshes when you pause or stop. It shows the recording’s focus, its purpose when clear, and key points grouped by topic. Click a speaker and timestamp to jump to the supporting sentence or copy the summary with its timestamps.
+  - Meeting Pony builds a local summary from confirmed transcript text and uses Apple Intelligence to refine the organization when available. The local summary and quick answers use explicit English phrasing and available English translations. Relative dates stay as spoken.
+  - **Ask** offers quick prompts for catching up, finding action items and decisions, and tracking open questions. Quick prompts work without Apple Intelligence. Free-form questions use Apple Intelligence to select evidence from the finalized transcript. You can cancel a query, and it times out after 12 seconds.
+  - Summary, Q&A and transcript corrections are saved with the meeting. Older transcripts build a summary when opened. Any previously generated digest stays available under **Previously saved summary**. Saved answers are snapshots.
+- **Compact controls and transcript archive**
+  - Click **MINI** or press **⇧⌘M** to switch to the **Compact Call Deck** for live captions, recording controls, Summary and quick questions. Click **FULL** to return to the expanded workspace. Use **Float Window on Top** in the View menu to keep the deck above other windows.
+  - In the expanded **Transcripts** sidebar, active recordings appear above dated sections such as **Today**, **Yesterday** and **Past Week**. Search by title, speaker or transcript text, or filter by tag. Remove a single transcript, a whole section or all saved matches. The **Undo** toast restores the most recent removal for five seconds.
 
 ## Using It
 
-1. Press **Record** (⌘R) to capture **All System Audio + My Mic**. While startup is in progress, **Cancel** (⌘R) stops it before inputs open.
-2. Follow the discussion in **Notes**, catch up in **Ask** or generate a recap in **Summary**.
-3. Press **Stop** (⌘R) when done.
+1. Choose an audio source beside **REC**, in **File → Audio Source**, or from the menu bar icon. **System + Mic (Calls)** is the default. **System Audio Only** captures playback without opening the mic. **Microphone Only** uses the default mic for in-person conversations or dictation.
+2. Press **REC** (⌘R). During startup, **Cancel** (⌘R) cancels the recording.
+3. Follow the discussion in **Transcript**, open **Summary** for key points, or use **Ask** for source-linked answers.
+4. Press **Stop** (⌘R) when done.
 
-**Your microphone is recorded even when you’re muted in a call.** Pause recording to release both inputs. Only record with permission. The app ignores older app-specific, microphone and automatic recording preferences. Existing recording labels are preserved.
+**When your selected source includes the microphone, Meeting Pony records it even if you’re muted in a call.** Only record with permission.
 
 Before recording or importing, you can open **Meeting Vocabulary…** in the language menu. Apple Speech uses names and terms as hints, including saved speaker names. An explicit rule such as `fig ma => Figma` corrects text from either engine. The list applies to the next recording or import.
 
-Use the **File** menu to **Transcribe Audio File…** (⌘O) or **Run Demo Call**. Neither opens a live input. Right-click a recording to rename it, copy or export Markdown, or delete it.
+Use the **File** menu to **Transcribe Audio File…** (⌘O) or **Run Demo Call**. Both use file audio. Right-click a saved transcript to rename it, add tags, copy it as Markdown, export it or remove it. To clear a dated section, click the trash icon beside its heading. With a search or tag filter active, bulk removal applies to the visible saved matches.
 
 ### Pausing and resuming
 
-Click **Pause** in the toolbar or press **⇧⌘P**. Meeting Pony releases its microphone and system audio inputs and freezes the timer. Words captured before the pause can still finish transcribing. Choose **Resume** or press **⇧⌘P** again to continue the same recording with the same speakers. **Stop** (⌘R) also works while paused. The menu bar offers the same controls. Demos and imported files pause playback at the current position.
+Click **Pause** in the toolbar or press **⇧⌘P**. Meeting Pony releases the selected inputs and freezes the timer. Words captured before the pause can still finish transcribing. Choose **Resume** or press **⇧⌘P** again to continue the same recording with the same speakers. **Stop** (⌘R) also works while paused. The menu bar offers the same controls. Demos and imported files pause at the current position.
 
 ### Correcting a transcript
 
-If playback was transcribed twice, Meeting Pony keeps the system copy and hides likely mic repeats from the transcript, speaker history, Live Notes and exports. This also applies to older recordings with both inputs. If you think it hid real speech, open the saved transcript in the expanded window and click **Show original** near the title. **Hide repeated microphone audio** reapplies the filter. Original sentences, times and speaker assignments are retained. Previously generated summaries and answers remain snapshots.
+If playback was transcribed twice, Meeting Pony keeps the system copy and hides likely mic repeats from the transcript, speaker history, Summary and exports. This also applies to older recordings with both inputs. If you think it hid real speech, open the saved transcript in the expanded window and click **Show original** near the title. **Hide repeated microphone audio** reapplies the filter. Original sentences, times and speaker assignments are retained.
 
-Click **Check words** in Notes or on a low-confidence line to compare the original and any alternate transcription. These sentences stay out of Live Notes, quick queries and built-in digests until you confirm or correct them. Free-form evidence search can still show flagged sentences. Keep the original, use the second pass or edit it yourself. Meeting Pony reviews short, uncertain clips in a bounded background queue. An installed Apple dictation pack provides an alternate reading when available. Suggestions only change the transcript if you accept them. A busy import may have flagged lines without suggestions.
+Click **Check words** in **Summary** or on a low-confidence line to compare the original and any alternate transcription. These sentences enter the summary and quick answers after you confirm or correct them. Free-form evidence search can still show flagged sentences. Keep the original, use the second pass or edit it yourself. Meeting Pony reviews short, uncertain clips in a bounded background queue. An installed Apple dictation pack provides an alternate reading when available. A busy import may have flagged lines without suggestions.
 
-In **Calls** or **Voices**, click a sentence to edit it in place. Press **Return** or click **Save** to keep the correction. Press **Escape** or click **Cancel** to discard it. Use **⌘Z** to undo a saved edit.
+In **Transcript** or **Voices**, click a sentence to edit it in place. Press **Return** or click **Save** to keep the correction. Press **Escape** or click **Cancel** to discard it. Use **⌘Z** to undo a saved edit.
 
-During a call, you can correct the words already transcribed. Gray live captions become editable once they settle. New speech that arrives while you type stays in the transcript. Corrections apply to that line in both views, search, exports, and future answers and summaries. Correcting an original line discards its old English translation and translates the corrected line again. With **English Only** on, an edit changes the English translation and leaves the original line as it was. A summary generated before an edit is marked as such in the app and in exports; generate a new one to include the edits.
+During a call, you can correct the words already transcribed. Gray live captions become editable once they settle. New speech that arrives while you type stays in the transcript. Corrections apply to that line in both views, search, exports, future answers and the automatic summary. Correcting an original line discards its old English translation and translates the corrected line again. With **English Only** on, an edit changes the English translation and leaves the original line as it was.
 
 Exports and copied summaries keep the model’s formatting, but images, raw HTML and links are written as plain text, so another Markdown app won’t load anything from them. In the app, links in summaries and answers show their address and don’t open.
 
@@ -82,7 +94,7 @@ The app needs a few seconds of clear speech and the on-device WeSpeaker model. B
 
 ### Browsing a speaker’s history
 
-Choose **Voices** next to **Calls** in the sidebar and select a saved speaker. Their words are grouped by meeting, newest first. Search for a phrase or meeting title, then click a timestamp to jump to the highlighted line in the full transcript. You can also click a linked speaker’s name in a transcript and choose **View Across Meetings**.
+Choose **Voices** next to **Transcripts** in the sidebar and select a saved speaker. Their words are grouped by meeting, newest first. Search for a phrase or meeting title, then click a timestamp to jump to the highlighted line in the full transcript. You can also click a linked speaker’s name in a transcript and choose **View Across Meetings**.
 
 Older recordings may only have a name. When that name uniquely matches a saved speaker, the meeting shows **Name only**. Choose **Link Speaker** to confirm the connection or **Exclude** to leave those lines out. To link a different name in an archived recording, click the name and choose **Rename or Remember Voice…** → **Link to speaker history…**. Linking a recording leaves the transcript and voiceprint unchanged.
 
@@ -168,7 +180,7 @@ MEETINGPONY_STALL_SAMPLE_DIR="$TMPDIR/stalls" MEETINGPONY_PERF_LOG="$TMPDIR/perf
 
 ## macOS Permissions
 
-Live recording requires two macOS permissions.
+Live recording requires permission for the inputs you select. **System + Mic (Calls)** uses both permissions.
 
 1. **System Audio Recording** lets Meeting Pony capture the system mix. Find it in System Settings → Privacy & Security → Screen & System Audio Recording. Without `SIGN_IDENTITY`, builds are ad-hoc signed, so macOS may treat each rebuild as a new app and give it silence even though the old entry still looks allowed. If a recording warns that no call audio arrived, remove Meeting Pony from that list and allow it again.
 2. **Microphone** lets Meeting Pony transcribe voices near the default input. If access is denied, enable Meeting Pony in System Settings → Privacy & Security → Microphone and start recording again.
