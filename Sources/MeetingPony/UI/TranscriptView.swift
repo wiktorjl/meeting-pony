@@ -428,7 +428,7 @@ private struct CompactMeetingHeader: View {
                 }
             }
 
-            if isLive {
+            if isLive && controller.phase.canStop {
                 LiveProgressStrip(meters: meters)
             } else if let echoes = meeting.microphoneEchoes {
                 Button {

@@ -67,6 +67,10 @@ struct TranscriptSectionTests {
         let paused = MeetingDateSection.group([active, older], activeID: active.id, paused: true, now: now, calendar: calendar)
         #expect(paused.map(\.id) == [.active, .older])
         #expect(paused.map(\.title) == ["Paused", "Older"])
+
+        let saving = MeetingDateSection.group([active, older], activeID: active.id, activeTitle: "Saving", now: now, calendar: calendar)
+        #expect(saving.map(\.id) == [.active, .older])
+        #expect(saving.map(\.title) == ["Saving", "Older"])
     }
 
     @MainActor

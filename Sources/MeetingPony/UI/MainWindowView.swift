@@ -223,7 +223,15 @@ struct MainWindowView: View {
                                 .font(AppTheme.monoLabel(9, weight: .bold))
                                 .foregroundStyle(AppTheme.ledBlue)
                             }
-                            if selectedIsLive && !controller.phase.isPaused {
+                            if selectedIsLive && controller.phase == .finalizing {
+                                Text("SAVING…")
+                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                    .foregroundStyle(AppTheme.inkSecondary)
+                            } else if selectedIsLive && controller.phase == .starting {
+                                Text("STARTING…")
+                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                    .foregroundStyle(AppTheme.inkSecondary)
+                            } else if selectedIsLive && controller.phase.isRecording {
                                 Text("LIVE")
                                     .font(AppTheme.monoLabel(8.5, weight: .bold))
                                     .foregroundStyle(AppTheme.ledMint)
@@ -310,7 +318,7 @@ struct MainWindowView: View {
                         qaJob: controller.qaJob,
                         onJump: { openTurn(meetingID: meeting.id, segmentID: $0) },
                         meeting: meeting,
-                        isLive: selectedIsLive && !controller.phase.isPaused,
+                        isLive: selectedIsLive && controller.phase.isRecording,
                         questionDraft: $miniQuestionDraft,
                         showAnswerCard: $showMiniAnswerCard,
                         onExpandToAsk: {
@@ -325,8 +333,8 @@ struct MainWindowView: View {
     }
 
     private var compactStreamTitle: String {
-        if detailTab == .summary && selectedMeeting != nil { return selectedIsLive ? "LIVE SUMMARY" : "SUMMARY" }
-        if selectedIsLive { return "LIVE TRANSCRIPT" }
+        if detailTab == .summary && selectedMeeting != nil { return selectedIsLive && controller.phase.canStop ? "LIVE SUMMARY" : "SUMMARY" }
+        if selectedIsLive && controller.phase.canStop { return "LIVE TRANSCRIPT" }
         if let meeting = selectedMeeting {
             return meeting.title.uppercased()
         }
@@ -787,10 +795,33 @@ struct MainWindowView: View {
         .background(AppTheme.surfaceRail)
     }
 
+    private var activeSectionTitle: String? {
+        switch controller.phase {
+        case .starting: return "Starting"
+        case .recording: return "Live Now"
+        case .paused: return "Paused"
+        case .finalizing: return "Saving"
+        case .idle: return nil
+        }
+    }
+
+    private func rowActivity(for meeting: MeetingRecord) -> MeetingRow.Activity {
+        guard meeting.id == controller.activeMeetingID else { return .saved }
+        switch controller.phase {
+        case .starting: return .starting
+        case .recording: return .recording
+        case .paused: return .paused
+        case .finalizing: return .saving
+        case .idle: return .saved
+        }
+    }
+
     private var transcriptsSidebar: some View {
         let visible = filteredMeetings
         let sections = MeetingDateSection.group(visible, activeID: controller.activeMeetingID,
-                                                paused: controller.phase.isPaused, now: archiveDate)
+                                                paused: controller.phase.isPaused,
+                                                activeTitle: activeSectionTitle,
+                                                now: archiveDate)
         return VStack(spacing: 0) {
             if !controller.meetings.isEmpty {
                 SidebarSearchField(text: $searchText, prompt: "Search transcripts…")
@@ -843,16 +874,15 @@ struct MainWindowView: View {
                             transcriptSectionHeader(section)
 
                             ForEach(section.meetings) { meeting in
-                                let isLiveRow = meeting.id == controller.activeMeetingID
+                                let activity = rowActivity(for: meeting)
                                 MeetingRow(
                                     meeting: meeting,
-                                    isLive: isLiveRow,
-                                    isPaused: isLiveRow && controller.phase.isPaused,
+                                    activity: activity,
                                     isSelected: meeting.id == controller.selectedMeetingID,
                                     onSelect: {
                                         controller.selectedMeetingID = meeting.id
                                     },
-                                    onDelete: isLiveRow ? nil : { removeTranscripts([meeting.id]) }
+                                    onDelete: activity != .saved ? nil : { removeTranscripts([meeting.id]) }
                                 )
                                 .contextMenu { contextMenu(for: meeting) }
                             }
@@ -885,10 +915,12 @@ struct MainWindowView: View {
                 .foregroundStyle(AppTheme.inkSecondary)
             Spacer(minLength: 0)
             if section.id == .active {
-                Text(controller.transcriptionEngineLabel)
-                    .font(AppTheme.monoLabel(8, weight: .bold))
-                    .foregroundStyle(AppTheme.ledMint)
-                    .lineLimit(1)
+                if controller.phase.canStop {
+                    Text(controller.transcriptionEngineLabel)
+                        .font(AppTheme.monoLabel(8, weight: .bold))
+                        .foregroundStyle(AppTheme.ledMint)
+                        .lineLimit(1)
+                }
             } else {
                 Button {
                     pendingRemoval = TranscriptRemoval(ids: Set(section.meetings.map(\.id)),
@@ -976,7 +1008,7 @@ struct MainWindowView: View {
 
                         // Slim docked quick-ask bar at bottom of transcript (submitting opens Ask tab)
                         ExpandedQuickAskDock(
-                            isLive: selectedIsLive && !controller.phase.isPaused,
+                            isLive: selectedIsLive && controller.phase.isRecording,
                             hasContent: !meeting.segments.isEmpty,
                             onSubmitQuestion: { question in
                                 detailTab = .ask
@@ -992,7 +1024,7 @@ struct MainWindowView: View {
                         qaJob: controller.qaJob,
                         onJump: { openTurn(meetingID: meeting.id, segmentID: $0) },
                         meeting: meeting,
-                        isLive: selectedIsLive && !controller.phase.isPaused,
+                        isLive: selectedIsLive && controller.phase.isRecording,
                         unavailableReason: MeetingSummarizer.unavailableReason,
                         onToast: { icon, text in showToast(icon: icon, text: text) }
                     )
@@ -1363,9 +1395,10 @@ private struct CompactHeadOLED: View {
     let isLive: Bool
 
     private var paused: Bool { isLive && controller.phase.isPaused }
+    private var recording: Bool { isLive && controller.phase.isRecording }
 
     private var clockText: String {
-        if isLive {
+        if isLive && controller.phase.canStop {
             return meters.elapsedSeconds.deckClockString
         }
         if let meeting, meeting.durationSeconds > 0 {
@@ -1396,10 +1429,10 @@ private struct CompactHeadOLED: View {
                 HStack(alignment: .center, spacing: 8) {
                     HStack(spacing: 7) {
                         HardwareLED(
-                            color: paused ? AppTheme.ledAmber : (isLive ? AppTheme.signalOrange : AppTheme.ledMint),
-                            isOn: isLive || !controller.phase.isBusy,
+                            color: paused ? AppTheme.ledAmber : (recording ? AppTheme.signalOrange : AppTheme.ledMint),
+                            isOn: recording || paused || !controller.phase.isBusy,
                             size: 6.5,
-                            pulsing: isLive && !paused
+                            pulsing: recording
                         )
                         Text(clockText)
                             .font(AppTheme.monoLabel(20, weight: .bold))
@@ -1411,7 +1444,7 @@ private struct CompactHeadOLED: View {
 
                     LiveSpectrumBars(
                         meters: meters,
-                        isActive: isLive && !paused,
+                        isActive: recording,
                         barCount: 9,
                         maxHeight: 17,
                         barWidth: 2.6,
@@ -1427,7 +1460,7 @@ private struct CompactHeadOLED: View {
                     Spacer(minLength: 4)
                     Text(rightMeta)
                         .font(AppTheme.monoLabel(8.5, weight: .bold))
-                        .foregroundStyle(isLive ? Color(hex: "#FF8A3D") : AppTheme.oledDim)
+                        .foregroundStyle(recording ? Color(hex: "#FF8A3D") : AppTheme.oledDim)
                         .lineLimit(1)
                 }
 
@@ -1768,9 +1801,16 @@ private struct SidebarTagFilterBar: View {
 // MARK: - Clean Archive Row
 
 private struct MeetingRow: View {
+    enum Activity: Equatable {
+        case saved
+        case starting
+        case recording
+        case paused
+        case saving
+    }
+
     let meeting: MeetingRecord
-    let isLive: Bool
-    let isPaused: Bool
+    let activity: Activity
     let isSelected: Bool
     let onSelect: () -> Void
     var onDelete: (() -> Void)? = nil
@@ -1781,10 +1821,15 @@ private struct MeetingRow: View {
         Button(action: onSelect) {
             VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 5) {
-                    if isPaused {
+                    switch activity {
+                    case .paused:
                         HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5)
-                    } else if isLive {
+                    case .recording:
                         HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5, pulsing: true)
+                    case .starting, .saving:
+                        HardwareLED(color: AppTheme.inkTertiary, isOn: true, size: 5)
+                    case .saved:
+                        EmptyView()
                     }
 
                     Text(meeting.title)
@@ -1806,7 +1851,7 @@ private struct MeetingRow: View {
                         }
                         .buttonStyle(.plain)
                         .help("Remove transcript")
-                    } else if meeting.durationSeconds > 0 && !isLive {
+                    } else if meeting.durationSeconds > 0 && activity == .saved {
                         Text(meeting.formattedDuration)
                             .font(AppTheme.monoLabel(8.5, weight: .medium))
                             .foregroundStyle(AppTheme.inkTertiary)
@@ -1816,7 +1861,7 @@ private struct MeetingRow: View {
                 HStack(spacing: 5) {
                     Text(metaText)
                         .font(AppTheme.monoLabel(8.5, weight: .medium))
-                        .foregroundStyle(isLive ? (isPaused ? AppTheme.ledAmber : AppTheme.signalOrange) : AppTheme.inkTertiary)
+                        .foregroundStyle(metaColor)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     SpeakerDotCluster(speakers: meeting.speakers)
@@ -1846,14 +1891,31 @@ private struct MeetingRow: View {
         .help(meeting.title)
     }
 
-    private var metaText: String {
-        if isPaused { return "Paused · \(meeting.formattedDuration)" }
-        if isLive { return "Recording · \(meeting.sourceName)" }
-        let calendar = Calendar.current
-        if calendar.isDateInToday(meeting.createdAt) || calendar.isDateInYesterday(meeting.createdAt) {
-            return meeting.createdAt.formatted(date: .omitted, time: .shortened)
+    private var metaColor: Color {
+        switch activity {
+        case .recording: return AppTheme.signalOrange
+        case .paused: return AppTheme.ledAmber
+        case .starting, .saving, .saved: return AppTheme.inkTertiary
         }
-        return meeting.createdAt.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    private var metaText: String {
+        switch activity {
+        case .starting:
+            return "Starting · \(meeting.sourceName)"
+        case .recording:
+            return "Recording · \(meeting.sourceName)"
+        case .paused:
+            return "Paused · \(meeting.formattedDuration)"
+        case .saving:
+            return meeting.durationSeconds > 0 ? "Saving · \(meeting.formattedDuration)" : "Saving…"
+        case .saved:
+            let calendar = Calendar.current
+            if calendar.isDateInToday(meeting.createdAt) || calendar.isDateInYesterday(meeting.createdAt) {
+                return meeting.createdAt.formatted(date: .omitted, time: .shortened)
+            }
+            return meeting.createdAt.formatted(date: .abbreviated, time: .omitted)
+        }
     }
 }
 

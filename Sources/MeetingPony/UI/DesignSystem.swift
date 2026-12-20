@@ -749,6 +749,7 @@ struct MeetingDateSection: Identifiable {
     let meetings: [MeetingRecord]
 
     static func group(_ meetings: [MeetingRecord], activeID: UUID?, paused: Bool = false,
+                      activeTitle: String? = nil,
                       now: Date = .now, calendar: Calendar = .current) -> [MeetingDateSection] {
         // Compare whole local days so a recording never moves sections partway through a day.
         let today = calendar.startOfDay(for: now)
@@ -767,7 +768,7 @@ struct MeetingDateSection: Identifiable {
 
         return Period.allCases.compactMap { period in
             guard let items = buckets[period] else { return nil }
-            let title = period == .active && paused ? "Paused" : period.rawValue
+            let title = period == .active ? (activeTitle ?? (paused ? "Paused" : period.rawValue)) : period.rawValue
             return MeetingDateSection(id: period, title: title, meetings: items)
         }
     }

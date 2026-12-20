@@ -899,6 +899,11 @@ final class MeetingController: ObservableObject {
     func stopRecording() {
         guard phase.canStop else { return }
         phase = .finalizing
+        if let meetingID = activeMeetingID,
+           let idx = meetings.firstIndex(where: { $0.id == meetingID }),
+           meetings[idx].durationSeconds < elapsedSeconds {
+            meetings[idx].durationSeconds = elapsedSeconds
+        }
 
         Task {
             cancelVolatileTranslations()
@@ -954,7 +959,7 @@ final class MeetingController: ObservableObject {
         refreshNotes(for: id)
     }
 
-    func refreshNotes(for id: UUID, rebuild: Bool = false) {
+    func refreshNotes(for id: UUID, rebuild: Bool = false, immediate: Bool = false) {
         guard let index = meetings.firstIndex(where: { $0.id == id }) else { return }
         if rebuild {
             noteTasks.removeValue(forKey: id)?.cancel()
@@ -970,7 +975,9 @@ final class MeetingController: ObservableObject {
             return
         }
         noteTasks[id] = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            if !immediate {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
             guard let snapshot = self?.meetings.first(where: { $0.id == id }) else { return }
             let start = PerfLog.now
             let worker = Task.detached(priority: .utility) {
@@ -994,7 +1001,7 @@ final class MeetingController: ObservableObject {
     }
 
     func drainNotes(for id: UUID) async {
-        refreshNotes(for: id)
+        refreshNotes(for: id, immediate: true)
         while let task = noteTasks[id] { await task.value }
     }
 
