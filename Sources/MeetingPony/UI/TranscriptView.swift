@@ -75,13 +75,15 @@ struct TranscriptView: View {
                             .padding(.top, 4)
                     } else {
                         let liveTail = (isLive && !paused && filteredSpeakerID == nil) ? meeting.segments.last : nil
-                        let rows = displayedSegments
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, segment in
-                            let previous = index > 0 ? rows[index - 1] : nil
+                        let unknown = Set(meeting.speakers.filter { $0.isUnidentified == true }.map(\.id))
+                        let rows = TranscriptParagraph.group(displayedSegments, unidentified: unknown, target: targetSegmentID)
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, paragraph in
+                            let previous = index > 0 ? rows[index - 1].last : nil
+                            let segment = paragraph.first
                             TranscriptRow(
                                 controller: controller,
                                 meetingID: meeting.id,
-                                segment: segment,
+                                paragraph: paragraph,
                                 speaker: meeting.speaker(for: segment.speakerId),
                                 allSpeakers: meeting.speakers,
                                 suggestion: suggestedName(for: segment.speakerId),
@@ -89,14 +91,14 @@ struct TranscriptView: View {
                                 continuation: segment.continues(previous) && meeting.speaker(for: segment.speakerId)?.isUnidentified != true,
                                 isCompact: isCompact,
                                 onBrowseSpeaker: onBrowseSpeaker,
-                                liveTail: segment.id == liveTail?.id ? controller.liveCaptions : nil,
+                                liveTail: paragraph.last.id == liveTail?.id ? controller.liveCaptions : nil,
                                 searchQuery: searchQuery,
                                 editingSegmentID: $editingSegmentID,
                                 onRename: { editingSpeaker = $0 },
-                                onReassign: { newID in
+                                onReassign: { lineID, newID in
                                     controller.reassignSegment(
                                         meetingID: meeting.id,
-                                        segmentID: segment.id,
+                                        segmentID: lineID,
                                         newSpeakerID: newID
                                     )
                                 },
@@ -104,12 +106,12 @@ struct TranscriptView: View {
                                     let name = meeting.speaker(for: segment.speakerId)?.label ?? "Speaker"
                                     let copiedBody: String
                                     if controller.englishOnlyTranscript {
-                                        copiedBody = segment.displayText(englishOnly: true)
+                                        copiedBody = paragraph.lines.map { $0.displayText(englishOnly: true) }.joined(separator: " ")
                                     } else if let translated = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
                                               !translated.isEmpty, translated != segment.text {
                                         copiedBody = "\(segment.text)\n\(translated)"
                                     } else {
-                                        copiedBody = segment.text
+                                        copiedBody = paragraph.lines.map(\.text).joined(separator: " ")
                                     }
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString("[\(segment.formattedTime)] \(name): \(copiedBody)", forType: .string)
@@ -428,6 +430,19 @@ private struct CompactMeetingHeader: View {
 
             if isLive {
                 LiveProgressStrip(meters: meters)
+            } else if let echoes = meeting.microphoneEchoes {
+                Button {
+                    controller.toggleMicrophoneEchoes(meetingID: meeting.id)
+                } label: {
+                    if echoes.restored {
+                        Label("Hide repeated microphone audio", systemImage: "waveform.slash")
+                    } else {
+                        Label("\(echoes.lines.count) likely mic echoes hidden · Show original", systemImage: "waveform")
+                    }
+                }
+                .font(.caption)
+                .buttonStyle(.plain)
+                .foregroundStyle(AppTheme.ledBlue)
             }
 
             // Inline Speaker Legend Chips (click to edit / remember / solo)
@@ -807,7 +822,8 @@ private struct SpeakerFilterNotice: View {
 private struct TranscriptRow: View {
     let controller: MeetingController
     let meetingID: UUID
-    let segment: TranscriptSegment
+    let paragraph: TranscriptParagraph
+    private var segment: TranscriptSegment { paragraph.first }
     let speaker: SpeakerProfile?
     let allSpeakers: [SpeakerProfile]
     let suggestion: String?
@@ -819,7 +835,7 @@ private struct TranscriptRow: View {
     var searchQuery: String = ""
     @Binding var editingSegmentID: UUID?
     let onRename: (SpeakerProfile) -> Void
-    let onReassign: (UUID) -> Void
+    let onReassign: (UUID, UUID) -> Void
     let onCopy: () -> Void
     var englishOnly: Bool = false
 
@@ -840,6 +856,7 @@ private struct TranscriptRow: View {
                 controller: controller,
                 meetingID: meetingID,
                 segment: segment,
+                paragraph: paragraph,
                 query: searchQuery,
                 editingSegmentID: $editingSegmentID,
                 liveTail: liveTail,
@@ -853,11 +870,12 @@ private struct TranscriptRow: View {
                 if continuation && !isTarget {
                     Menu {
                         lineOptions
-                        Button("Copy sentence", action: onCopy)
+                        Button("Copy paragraph", action: onCopy)
                     } label: {
-                        Capsule()
-                            .fill(speakerColor)
-                            .frame(width: isHovered ? 4 : 2, height: 13)
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 10))
+                            .foregroundStyle(speakerColor)
+                            .opacity(isHovered ? 1 : 0)
                             .frame(width: 12, height: 18)
                             .contentShape(Rectangle())
                     }
@@ -865,7 +883,7 @@ private struct TranscriptRow: View {
                     .menuStyle(.button)
                     .buttonStyle(.plain)
                     .accessibilityLabel("Sentence by \(speaker?.label ?? "Speaker")")
-                    .help("Assign or copy this sentence")
+                    .help("Assign a sentence or copy this paragraph")
                 }
             }
 
@@ -1015,12 +1033,22 @@ private struct TranscriptRow: View {
         }
         if allSpeakers.count > 1 {
             Menu {
-                ForEach(allSpeakers.filter { $0.id != speaker?.id }) { sp in
-                    Button(sp.label) { onReassign(sp.id) }
+                if paragraph.following.isEmpty {
+                    speakerChoices(for: segment)
+                } else {
+                    ForEach(paragraph.lines) { line in
+                        Menu(String(line.text.prefix(65))) { speakerChoices(for: line) }
+                    }
                 }
             } label: {
-                Label("This Line Was Said By", systemImage: "person.2")
+                Label("Reassign Sentence", systemImage: "person.2")
             }
+        }
+    }
+
+    @ViewBuilder private func speakerChoices(for line: TranscriptSegment) -> some View {
+        ForEach(allSpeakers.filter { $0.id != speaker?.id }) { sp in
+            Button(sp.label) { onReassign(line.id, sp.id) }
         }
     }
 

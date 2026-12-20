@@ -58,18 +58,24 @@ final class AcousticEchoDetector: @unchecked Sendable {
         (microphone ? mic : call).append(audio)
     }
 
-    func isEcho(from start: Double, to end: Double) -> Bool {
-        guard start.isFinite, end.isFinite, end > start, end - start <= 55 else { return false }
+    enum Evidence: Sendable { case independent, possible, echo }
+
+    func evidence(from start: Double, to end: Double) -> Evidence {
+        guard start.isFinite, end.isFinite, end > start, end - start <= 55 else { return .independent }
         let lo = Int((start * 16_000).rounded()), hi = Int((end * 16_000).rounded())
         guard let local = mic.window(start: lo, end: hi),
-              let reference = call.window(start: lo - 4_800, end: hi + 320) else { return false }
-        return Self.matches(mic: local, reference: reference)
+              let reference = call.window(start: lo - 4_800, end: hi + 320) else { return .independent }
+        return Self.compare(mic: local, reference: reference)
     }
 
     /// Search for the acoustic delay (−20…300 ms) independently in 100 ms frames.
     /// A mixture, an unrelated interjection, or missing reference audio must survive.
     static func matches(mic: [Float], reference: [Float]) -> Bool {
-        guard mic.count >= 1_600, reference.count >= mic.count else { return false }
+        compare(mic: mic, reference: reference) == .echo
+    }
+
+    static func compare(mic: [Float], reference: [Float]) -> Evidence {
+        guard mic.count >= 1_600, reference.count >= mic.count else { return .independent }
         // Box-filter to 4 kHz. Both inputs use the same capture clock and sample rate.
         func reduce(_ input: [Float]) -> [Float] {
             var output = [Float](repeating: 0, count: input.count / 4)
@@ -86,6 +92,7 @@ final class AcousticEchoDetector: @unchecked Sendable {
         for i in y.indices { energy[i+1] = energy[i] + Double(y[i] * y[i]) }
         var active = 0, matched = 0
         var delays: [Int] = []
+        var reflectedDelays: [Int] = []
         var scores: [Double] = []
         return x.withUnsafeBufferPointer { mic in
             y.withUnsafeBufferPointer { ref in
@@ -106,16 +113,25 @@ final class AcousticEchoDetector: @unchecked Sendable {
                     }
                     scores.append(best)
                     if best >= 0.60 { matched += 1; delays.append(delay) }
-                    // Keep the whole utterance if there is a distinct, independently voiced word.
-                    if active - matched >= 2 { return false }
+                    if best >= 0.16 { reflectedDelays.append(delay) }
                 }
-                guard matched >= 1, matched * 10 >= active * 9 else { return false }
-                // A quieter interjection can preserve the apparent echo delay. A
-                // sustained rise in unexplained energy should still keep the line.
-                let typical = scores.sorted()[active * 3 / 4]
-                guard scores.filter({ $0 < typical - 0.15 }).count < 2 else { return false }
-                let median = delays.sorted()[matched / 2]
-                return delays.filter { abs($0 - median) <= 32 }.count * 10 >= matched * 9
+                func stable(_ offsets: [Int], fraction: Double) -> Bool {
+                    guard !offsets.isEmpty else { return false }
+                    let median = offsets.sorted()[offsets.count / 2]
+                    return Double(offsets.filter { abs($0 - median) <= 32 }.count) >= Double(offsets.count) * fraction
+                }
+                // Only a clean, consistent copy can be discarded on audio alone.
+                if matched >= 1, active - matched < 2, matched * 10 >= active * 9, stable(delays, fraction: 0.9) {
+                    let typical = scores.sorted()[active * 3 / 4]
+                    if scores.filter({ $0 < typical - 0.15 }).count < 2 { return .echo }
+                }
+                // Reflections and speaker EQ reduce correlation while retaining a
+                // common delay. This can hold a preview for the digital input, but
+                // must never remove a final or a quiet interruption by itself.
+                if active >= 2, reflectedDelays.count * 3 >= active * 2, stable(reflectedDelays, fraction: 0.7) {
+                    return .possible
+                }
+                return .independent
             }
         }
     }

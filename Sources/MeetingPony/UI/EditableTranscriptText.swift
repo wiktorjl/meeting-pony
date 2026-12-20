@@ -7,6 +7,7 @@ struct EditableTranscriptText: View {
     let controller: MeetingController
     let meetingID: UUID
     let segment: TranscriptSegment
+    var paragraph: TranscriptParagraph? = nil
     let query: String
     @Binding var editingSegmentID: UUID?
     var liveTail: LiveCaptions?
@@ -17,6 +18,8 @@ struct EditableTranscriptText: View {
     private static let lineSpacing: CGFloat = 3.5
     @Environment(\.undoManager) private var undoManager
     @State private var original: String?
+    @State private var editedLineID: UUID?
+    @State private var caretOffset: Int?
     @State private var editingTranslatedText = false
     @State private var clickPoint: CGPoint?
     @State private var textWidth: CGFloat = 0
@@ -24,18 +27,21 @@ struct EditableTranscriptText: View {
     @State private var draft = ""
     @FocusState private var focused: Bool
 
-    private var displayedText: String {
-        segment.displayText(englishOnly: englishOnly)
-    }
+    private var lines: [TranscriptSegment] { paragraph?.lines ?? [segment] }
 
-    private var activeFieldSourceText: String {
-        editingTranslatedText ? (segment.translatedText ?? segment.text) : segment.text
+    private func displayedText(_ sentences: ArraySlice<TranscriptSegment>) -> String {
+        sentences.map { $0.displayText(englishOnly: englishOnly) }.joined(separator: " ")
     }
 
     var body: some View {
         Group {
-            if let original {
+            if let original, let index = lines.firstIndex(where: { $0.id == editedLineID }) {
+                let active = lines[index]
+                let source = editingTranslatedText ? (active.translatedText ?? active.text) : active.text
                 VStack(alignment: .leading, spacing: 6) {
+                    if index > 0 {
+                        HighlightedTranscriptText(source: displayedText(lines[..<index]), query: query)
+                    }
                     TextField("Transcript text", text: $draft, selection: $selection, axis: .vertical)
                         .textFieldStyle(.plain)
                         .focused($focused)
@@ -82,14 +88,15 @@ struct EditableTranscriptText: View {
                         .help("Save correction (Return)")
                     }
 
-                    let added = String(activeFieldSourceText.dropFirst(original.count)).trimmingCharacters(in: .whitespaces)
-                    if liveTail != nil || !added.isEmpty {
-                        transcript(added)
+                    let added = String(source.dropFirst(original.count)).trimmingCharacters(in: .whitespaces)
+                    let rest = displayedText(lines[(index + 1)...])
+                    if liveTail != nil || !added.isEmpty || !rest.isEmpty {
+                        transcript([added, rest].filter { !$0.isEmpty }.joined(separator: " "))
                     }
                 }
             } else {
-                Button(action: beginEditing) {
-                    transcript(displayedText)
+                Button { DispatchQueue.main.async { beginEditing() } } label: {
+                    transcript(displayedText(lines[...]))
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -106,7 +113,7 @@ struct EditableTranscriptText: View {
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: editingSegmentID) { _, id in
-            if id != segment.id { finish(save: true) }
+            if id != editedLineID { finish(save: true) }
         }
         .onDisappear { finish(save: true) }
     }
@@ -123,12 +130,17 @@ struct EditableTranscriptText: View {
     }
 
     private func beginEditing() {
-        let editTranslation = englishOnly && segment.hasTranslation
+        let offset = clickPoint.flatMap { characterOffset(at: $0, in: displayedText(lines[...])) }
+        let hit = offset.flatMap { paragraph?.following.isEmpty == false ? paragraph?.sentence(at: $0) : nil }
+        let line = hit?.line ?? segment
+        caretOffset = hit?.offset ?? offset
+        editedLineID = line.id
+        let editTranslation = englishOnly && line.hasTranslation
         editingTranslatedText = editTranslation
-        let source = editTranslation ? (segment.translatedText ?? segment.text) : segment.text
+        let source = editTranslation ? (line.translatedText ?? line.text) : line.text
         original = source
         draft = source
-        editingSegmentID = segment.id
+        editingSegmentID = line.id
     }
 
     private func focusEditor() async {
@@ -137,14 +149,15 @@ struct EditableTranscriptText: View {
         focused = true
         await Task.yield()
         guard !Task.isCancelled, focused else { return }
-        selection = TextSelection(insertionPoint: clickPoint.map(insertionPoint) ?? draft.endIndex)
+        let offset = min(caretOffset ?? draft.utf16.count, draft.utf16.count)
+        selection = TextSelection(insertionPoint: String.Index(utf16Offset: offset, in: draft))
     }
 
-    private func insertionPoint(at point: CGPoint) -> String.Index {
-        guard textWidth > 0 else { return draft.endIndex }
+    private func characterOffset(at point: CGPoint, in text: String) -> Int? {
+        guard textWidth > 0 else { return nil }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = Self.lineSpacing
-        let storage = NSTextStorage(string: draft, attributes: [
+        let storage = NSTextStorage(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: fontSize), .paragraphStyle: paragraph
         ])
         let layout = NSLayoutManager()
@@ -154,21 +167,23 @@ struct EditableTranscriptText: View {
         layout.addTextContainer(container)
         var fraction: CGFloat = 0
         let offset = layout.characterIndex(for: point, in: container, fractionOfDistanceBetweenInsertionPoints: &fraction)
-        guard offset < storage.length else { return draft.endIndex }
-        let character = (draft as NSString).rangeOfComposedCharacterSequence(at: offset)
-        return String.Index(utf16Offset: fraction < 0.5 ? character.location : NSMaxRange(character), in: draft)
+        guard offset < storage.length else { return storage.length }
+        let character = (text as NSString).rangeOfComposedCharacterSequence(at: offset)
+        return fraction < 0.5 ? character.location : NSMaxRange(character)
     }
 
     private func finish(save: Bool) {
-        guard let original else { return }
+        guard let original, let editedLineID else { return }
+        self.editedLineID = nil
+        caretOffset = nil
         let wasTranslation = editingTranslatedText
         self.original = nil
         editingTranslatedText = false
         clickPoint = nil
         selection = nil
-        if editingSegmentID == segment.id { editingSegmentID = nil }
+        if editingSegmentID == editedLineID { editingSegmentID = nil }
         if save {
-            controller.correctTranscript(meetingID: meetingID, segmentID: segment.id,
+            controller.correctTranscript(meetingID: meetingID, segmentID: editedLineID,
                                          replacing: original, with: draft,
                                          editingTranslation: wasTranslation, undoManager: undoManager)
         }

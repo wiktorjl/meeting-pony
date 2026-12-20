@@ -325,6 +325,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var segments: [TranscriptSegment]
     var summary: MeetingSummary?
     var liveNotes: MeetingNotes?
+    var microphoneEchoes: MicrophoneEchoes?
     var qaHistory: [MeetingQAEntry]
     var tags: [String]
     var languageIdentifier: String?
@@ -366,7 +367,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory, tags
-        case languageIdentifier, translationTargetLanguage, editedAt, liveNotes
+        case languageIdentifier, translationTargetLanguage, editedAt, liveNotes, microphoneEchoes
     }
 
     init(from decoder: Decoder) throws {
@@ -380,6 +381,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         speakers = try c.decode([SpeakerProfile].self, forKey: .speakers)
         segments = try c.decode([TranscriptSegment].self, forKey: .segments)
         summary = try c.decodeIfPresent(MeetingSummary.self, forKey: .summary)
+        microphoneEchoes = try c.decodeIfPresent(MicrophoneEchoes.self, forKey: .microphoneEchoes)
         if let notes = try? c.decode(MeetingNotes.self, forKey: .liveNotes), notes.isValid(for: segments) {
             liveNotes = notes
         }

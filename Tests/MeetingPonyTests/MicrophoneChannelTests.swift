@@ -101,6 +101,44 @@ struct MicrophoneChannelTests {
                 "echo kept: \(segments.filter { $0.source == .localMicrophone }.map(\.text))")
     }
 
+    /// Reflections and a 55 ms delay break sample-for-sample echo matching.
+    /// Feed the mic first so neither the previews nor final results can rely
+    /// on the system recognizer being first.
+    @Test(.enabled(if: modelsEnabled))
+    func roomPlaybackDoesNotCreateASecondSpeaker() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let call = StandInCapture(), mic = StandInCapture()
+        let controller = makeController(call: call, mic: mic, directory: directory)
+        controller.startLiveConferenceCall()
+        try await waitUntil { controller.phase.isRecording }
+        let remote = try #require(call.onAudio), local = try #require(mic.onAudio)
+        let buffers = try demo(seconds: 12)
+        let samples = buffers.flatMap { Array(UnsafeBufferPointer(start: $0.floatChannelData![0], count: Int($0.frameLength))) }
+        let start = ProcessInfo.processInfo.systemUptime
+        var offset = 0
+        for buffer in buffers {
+            let copy = scaled(buffer, by: 0)
+            for i in 0..<Int(buffer.frameLength) {
+                func delayed(_ n: Int) -> Float { offset + i >= n ? samples[offset + i - n] : 0 }
+                copy.buffer.floatChannelData![0][i] = 0.40 * delayed(880) + 0.29 * delayed(982) - 0.22 * delayed(1_101)
+            }
+            let time = start + Double(offset) / 16_000
+            local(CapturedAudio(buffer: copy.buffer, level: 0.3, hostTime: time))
+            remote(CapturedAudio(buffer: buffer, level: 0.8, hostTime: time))
+            offset += Int(buffer.frameLength)
+        }
+        controller.stopRecording()
+        try await waitUntil { controller.phase == .idle }
+        let meeting = try #require(controller.selectedMeeting)
+        let micLines = meeting.segments.filter { $0.source == .localMicrophone }
+        #expect(micLines.isEmpty, "Repeated lines: \(micLines.map(\.text))")
+        #expect(meeting.segments.contains { $0.text.contains("Friday") })
+        #expect(meeting.speakers.count == Set(meeting.segments.map(\.speakerId)).count)
+        #expect(meeting.liveNotes?.processed == meeting.segments.count)
+        #expect(controller.liveCaptions.items.isEmpty)
+    }
+
     /// With nothing on the call at the time, the same speech on the microphone is someone in the room.
     @Test(.enabled(if: modelsEnabled))
     func microphoneSpeechDuringASilentCallIsKept() async throws {
