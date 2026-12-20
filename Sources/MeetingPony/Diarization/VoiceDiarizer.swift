@@ -36,7 +36,7 @@ final class VoiceDiarizer: @unchecked Sendable {
     }
 
     /// Aggregate short turns, then refine the first estimate as more speech arrives.
-    /// At most three inferences per speaker, independent of meeting length.
+    /// After the first eight seconds, verify again with independent clean samples.
     private struct EnrollmentAudio {
         var through = 0
         var audio: [Float] = []
@@ -49,7 +49,7 @@ final class VoiceDiarizer: @unchecked Sendable {
             let clip = audio
             if audio.count == Self.limit {
                 audio = []
-                nextSize = 0
+                nextSize = Self.limit
             } else {
                 nextSize = audio.count < 80_000 ? 80_000 : Self.limit
             }
@@ -65,7 +65,14 @@ final class VoiceDiarizer: @unchecked Sendable {
     private var totalSamplesAppended: Int = 0
 
     private var clusters: [SpeakerCluster] = []
-    private var lastAssignedSpeakerId: UUID?
+    private var unknown = SpeakerProfile(label: "Unidentified", colorHex: VolatileCaption.provisionalColorHex)
+
+    private func unknownLocked(duration: TimeInterval) -> SpeakerProfile {
+        unknown.isUnidentified = true
+        unknown.segmentCount += 1
+        unknown.totalSpeakingSeconds += duration
+        return unknown
+    }
 
     // Precomputed DSP resources for 512-point FFT & 24-band Mel filterbank
     private let fftSize = 512
@@ -131,7 +138,7 @@ final class VoiceDiarizer: @unchecked Sendable {
         bufferStartSampleIndex = 0
         totalSamplesAppended = 0
         clusters.removeAll()
-        lastAssignedSpeakerId = nil
+        unknown = SpeakerProfile(label: "Unidentified", colorHex: VolatileCaption.provisionalColorHex)
         usesNeuralEmbeddings = NeuralSpeakerEmbedder.shared.isReady
         slotClusters.removeAll()
         activity = SpeakerActivityModelStore.shared.loadedModels.map { SpeakerActivityStream(models: $0) }
@@ -209,7 +216,8 @@ final class VoiceDiarizer: @unchecked Sendable {
             let mass = stream.slotMass(from: max(startTime, end - 0.8), to: end)
             lock.lock()
             defer { lock.unlock() }
-            if let best = mass.indices.max(by: { mass[$0] < mass[$1] }), mass[best] >= 0.08 {
+            if let best = mass.indices.max(by: { mass[$0] < mass[$1] }), mass[best] >= 0.08,
+               !mass.indices.contains(where: { $0 != best && mass[$0] > mass[best] * 0.8 }) {
                 return clusters[clusterIndexLocked(forSlot: best)].profile
             }
             return nil
@@ -251,23 +259,7 @@ final class VoiceDiarizer: @unchecked Sendable {
 
         // If we have no reliable voiced audio (very short interjection or noise)
         guard let vp = voicePrint, vp.voicedFrameCount >= 6 else {
-            if let lastId = lastAssignedSpeakerId,
-               let idx = clusters.firstIndex(where: { $0.profile.id == lastId }) {
-                clusters[idx].profile.segmentCount += 1
-                clusters[idx].profile.totalSpeakingSeconds += duration
-                return clusters[idx].profile
-            }
-            if !clusters.isEmpty {
-                clusters[0].profile.segmentCount += 1
-                clusters[0].profile.totalSpeakingSeconds += duration
-                lastAssignedSpeakerId = clusters[0].profile.id
-                return clusters[0].profile
-            }
-            let created = createClusterLocked(voicePrint: nil)
-            clusters[0].profile.segmentCount = 1
-            clusters[0].profile.totalSpeakingSeconds = duration
-            lastAssignedSpeakerId = created.profile.id
-            return clusters[0].profile
+            return unknownLocked(duration: duration)
         }
 
         // If first cluster was a placeholder without voiceprint, initialize it now
@@ -277,7 +269,6 @@ final class VoiceDiarizer: @unchecked Sendable {
             clusters[0].updateCount = 1
             clusters[0].profile.segmentCount += 1
             clusters[0].profile.totalSpeakingSeconds += duration
-            lastAssignedSpeakerId = clusters[0].profile.id
             return clusters[0].profile
         }
 
@@ -285,6 +276,7 @@ final class VoiceDiarizer: @unchecked Sendable {
             // Require sufficient voiced speech before spawning a brand-new speaker cluster,
             // so short phrases like "Thanks, team." or "I can take that." match an existing speaker instead.
             let canCreateNew = clusters.count < maxSpeakers && vp.voicedDuration >= minVoicedDurationForNewSpeaker
+            if !canCreateNew && best.score < similarityThreshold - 0.06 { return unknownLocked(duration: duration) }
             if best.score >= similarityThreshold || !canCreateNew {
                 // Update cluster centroid via EMA when segment is substantive
                 if vp.voicedDuration >= 0.9 && best.score >= similarityThreshold - 0.03 {
@@ -305,7 +297,6 @@ final class VoiceDiarizer: @unchecked Sendable {
                 }
                 clusters[best.index].profile.segmentCount += 1
                 clusters[best.index].profile.totalSpeakingSeconds += duration
-                lastAssignedSpeakerId = clusters[best.index].profile.id
                 return clusters[best.index].profile
             }
         }
@@ -315,7 +306,6 @@ final class VoiceDiarizer: @unchecked Sendable {
         _ = createClusterLocked(voicePrint: vp)
         clusters[newIdx].profile.segmentCount = 1
         clusters[newIdx].profile.totalSpeakingSeconds = duration
-        lastAssignedSpeakerId = clusters[newIdx].profile.id
         return clusters[newIdx].profile
     }
 
@@ -326,7 +316,7 @@ final class VoiceDiarizer: @unchecked Sendable {
     func profileSamples(for pieces: [AttributedSpeech]) -> [UUID: VoiceEmbedding] {
         guard NeuralSpeakerEmbedder.shared.isReady else { return [:] }
         var result: [UUID: VoiceEmbedding] = [:]
-        for piece in pieces {
+        for piece in pieces where piece.speaker.isUnidentified != true {
             let id = piece.speaker.id
             lock.lock()
             guard let index = clusters.firstIndex(where: { $0.profile.id == id }),
@@ -380,36 +370,32 @@ final class VoiceDiarizer: @unchecked Sendable {
         if words.isEmpty { words = [TimedWord(text: event.text, start: event.startTime, end: event.endTime)] }
 
         func argmax(_ m: [Float]) -> (Int, Float)? {
-            guard let i = m.indices.max(by: { m[$0] < m[$1] }) else { return nil }
+            guard let i = m.indices.max(by: { m[$0] < m[$1] }),
+                  !m.indices.contains(where: { $0 != i && m[$0] >= m[i] * 0.85 }) else { return nil }
             return (i, m[i])
         }
         // 1. Most likely speaker for each word (widening the window for very short or missed words).
         //    Mass is seconds of detected speech, so 0.25 × duration = speaking for a quarter of the word.
-        var slots: [Int?] = words.map { w in
+        let slots: [Int?] = words.map { w in
             let duration = Float(max(0.02, w.end - w.start))
             if let (k, v) = argmax(slotMass(w.start, w.end)), v / duration >= 0.25 { return k }
             if let (k, v) = argmax(slotMass(w.start - 0.4, w.end + 0.4)), v >= 0.08 { return k }
             return nil
         }
-        // 2. Words nobody was detected on inherit from their neighbours
-        if slots.allSatisfy({ $0 == nil }) {
-            var fallback: Int?
-            if let (k, v) = argmax(slotMass(event.startTime - 0.5, event.endTime + 0.5)), v >= 0.08 {
-                fallback = k
-            } else {
-                lock.lock()
-                if let lastId = lastAssignedSpeakerId, let ci = clusters.firstIndex(where: { $0.profile.id == lastId }) {
-                    fallback = slotClusters.first(where: { $0.value == ci })?.key
-                }
-                lock.unlock()
+        // Only bridge a brief detection gap inside a known voice. Silence, sustained
+        // overlap, and unsupported words at either end have no reliable identity.
+        let unknownSlot = -1
+        var resolved = slots.map { $0 ?? unknownSlot }
+        var cursor = 0
+        while cursor < slots.count {
+            if slots[cursor] != nil { cursor += 1; continue }
+            let gap = cursor
+            while cursor < slots.count && slots[cursor] == nil { cursor += 1 }
+            if gap > 0, cursor < slots.count, let left = slots[gap - 1], slots[cursor] == left,
+               words[cursor].start - words[gap - 1].end < 0.45 {
+                for i in gap..<cursor { resolved[i] = left }
             }
-            slots = Array(repeating: fallback ?? 0, count: words.count)
         }
-        var lastSeen: Int?
-        for i in slots.indices { if let s = slots[i] { lastSeen = s } else { slots[i] = lastSeen } }
-        lastSeen = nil
-        for i in slots.indices.reversed() { if let s = slots[i] { lastSeen = s } else { slots[i] = lastSeen } }
-        var resolved = slots.map { $0 ?? 0 }
 
         // 3. Smooth uncertain short flips, but keep a clearly voiced "yes" or "no"
         // even when Speech puts the question and reply in the same sentence.
@@ -417,7 +403,7 @@ final class VoiceDiarizer: @unchecked Sendable {
         func dur(_ r: Run) -> Double { words[r.hi].end - words[r.lo].start }
         func needsSmoothing(_ r: Run) -> Bool {
             let duration = Float(dur(r))
-            guard duration < 0.5, r.hi - r.lo < 2 else { return false }
+            guard r.slot != unknownSlot, duration < 0.5, r.hi - r.lo < 2 else { return false }
             let mass = slotMass(words[r.lo].start, words[r.hi].end)
             guard mass.indices.contains(r.slot) else { return true }
             let clearVoice = mass[r.slot] >= max(0.12, duration * 0.65)
@@ -452,10 +438,14 @@ final class VoiceDiarizer: @unchecked Sendable {
             let text = p.words.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             let start = p.words.first!.start, end = p.words.last!.end
+            if p.slot == unknownSlot {
+                let speaker = unknownLocked(duration: max(0.2, end - start))
+                out.append(AttributedSpeech(speaker: speaker, text: text, startTime: start, endTime: end))
+                continue
+            }
             let ci = clusterIndexLocked(forSlot: p.slot)
             clusters[ci].profile.segmentCount += 1
             clusters[ci].profile.totalSpeakingSeconds += max(0.2, end - start)
-            lastAssignedSpeakerId = clusters[ci].profile.id
             out.append(AttributedSpeech(speaker: clusters[ci].profile, text: text, startTime: start, endTime: end))
         }
         if debugScores {
@@ -491,17 +481,11 @@ final class VoiceDiarizer: @unchecked Sendable {
         func credit(_ idx: Int) -> SpeakerProfile {
             clusters[idx].profile.segmentCount += 1
             clusters[idx].profile.totalSpeakingSeconds += duration
-            lastAssignedSpeakerId = clusters[idx].profile.id
             return clusters[idx].profile
         }
 
         guard let emb = embedding else {
-            // Too short / unvoiced to identify: keep it with whoever spoke last
-            if let lastId = lastAssignedSpeakerId, let idx = clusters.firstIndex(where: { $0.profile.id == lastId }) {
-                return credit(idx)
-            }
-            if clusters.isEmpty { _ = createClusterLocked(voicePrint: nil) }
-            return credit(0)
+            return unknownLocked(duration: duration)
         }
 
         // First real voiceprint initializes the placeholder "Speaker 1"
@@ -529,6 +513,7 @@ final class VoiceDiarizer: @unchecked Sendable {
         }
 
         let canCreateNew = clusters.count < maxSpeakers && voicedSeconds >= neuralMinVoicedForNewSpeaker
+        if !canCreateNew && bestScore < neuralAssignThreshold - 0.08 { return unknownLocked(duration: duration) }
         if bestScore >= neuralAssignThreshold || !canCreateNew {
             // Running-mean centroid update from confident, substantial segments
             if bestScore >= neuralAssignThreshold + 0.12 && voicedSeconds >= 1.0 {
@@ -643,6 +628,14 @@ final class VoiceDiarizer: @unchecked Sendable {
         return (bestIdx, bestScore)
     }
 
+    /// Never use a later sentence's audio to review a missing interval.
+    func reviewSamples(from start: Double, to end: Double) -> [Float] {
+        lock.withLock {
+            guard end > start, end - start < 25, Int(start * sampleRate) >= bufferStartSampleIndex else { return [] }
+            return sliceLocked(startTime: max(0, start - 0.08), endTime: end + 0.08)
+        }
+    }
+
     private func sliceLocked(startTime: TimeInterval, endTime: TimeInterval) -> [Float] {
         guard !samples.isEmpty else { return [] }
         let startAbs = Int(max(0, startTime) * sampleRate)
@@ -655,10 +648,7 @@ final class VoiceDiarizer: @unchecked Sendable {
             return Array(samples[relStart..<relEnd])
         }
 
-        // Fallback: take latest window if timestamps drifted slightly ahead of buffer
-        let tailCount = min(samples.count, Int(sampleRate * 2.5))
-        guard tailCount >= fftSize else { return [] }
-        return Array(samples[(samples.count - tailCount)..<samples.count])
+        return []
     }
 
     // MARK: - Acoustic Feature Extraction (vDSP FFT + MFCC + Pitch F0)

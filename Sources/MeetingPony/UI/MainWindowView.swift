@@ -4,6 +4,7 @@ import Translation
 
 enum DeckDetailTab: String, CaseIterable, Identifiable {
     case transcript
+    case notes
     case summary
     case ask
 
@@ -12,6 +13,7 @@ enum DeckDetailTab: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .transcript: return "TRANSCRIPT"
+        case .notes: return "NOTES"
         case .summary: return "SUMMARY"
         case .ask: return "ASK"
         }
@@ -25,6 +27,7 @@ struct MainWindowView: View {
 
     @State private var detailTab: DeckDetailTab = .transcript
     @State private var showVoices = false
+    @State private var showVocabulary = false
     @State private var selectedProfileID: UUID?
     @State private var speakerSearch = ""
     @State private var historySearch = ""
@@ -112,8 +115,11 @@ struct MainWindowView: View {
         .translationTask(controller.translationDownloadConfig) { session in
             await controller.handleTranslationTaskSession(session)
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if !controller.phase.isBusy { controller.refreshSources() }
+        .onChange(of: controller.selectedLanguageIdentifier) { _, _ in controller.prepareTranscriptionModel() }
+        .onChange(of: controller.micUsesEnglish) { _, _ in controller.prepareTranscriptionModel() }
+        .sheet(isPresented: $showVocabulary) { VocabularyView(controller: controller) }
+        .task(id: selectedMeeting?.id) {
+            if let id = selectedMeeting?.id { controller.refreshNotes(for: id) }
         }
         .onChange(of: controller.activeMeetingID) { _, id in
             if id != nil {
@@ -197,6 +203,14 @@ struct MainWindowView: View {
                         EmptyView()
                     } trailing: {
                         HStack(spacing: 6) {
+                            if selectedMeeting != nil {
+                                Button(detailTab == .notes ? "TRANSCRIPT" : "NOTES") {
+                                    detailTab = detailTab == .notes ? .transcript : .notes
+                                }
+                                .buttonStyle(.plain)
+                                .font(AppTheme.monoLabel(9, weight: .bold))
+                                .foregroundStyle(AppTheme.ledBlue)
+                            }
                             if selectedIsLive && !controller.phase.isPaused {
                                 Text("LIVE")
                                     .font(AppTheme.monoLabel(8.5, weight: .bold))
@@ -244,21 +258,25 @@ struct MainWindowView: View {
                     alertBanners(compact: true)
 
                     if let meeting = selectedMeeting {
-                        TranscriptView(
-                            controller: controller,
-                            meeting: meeting,
-                            isLive: selectedIsLive,
-                            isCompact: true,
-                            targetSegmentID: $transcriptTarget,
-                            onBrowseSpeaker: { id in
-                                isCompactMode = false
-                                browseSpeaker(id)
-                            },
-                            searchQuery: "",
-                            activeTagFilter: nil,
-                            onSelectTag: { _ in },
-                            onToast: { icon, text in showToast(icon: icon, text: text) }
-                        )
+                        if detailTab == .notes {
+                            notes(for: meeting)
+                        } else {
+                            TranscriptView(
+                                controller: controller,
+                                meeting: meeting,
+                                isLive: selectedIsLive,
+                                isCompact: true,
+                                targetSegmentID: $transcriptTarget,
+                                onBrowseSpeaker: { id in
+                                    isCompactMode = false
+                                    browseSpeaker(id)
+                                },
+                                searchQuery: "",
+                                activeTagFilter: nil,
+                                onSelectTag: { _ in },
+                                onToast: { icon, text in showToast(icon: icon, text: text) }
+                            )
+                        }
                     } else {
                         CompactReadyView(
                             scope: controller.captureScopeDescription,
@@ -278,7 +296,7 @@ struct MainWindowView: View {
                     CompactQuickAskModule(
                         controller: controller,
                         qaJob: controller.qaJob,
-                        liveCaptions: controller.liveCaptions,
+                        onJump: { openTurn(meetingID: meeting.id, segmentID: $0) },
                         meeting: meeting,
                         isLive: selectedIsLive && !controller.phase.isPaused,
                         questionDraft: $miniQuestionDraft,
@@ -295,6 +313,7 @@ struct MainWindowView: View {
     }
 
     private var compactStreamTitle: String {
+        if detailTab == .notes && selectedMeeting != nil { return selectedIsLive ? "LIVE NOTES" : "NOTES" }
         if selectedIsLive { return "LIVE TRANSCRIPT" }
         if let meeting = selectedMeeting {
             return meeting.title.uppercased()
@@ -340,7 +359,7 @@ struct MainWindowView: View {
 
                 HStack(spacing: 5) {
                     HardwareLED(color: paused ? AppTheme.ledAmber : AppTheme.ledMint, isOn: true, size: 5)
-                    Text(controller.captureMicrophone || controller.selectedSource.isMicrophoneOnly ? "MIC" : "CALL")
+                    Text(controller.phase == .recording(.liveCall) || controller.phase == .paused(.liveCall) ? "SYS + MIC" : "FILE")
                         .font(AppTheme.monoLabel(9, weight: .bold))
                         .foregroundStyle(paused ? AppTheme.ledAmber : AppTheme.ledMint)
                 }
@@ -393,15 +412,11 @@ struct MainWindowView: View {
                     .frame(height: 25)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
-                .help("Start recording \(controller.captureScopeDescription) (⌘R)")
+                .help("Record all system audio and your microphone, even when muted in a call (⌘R)")
 
-                compactSourceMenu
-
+                captureLabel
                 Spacer(minLength: 4)
-
-                if !controller.selectedSource.isMicrophoneOnly {
-                    micToggleButton(height: 25)
-                }
+                languageMenu
             }
         }
     }
@@ -549,23 +564,19 @@ struct MainWindowView: View {
                     .frame(height: 26)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
-                .help("Start recording \(controller.captureScopeDescription) (⌘R)")
+                .help("Record all system audio and your microphone, even when muted in a call (⌘R)")
 
-                sourceMenu
-
-                if !controller.selectedSource.isMicrophoneOnly {
-                    micToggleButton(height: 26)
-                }
-
+                captureLabel
                 languageMenu
             }
 
             Spacer(minLength: 8)
 
-            // Right: Mode Switcher (TRANSCRIPT / SUMMARY / ASK) + Export
+            // Meeting views and export
             if !showVoices, let meeting = selectedMeeting {
                 HStack(spacing: 4) {
                     modeSwitchButton(.transcript, badge: nil)
+                    modeSwitchButton(.notes, badge: nil)
                     modeSwitchButton(.summary, badge: meeting.summary != nil ? "•" : nil)
                     modeSwitchButton(.ask, badge: meeting.qaHistory.isEmpty ? nil : "\(meeting.qaHistory.count)")
                 }
@@ -848,13 +859,11 @@ struct MainWindowView: View {
                     .font(AppTheme.monoLabel(9, weight: .medium))
                     .foregroundStyle(AppTheme.inkTertiary)
                 Spacer()
-                if controller.autoRecordZoom {
-                    HStack(spacing: 4) {
-                        HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 4.5)
-                        Text("AUTO ZOOM")
-                            .font(AppTheme.monoLabel(8, weight: .bold))
-                            .foregroundStyle(AppTheme.ledAmber)
-                    }
+                if controller.phase.canStop {
+                    Text(controller.transcriptionEngineLabel)
+                        .font(AppTheme.monoLabel(8, weight: .bold))
+                        .foregroundStyle(AppTheme.ledMint)
+                        .lineLimit(1)
                 }
             }
             .padding(.horizontal, 10)
@@ -885,49 +894,49 @@ struct MainWindowView: View {
                 switch detailTab {
                 case .transcript:
                     VStack(spacing: 0) {
-                        TranscriptView(
-                            controller: controller,
-                            meeting: meeting,
-                            isLive: selectedIsLive,
-                            isCompact: false,
-                            targetSegmentID: $transcriptTarget,
-                            onBrowseSpeaker: browseSpeaker,
-                            searchQuery: searchText,
-                            activeTagFilter: selectedTag,
-                            onSelectTag: toggleTagFilter,
-                            onToast: { icon, text in showToast(icon: icon, text: text) }
-                        )
+                        GeometryReader { geo in
+                            HStack(spacing: 0) {
+                                TranscriptView(
+                                    controller: controller,
+                                    meeting: meeting,
+                                    isLive: selectedIsLive,
+                                    isCompact: false,
+                                    targetSegmentID: $transcriptTarget,
+                                    onBrowseSpeaker: browseSpeaker,
+                                    searchQuery: searchText,
+                                    activeTagFilter: selectedTag,
+                                    onSelectTag: toggleTagFilter,
+                                    onToast: { icon, text in showToast(icon: icon, text: text) }
+                                )
+                                if selectedIsLive && geo.size.width >= 710 {
+                                    Rectangle().fill(AppTheme.hairline).frame(width: 1)
+                                    notes(for: meeting)
+                                        .frame(width: min(340, geo.size.width * 0.39))
+                                }
+                            }
+                        }
 
                         // Slim docked quick-ask bar at bottom of transcript (submitting opens Ask tab)
                         ExpandedQuickAskDock(
                             isLive: selectedIsLive && !controller.phase.isPaused,
-                            hasContent: !meeting.segments.isEmpty || (selectedIsLive && !controller.liveCaptions.items.isEmpty),
+                            hasContent: !meeting.segments.isEmpty,
                             onSubmitQuestion: { question in
                                 detailTab = .ask
                                 controller.askQuestion(meetingID: meeting.id, question: question)
                             }
                         )
                     }
-                case .summary:
+                case .notes:
+                    notes(for: meeting)
+                case .summary, .ask:
                     SummaryPanelView(
                         controller: controller,
                         job: controller.summaryJob,
                         qaJob: controller.qaJob,
-                        liveCaptions: controller.liveCaptions,
+                        onJump: { openTurn(meetingID: meeting.id, segmentID: $0) },
                         meeting: meeting,
                         isLive: selectedIsLive,
-                        mode: .summary,
-                        onToast: { icon, text in showToast(icon: icon, text: text) }
-                    )
-                case .ask:
-                    SummaryPanelView(
-                        controller: controller,
-                        job: controller.summaryJob,
-                        qaJob: controller.qaJob,
-                        liveCaptions: controller.liveCaptions,
-                        meeting: meeting,
-                        isLive: selectedIsLive,
-                        mode: .ask,
+                        mode: detailTab,
                         onToast: { icon, text in showToast(icon: icon, text: text) }
                     )
                 }
@@ -944,122 +953,29 @@ struct MainWindowView: View {
         .background(AppTheme.surfacePrimary)
     }
 
+    private func notes(for meeting: MeetingRecord) -> some View {
+        LiveNotesView(controller: controller, meeting: meeting, isLive: selectedIsLive) { segmentID in
+            openTurn(meetingID: meeting.id, segmentID: segmentID)
+        }
+        .id(meeting.id)
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .frame(maxWidth: 740)
+        .frame(maxWidth: .infinity)
+        .background(AppTheme.surfaceRail)
+    }
+
     // MARK: - Shared Hardware Menus & Buttons
 
-    private func micToggleButton(height: CGFloat) -> some View {
-        Button {
-            controller.captureMicrophone.toggle()
-        } label: {
-            HStack(spacing: 5) {
-                HardwareLED(color: AppTheme.ledMint, isOn: controller.captureMicrophone, size: 5)
-                Text("MIC")
-                    .font(AppTheme.monoLabel(9.5, weight: .bold))
-                    .tracking(0.5)
-            }
-            .foregroundStyle(controller.captureMicrophone ? AppTheme.ledMint : AppTheme.inkSecondary)
-            .padding(.horizontal, 8)
-            .frame(height: height)
-        }
-        .buttonStyle(HardwareKeyButtonStyle(variant: controller.captureMicrophone ? .activeMint : .standard))
-        .help(controller.captureMicrophone
-              ? "Local microphone ON (records even when muted in call)"
-              : "Enable local microphone capture")
-    }
-
-    private var sourceMenu: some View {
-        Menu {
-            sourceMenuItems
-        } label: {
-            HStack(spacing: 5) {
-                HardwareLED(color: AppTheme.ledBlue, isOn: true, size: 5)
-                Text(compactSourceLabel)
-                    .font(AppTheme.monoLabel(9.5, weight: .bold))
-                    .tracking(0.3)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(AppTheme.inkTertiary)
-            }
-            .foregroundStyle(AppTheme.ink)
-            .padding(.horizontal, 9)
-            .frame(height: 26)
-        }
-        .menuStyle(.button)
-        .buttonStyle(HardwareKeyButtonStyle())
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("Choose audio source, microphone mode, or automatic Zoom recording")
-    }
-
-    private var compactSourceMenu: some View {
-        Menu {
-            sourceMenuItems
-            Divider()
-            Menu("Language (\(controller.selectedLanguage.shortName))") {
-                languageMenuItems
-            }
-            Divider()
-            Button("Transcribe Audio File…") { controller.importAudioFile() }
-                .disabled(controller.phase.isBusy)
-            Button("Run 3-Speaker Demo") { controller.startLiveDemoCall() }
-                .disabled(controller.phase.isBusy)
-        } label: {
-            HStack(spacing: 4) {
-                Text(compactSourceName(controller.selectedSource))
-                    .font(AppTheme.monoLabel(9.5, weight: .semibold))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(AppTheme.inkTertiary)
-            }
-            .foregroundStyle(AppTheme.ink)
+    private var captureLabel: some View {
+        Text("SYSTEM + MIC")
+            .font(AppTheme.monoLabel(9.5, weight: .bold))
+            .foregroundStyle(AppTheme.inkSecondary)
             .padding(.horizontal, 8)
             .frame(height: 25)
-        }
-        .menuStyle(.button)
-        .buttonStyle(HardwareKeyButtonStyle())
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("Choose audio source, language, or import file")
-    }
-
-    @ViewBuilder
-    private var sourceMenuItems: some View {
-        Picker("Listen To", selection: $controller.selectedSource) {
-            ForEach(controller.availableSources) { src in
-                Label(src.isRunning ? src.name : "\(src.name) (not running)", systemImage: src.iconName).tag(src)
-            }
-        }
-        .pickerStyle(.inline)
-
-        if !controller.selectedSource.isMicrophoneOnly {
-            Divider()
-            Toggle("Also Transcribe My Microphone", isOn: $controller.captureMicrophone)
-            if controller.captureMicrophone {
-                Text("Records your mic even when you’re muted in the call.")
-                    .font(.caption)
-                Picker("Microphone Picks Up", selection: $controller.micSpeakerMode) {
-                    Text("Only Me (Headset)").tag(MicSpeakerMode.onlyYou)
-                    Text("Several People (Room)").tag(MicSpeakerMode.recognizeMultiple)
-                }
-            }
-        }
-        Divider()
-        ZoomRecordingControls(controller: controller)
-    }
-
-    private var compactSourceLabel: String {
-        let base = compactSourceName(controller.selectedSource)
-        if !controller.selectedSource.isMicrophoneOnly && controller.captureMicrophone {
-            return "\(base) + Mic"
-        }
-        return base
-    }
-
-    private func compactSourceName(_ source: AudioCaptureSource) -> String {
-        if source.isMicrophoneOnly { return "Mic" }
-        if source.isAllSystemAudio { return "System" }
-        return source.name
+            .recessedWell(cornerRadius: 4)
+            .accessibilityLabel(controller.captureScopeDescription)
+            .help("Records all system sounds and your microphone, even when muted in a call.")
     }
 
     private func compactLanguageCode(_ lang: SupportedSpeechLanguage) -> String {
@@ -1098,6 +1014,19 @@ struct MainWindowView: View {
     @ViewBuilder
     private var languageMenuItems: some View {
         let current = controller.selectedLanguage
+        if ParakeetModel.language(for: current.id) != nil || controller.micUsesEnglish {
+            if controller.parakeetInstalled {
+                Text("Parakeet Ultra · On device")
+            } else if controller.preparingParakeet {
+                Text("Downloading Parakeet Ultra · Using Apple Speech")
+            } else {
+                Button("Retry Parakeet Ultra Download (630 MB)") { controller.prepareTranscriptionModel() }
+            }
+        } else {
+            Text("Apple Speech · On device")
+        }
+        Button("Meeting Vocabulary…", systemImage: "character.book.closed") { showVocabulary = true }
+        Divider()
         if !current.isEnglish {
             if current.translationState.canTranslateToEnglish {
                 Toggle("Live Translate to English", isOn: $controller.liveTranslateToEnglish)
@@ -1115,9 +1044,7 @@ struct MainWindowView: View {
                 Text("On-device English translation isn’t available for \(current.shortName).")
             }
 
-            if !controller.selectedSource.isMicrophoneOnly && controller.captureMicrophone {
-                Toggle("My Microphone Speaks English", isOn: $controller.micUsesEnglish)
-            }
+            Toggle("My Microphone Speaks English", isOn: $controller.micUsesEnglish)
             Divider()
         } else if controller.selectedMeeting?.hasTranslations == true {
             Toggle("English Only", isOn: $controller.englishOnlyTranscript)
@@ -1207,8 +1134,8 @@ struct MainWindowView: View {
             .transition(.move(edge: .top).combined(with: .opacity))
         }
 
-        if let source = controller.recordingCallSource {
-            CallAudioNotice(meters: controller.meters, source: source, horizontalPadding: pad)
+        if controller.phase == .recording(.liveCall) {
+            CallAudioNotice(meters: controller.meters, horizontalPadding: pad)
         }
 
         if let notice = controller.translationPackNotice {
@@ -1379,7 +1306,7 @@ private struct CompactHeadOLED: View {
             let count = meeting.speakers.count
             return "\(count) \(count == 1 ? "SPEAKER" : "SPEAKERS") · \(lang)"
         }
-        return controller.autoRecordZoom ? "AUTO ZOOM · \(lang)" : "READY · \(lang)"
+        return "READY · \(lang)"
     }
 
     var body: some View {
@@ -1482,7 +1409,7 @@ private struct ExpandedLiveOLED: View {
 private struct CompactQuickAskModule: View {
     @ObservedObject var controller: MeetingController
     @ObservedObject var qaJob: QAJob
-    @ObservedObject var liveCaptions: LiveCaptions
+    let onJump: (UUID) -> Void
     let meeting: MeetingRecord
     let isLive: Bool
     @Binding var questionDraft: String
@@ -1491,12 +1418,8 @@ private struct CompactQuickAskModule: View {
     var onToast: (String, String) -> Void
 
     private var isAskingHere: Bool { qaJob.isRunning && qaJob.meetingID == meeting.id }
-    private var hasTranscriptContent: Bool {
-        !meeting.segments.isEmpty || (isLive && !liveCaptions.items.isEmpty)
-    }
-    private var canAsk: Bool {
-        !qaJob.isRunning && hasTranscriptContent && MeetingSummarizer.unavailableReason == nil
-    }
+    private var canAsk: Bool { !qaJob.isRunning && !meeting.segments.isEmpty }
+    private var canType: Bool { canAsk && MeetingSummarizer.unavailableReason == nil }
     private var latestEntry: MeetingQAEntry? { meeting.qaHistory.last }
 
     var body: some View {
@@ -1531,19 +1454,24 @@ private struct CompactQuickAskModule: View {
 
                     ScrollView {
                         if isAskingHere {
-                            if qaJob.answerText.isEmpty {
+                            HStack {
                                 Text("Reading transcript…")
                                     .font(.caption)
                                     .foregroundStyle(AppTheme.inkTertiary)
-                            } else {
-                                MarkdownText(text: qaJob.answerText)
+                                Spacer()
+                                Button("Cancel") { controller.cancelQuestion() }.controlSize(.small)
                             }
                         } else if let error = qaJob.error, qaJob.meetingID == meeting.id {
                             Text(error)
                                 .font(.caption)
                                 .foregroundStyle(AppTheme.ledAmber)
                         } else if let entry = latestEntry {
-                            MarkdownText(text: entry.answer)
+                            if let edit = meeting.editedAt, edit > entry.askedAt {
+                                Text("Transcript edited since this answer")
+                                    .font(.caption)
+                                    .foregroundStyle(AppTheme.ledAmber)
+                            }
+                            MarkdownText(text: entry.answer, citations: entry.citations ?? [], onJump: onJump)
                         }
                     }
                     .frame(maxHeight: 118)
@@ -1560,7 +1488,7 @@ private struct CompactQuickAskModule: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(AppTheme.ink)
-                    .disabled(!canAsk)
+                    .disabled(!canType)
                     .onSubmit { submit(questionDraft) }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
@@ -1577,12 +1505,12 @@ private struct CompactQuickAskModule: View {
                             .frame(width: 26, height: 24)
                     }
                     .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
-                    .disabled(!canAsk)
+                    .disabled(!canType)
                 } else {
                     Button {
                         submit(isLive
                                ? "Catch me up on what has been discussed so far, especially the last few minutes."
-                               : "What are the top 3 takeaways and action items from this meeting?")
+                               : "What are the top 3 takeaways from this meeting?")
                     } label: {
                         Text(isLive ? "Catch up" : "Recap")
                             .font(AppTheme.monoLabel(9, weight: .bold))
@@ -1648,8 +1576,8 @@ private struct ExpandedQuickAskDock: View {
                         .frame(height: 26)
                 }
                 .buttonStyle(HardwareKeyButtonStyle())
-                .disabled(!canSubmit)
-                .opacity(canSubmit ? 1 : 0.45)
+                .disabled(!hasContent)
+                .opacity(hasContent ? 1 : 0.45)
             } else {
                 Button {
                     send(draft)
@@ -1674,7 +1602,7 @@ private struct ExpandedQuickAskDock: View {
 
     private func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, canSubmit else { return }
+        guard !trimmed.isEmpty, hasContent, !unavailable || NotesRequest.question(trimmed) != nil else { return }
         draft = ""
         onSubmitQuestion(trimmed)
     }
@@ -1876,7 +1804,7 @@ private struct StudioEmptyView: View {
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundStyle(AppTheme.oledInk)
 
-                    Text("Input: \(scope) — live speakers, local Q&A, and private summaries.")
+                    Text("\(scope). Your microphone is recorded even when you’re muted in a call. Pause to stop both inputs.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(AppTheme.oledDim)
 
@@ -1937,7 +1865,7 @@ private struct CompactReadyView: View {
             Text("Ready to transcribe")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(AppTheme.ink)
-            Text(scope)
+            Text("\(scope)\nYour mic is recorded even when muted in a call.")
                 .font(AppTheme.monoLabel(9.5, weight: .medium))
                 .foregroundStyle(AppTheme.inkTertiary)
                 .multilineTextAlignment(.center)
@@ -1972,18 +1900,10 @@ private struct CompactReadyView: View {
 
 private struct CallAudioNotice: View {
     @ObservedObject var meters: LiveMeters
-    let source: AudioCaptureSource
     var horizontalPadding: CGFloat = 14
     @State private var dismissed = false
 
-    private var message: String {
-        let permission = "Meeting Pony is allowed in System Settings → Privacy & Security → Screen & System Audio Recording. A rebuilt copy may need to be removed from that list and allowed again."
-        if source.isZoom {
-            return "No Zoom audio yet. Check that Zoom has joined computer audio and that \(permission)"
-        }
-        let name = source.isAllSystemAudio ? "system audio" : "audio from \(source.name)"
-        return "No \(name) yet. If others are speaking, check that \(permission)"
-    }
+    private let message = "No system audio yet. If sound is playing, check Meeting Pony in System Settings → Privacy & Security → Screen & System Audio Recording. A rebuilt copy may need to be removed from that list and allowed again."
 
     var body: some View {
         if !dismissed && meters.waitingForRemoteAudio {

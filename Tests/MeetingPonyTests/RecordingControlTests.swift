@@ -4,36 +4,6 @@ import Testing
 @testable import MeetingPony
 
 struct RecordingControlTests {
-    @Test func zoomRequiresCallAudioAndDebouncesDeviceChanges() {
-        var detector = ZoomCallDetector()
-        var notification = ZoomAudioActivity()
-        notification.observe(bundleID: "us.zoom.xos", input: false, output: true)
-        notification.observe(bundleID: "com.other.app", input: true, output: true)
-        #expect(detector.update(notification, at: 0) == nil)
-        #expect(detector.update(notification, at: 5) == nil)
-
-        var call = notification
-        call.observe(bundleID: "us.zoom.xos", input: true, output: false)
-        #expect(detector.update(call, at: 6) == nil)
-        #expect(detector.update(.init(), at: 6.5) == nil)
-        #expect(detector.update(call, at: 7) == nil)
-        #expect(detector.update(call, at: 8) == .began)
-        // Muting, switching devices and continuing after a manual Stop cannot retrigger.
-        #expect(detector.update(notification, at: 12) == nil)
-        #expect(detector.update(notification, at: 25) == nil)
-        #expect(detector.update(.init(), at: 26) == nil)
-        #expect(detector.update(call, at: 28) == nil)
-        #expect(detector.update(call, at: 30) == nil)
-        #expect(detector.update(.init(), at: 31) == nil)
-        #expect(detector.update(.init(), at: 35) == .ended)
-        #expect(detector.update(.init(), at: 37) == nil)
-
-        var muted = ZoomAudioActivity()
-        muted.observe(bundleID: "us.zoom.ZoomMeeting", input: false, output: true)
-        #expect(detector.update(muted, at: 41) == nil)
-        #expect(detector.update(muted, at: 42) == .began)
-    }
-
     @MainActor @Test func elapsedTimeExcludesPauses() async throws {
         let meters = LiveMeters()
         meters.start(wallClock: true)
@@ -53,15 +23,14 @@ struct RecordingControlTests {
 
     /// Use the real speech and diarization pipeline with the demo audio in place
     /// of a hardware tap. No user call, microphone or audio permissions are needed.
-    private final class TestTap: SystemAudioTapping {
-        var source: AudioCaptureSource?
+    private final class TestTap: SystemAudioTapping, MicrophoneCapturing {
+        func requestPermission() async -> Bool { true }
         var input: (@Sendable (CapturedAudio) -> Void)?
         var failStart = false
 
-        func start(source: AudioCaptureSource, onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+        func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
                    onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
             if failStart { throw CoreAudioTapError.failedToStartDevice(-1) }
-            self.source = source
             input = onAudio
         }
 
@@ -90,7 +59,7 @@ struct RecordingControlTests {
 
     @MainActor
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MEETINGPONY_TEST_MODELS"] == "1"))
-    func zoomOptInPauseResumeAndCallEnd() async throws {
+    func bothInputsAreRequiredAndLegacySettingsAreIgnored() async throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
@@ -99,35 +68,34 @@ struct RecordingControlTests {
             try? FileManager.default.removeItem(at: directory)
         }
         let store = MeetingStore(directoryURL: directory)
-        let tap = TestTap()
-        let (changes, events) = AsyncStream<ZoomCallDetector.Change>.makeStream()
-        let controller = MeetingController(store: store, zoomDefaults: defaults, systemTap: tap, zoomChanges: { changes })
-        #expect(!controller.autoRecordZoom)
-        #expect(!controller.includeMicInZoomRecordings)
-        controller.includeMicInZoomRecordings = true
-        #expect(defaults.bool(forKey: "includeMicInZoomRecordings"))
-        controller.includeMicInZoomRecordings = false
-        controller.selectedSource = .microphoneOnly
-        controller.autoRecordZoom = true
-        #expect(defaults.bool(forKey: "autoRecordZoom"))
-        let reopened = MeetingController(store: store, zoomDefaults: defaults, systemTap: TestTap(),
-                                         zoomChanges: { AsyncStream { $0.finish() } })
-        #expect(reopened.autoRecordZoom && !reopened.includeMicInZoomRecordings)
-        events.yield(.began)
+        defaults.set("app-us.zoom.xos", forKey: "captureSourceID")
+        defaults.set(true, forKey: "autoRecordZoom")
+        defaults.set(false, forKey: "captureMicrophone")
+        let tap = TestTap(), mic = TestTap()
+        let controller = MeetingController(store: store, preferences: defaults, systemTap: tap, microphone: mic)
+        #expect(controller.phase == .idle && tap.input == nil && mic.input == nil)
+        #expect(controller.captureScopeDescription == "All System Audio + My Mic")
+        mic.failStart = true
+        controller.startLiveConferenceCall()
+        try await waitUntil { controller.phase == .idle }
+        #expect(controller.errorBanner != nil && controller.meetings.isEmpty)
+        #expect(tap.input == nil && mic.input == nil)
+        mic.failStart = false
+        controller.startLiveConferenceCall()
         try await waitUntil { controller.phase.isRecording }
         let meetingID = try #require(controller.activeMeetingID)
-        #expect(controller.selectedSource == .microphoneOnly)
-        #expect(controller.isAutomaticZoomRecording && !controller.isMicCaptureActive)
-        #expect(tap.source == .zoom)
+        #expect(controller.selectedMeeting?.sourceName == controller.captureScopeDescription)
+        if controller.parakeetInstalled { #expect(controller.transcriptionEngineLabel == "Parakeet Ultra") }
+        #expect(controller.isMicCaptureActive && controller.isRemoteTapActive)
+        #expect(tap.input != nil && mic.input != nil)
         let audio = try AVAudioFile(forReading: #require(AudioFileStreamer.bundledDemoCallURL()))
         try tap.send(audio, seconds: 9)
         controller.pauseRecording()
         #expect(controller.phase.isPaused && controller.phase.canStop && controller.phase.isBusy)
-        #expect(!controller.isRemoteTapActive && tap.input == nil)
+        #expect(!controller.isRemoteTapActive && !controller.isMicCaptureActive && tap.input == nil && mic.input == nil)
         let frozen = controller.elapsedSeconds
         try await waitUntil { !controller.meetings[0].segments.isEmpty }
         let first = try #require(controller.selectedMeeting?.segments.first)
-        events.yield(.began)
         try await Task.sleep(for: .milliseconds(150))
         #expect(controller.elapsedSeconds == frozen)
         #expect(controller.activeMeetingID == meetingID)
@@ -139,39 +107,28 @@ struct RecordingControlTests {
         tap.failStart = false
         controller.togglePause()
         #expect(controller.phase.isRecording && controller.isRemoteTapActive)
-        #expect(controller.errorBanner == nil && tap.source == .zoom)
+        #expect(controller.errorBanner == nil && tap.input != nil && mic.input != nil)
         try tap.send(audio, seconds: 14)
         controller.pauseRecording()
-        events.yield(.ended)
+        controller.stopRecording()
         try await waitUntil { controller.phase == .idle }
-        #expect(!controller.isAutomaticZoomRecording && controller.activeMeetingID == nil)
+        #expect(controller.activeMeetingID == nil && tap.input == nil && mic.input == nil)
         store.flushNow()
         let saved = try #require(store.loadAll().first)
         #expect(saved.id == meetingID && saved.endedAt != nil)
         #expect(saved.segments.first?.id == first.id)
         #expect(saved.segments.contains { $0.endTime > 13 })
-
-        events.yield(.began)
-        try await waitUntil { controller.phase.isRecording }
-        #expect(controller.activeMeetingID != meetingID && controller.meetings.count == 2)
-        controller.autoRecordZoom = false
-        try await waitUntil { controller.phase == .idle }
-        #expect(!defaults.bool(forKey: "autoRecordZoom") && tap.input == nil)
-        events.yield(.began)
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(controller.phase == .idle && controller.meetings.count == 2)
-        store.flushNow()
+        #expect(saved.liveNotes?.processed == saved.segments.count)
     }
 
     @MainActor
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MEETINGPONY_TEST_MODELS"] == "1"))
-    func pausedDemoDoesNotAdvanceOrYieldToZoom() async throws {
+    func pausedDemoDoesNotAdvanceOrStartHardware() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = MeetingStore(directoryURL: directory)
-        let (changes, events) = AsyncStream<ZoomCallDetector.Change>.makeStream()
-        let controller = MeetingController(store: store, systemTap: TestTap(), zoomChanges: { changes })
-        controller.autoRecordZoom = true
+        let tap = TestTap(), mic = TestTap()
+        let controller = MeetingController(store: store, systemTap: tap, microphone: mic)
         controller.playDemoAudioOutLoud = false
         controller.demoSpeed = 2
         controller.startLiveDemoCall()
@@ -180,8 +137,7 @@ struct RecordingControlTests {
         controller.togglePause()
         let elapsed = controller.elapsedSeconds
         let progress = controller.meters.demoProgress
-        events.yield(.began)
-        events.yield(.ended)
+        #expect(tap.input == nil && mic.input == nil)
         try await Task.sleep(for: .milliseconds(350))
         #expect(controller.phase == .paused(.liveDemo))
         #expect(controller.elapsedSeconds == elapsed && controller.meters.demoProgress == progress)

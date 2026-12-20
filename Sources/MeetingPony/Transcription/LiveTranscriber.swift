@@ -8,6 +8,7 @@ struct TimedWord: Sendable, Equatable {
     let text: String
     let start: TimeInterval
     let end: TimeInterval
+    var confidence: Double? = nil
 }
 
 struct LiveTranscriptionEvent: Sendable {
@@ -16,12 +17,14 @@ struct LiveTranscriptionEvent: Sendable {
     let endTime: TimeInterval
     let isFinal: Bool
     let confidence: Double?
-    /// Word timings (finalized sentences only), used to split a sentence between speakers.
+    /// Word timings for speaker attribution and trimming overlapping previews.
     var words: [TimedWord] = []
     var emittedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
     /// Numbers the sentences on this input. Live text carries the sentence it belongs to,
     /// and a final carries the sentence it completes, whichever recognizer produced it.
     var utterance = 0
+    enum Engine: Sendable { case apple, parakeet }
+    var engine: Engine = .apple
 }
 
 /// Dictation normally leads Speech by several words. Compare their audio positions so
@@ -64,9 +67,15 @@ struct LiveResultFilter {
 
 enum LiveTranscriberError: LocalizedError {
     case unsupportedLocale(String)
+    case switchingToApple
+    case noRecognizer
 
     var errorDescription: String? {
         switch self {
+        case .switchingToApple:
+            return "Parakeet Ultra is unavailable. Continuing with Apple Speech."
+        case .noRecognizer:
+            return "Both transcription engines stopped. Stop the recording and try again."
         case .unsupportedLocale(let localeID):
             let name = SupportedSpeechLanguage.fullDisplayName(for: localeID)
             return "On-device speech recognition isn’t supported for \(name) on this Mac."
@@ -74,14 +83,13 @@ enum LiveTranscriberError: LocalizedError {
     }
 }
 
-/// Low-latency on-device transcriber built from macOS 26 `SpeechAnalyzer`:
-/// - For locales supported by `SpeechTranscriber` (e.g. English, Korean, Japanese), runs two
-///   analyzers fed the same audio: `DictationTranscriber` streams live words every ~250 ms while
-///   `SpeechTranscriber` commits clean punctuated sentences (~1 s behind).
-/// - For `DictationTranscriber`-only locales (e.g. Polish, Dutch, Russian, Turkish), runs
-///   `DictationTranscriber` as the primary analyzer for both live words and finalized turns.
-/// Uses direct 40 ms Float32 -> Int16 chunking (zero AVAudioConverter stalls).
+/// Both engines get the same 16 kHz audio. Ultra owns final sentences when
+/// available. Apple's live analyzers provide previews and a hot fallback.
 final class LiveTranscriber: @unchecked Sendable {
+    private var parakeet: ParakeetStream?
+    private var parakeetThrough: Double?
+    var usesParakeet: Bool { stateLock.withLock { parakeetThrough != nil } }
+
     private var analyzer: SpeechAnalyzer?
     /// Separate analyzer for live dictation, so re-aligning it never cuts SpeechTranscriber's sentences.
     private var dictationAnalyzer: SpeechAnalyzer?
@@ -97,19 +105,20 @@ final class LiveTranscriber: @unchecked Sendable {
     private var pendingSamples: [Float] = []
     private let chunkFrameCount = 640 // 40 ms @ 16 kHz for minimum latency
     private var isStopped = false
-    /// Host uptime corresponding to audio time 0 of this transcriber's stream.
-    private var streamStartUptime: TimeInterval?
+    /// Keep the mapping for late finals from before a pause too.
+    private var clock: [(start: Double, origin: Double)] = []
+    private var needsOrigin = true
     private var receivedFrames: Int64 = 0
     /// Start of the primary analyzer's volatile range: everything before it is final. It also
     /// advances through silence. (The range's end only shows how much input the analyzer has taken.)
-    private var primaryFinalizedThrough: TimeInterval = 0
-    private var primaryEnded = false
+    private var appleFinalizedThrough: TimeInterval = 0
+    private var appleEnded = false
 
     private var liveResults = LiveResultFilter()
 
     /// Audio time (seconds) the sentence recognizer has finished with, or unlimited once it stops.
     var finalizedThrough: TimeInterval {
-        stateLock.withLock { primaryEnded ? .infinity : primaryFinalizedThrough }
+        stateLock.withLock { parakeetThrough ?? (appleEnded ? .infinity : appleFinalizedThrough) }
     }
 
     /// - Parameter liveDictation: Also run the low-latency dictation analyzer for live captions.
@@ -118,12 +127,58 @@ final class LiveTranscriber: @unchecked Sendable {
         localeIdentifier: String = "en_US",
         farField: Bool = false,
         liveDictation: Bool = true,
+        hints: [String] = [],
+        preferParakeet: Bool = true,
         onEvent: @escaping @Sendable (LiveTranscriptionEvent) -> Void,
         onError: @escaping @Sendable (Error) -> Void
     ) async throws {
         await stopAndFinalize()
         resetStateForStart()
+        if preferParakeet, let language = ParakeetModel.language(for: localeIdentifier), ParakeetModel.installed {
+            do {
+                let decoder = try await ParakeetModel.shared.decoder(for: language)
+                try Task.checkCancellation()
+                stateLock.withLock { parakeetThrough = 0 }
+                parakeet = ParakeetStream(decode: decoder, onEvent: onEvent, onProgress: { [weak self] time in
+                    self?.stateLock.withLock { self?.parakeetThrough = time }
+                }, onFailure: { [weak self] in
+                    guard let self else { return }
+                    let unavailable = self.stateLock.withLock {
+                        self.parakeetThrough = nil
+                        return self.appleEnded && !self.isStopped
+                    }
+                    onError(unavailable ? LiveTranscriberError.noRecognizer : LiveTranscriberError.switchingToApple)
+                })
+            } catch {
+                try Task.checkCancellation()
+                onError(LiveTranscriberError.switchingToApple)
+            }
+        }
 
+        let primary = parakeet
+        do {
+            try await startApple(localeIdentifier: localeIdentifier, farField: farField,
+                                 liveDictation: liveDictation, hints: hints,
+                                 onEvent: { event in
+                                     if let primary { primary.apple(event) } else { onEvent(event) }
+                                 },
+                                 onError: { [weak self] error in
+                                     if self?.usesParakeet != true { onError(error) }
+                                 })
+        } catch {
+            try Task.checkCancellation()
+            guard primary != nil else { throw error }
+            // Missing Apple language assets must not prevent local Ultra recognition.
+            markAppleEnded()
+            PerfLog.shared.log("APPLE_PREVIEW_UNAVAILABLE")
+        }
+    }
+
+    private func startApple(
+        localeIdentifier: String, farField: Bool, liveDictation: Bool, hints: [String],
+        onEvent: @escaping @Sendable (LiveTranscriptionEvent) -> Void,
+        onError: @escaping @Sendable (Error) -> Void
+    ) async throws {
         let requestedLocale = Locale(identifier: localeIdentifier)
         let resolvedSpeechLocale = await SpeechTranscriber.supportedLocale(equivalentTo: requestedLocale)
         let resolvedDictLocale = await DictationTranscriber.supportedLocale(equivalentTo: requestedLocale)
@@ -144,7 +199,7 @@ final class LiveTranscriber: @unchecked Sendable {
                 contentHints: dHints,
                 transcriptionOptions: [.punctuation],
                 reportingOptions: [.volatileResults, .frequentFinalization],
-                attributeOptions: [.audioTimeRange]
+                attributeOptions: [.audioTimeRange, .transcriptionConfidence]
             )
         }
 
@@ -159,8 +214,8 @@ final class LiveTranscriber: @unchecked Sendable {
             .unsupported
         }
 
-        let useSpeech = speechStatus != .unsupported
-        let useDictation = dictStatus != .unsupported
+        let useSpeech = usesParakeet ? speechStatus == .installed : speechStatus != .unsupported
+        let useDictation = usesParakeet ? dictStatus == .installed : dictStatus != .unsupported
 
         guard useSpeech || useDictation else {
             throw LiveTranscriberError.unsupportedLocale(localeIdentifier)
@@ -183,6 +238,7 @@ final class LiveTranscriber: @unchecked Sendable {
             self.analyzerFormat = bestFormat
 
             let speechAnalyzer = SpeechAnalyzer(modules: [sTranscriber])
+            await Self.configureContext(speechAnalyzer, hints: hints)
             await trackProgress(of: speechAnalyzer)
             try await speechAnalyzer.prepareToAnalyze(in: bestFormat)
 
@@ -199,14 +255,14 @@ final class LiveTranscriber: @unchecked Sendable {
                        let request = try await AssetInventory.assetInstallationRequest(supporting: [dTranscriber]) {
                         try await request.downloadAndInstall()
                     }
-                    try await startLiveDictation(dTranscriber, format: bestFormat, onEvent: onEvent)
+                    try await startLiveDictation(dTranscriber, format: bestFormat, hints: hints, onEvent: onEvent)
                 } catch {
                     try Task.checkCancellation()
                     PerfLog.shared.log("LIVE_DICTATION_UNAVAILABLE")
                 }
             }
 
-            // Speech is the only source of committed text when both engines run.
+            // Only Speech supplies Apple finals when both Apple analyzers run.
             let dictAnalyzer = dictationAnalyzer
             self.speechResultsTask = Task { [weak self] in
                 do {
@@ -243,7 +299,7 @@ final class LiveTranscriber: @unchecked Sendable {
                                 )
                             )
                         } else {
-                            self.emitLive(rawText, from: .speech, start: startSec, end: endSec, onEvent: onEvent)
+                            self.emitLive(result.text, from: .speech, start: startSec, end: endSec, onEvent: onEvent)
                         }
                     }
                 } catch {
@@ -251,7 +307,7 @@ final class LiveTranscriber: @unchecked Sendable {
                         onError(error)
                     }
                 }
-                self?.markPrimaryEnded()
+                self?.markAppleEnded()
             }
 
             try await speechAnalyzer.start(inputSequence: stream)
@@ -268,6 +324,7 @@ final class LiveTranscriber: @unchecked Sendable {
             self.analyzerFormat = bestFormat
 
             let primaryAnalyzer = SpeechAnalyzer(modules: [dTranscriber])
+            await Self.configureContext(primaryAnalyzer, hints: hints)
             await trackProgress(of: primaryAnalyzer)
             try await primaryAnalyzer.prepareToAnalyze(in: bestFormat)
 
@@ -308,7 +365,7 @@ final class LiveTranscriber: @unchecked Sendable {
                                 )
                             )
                         } else {
-                            self.emitLive(rawText, from: .dictation, start: startSec, end: endSec, onEvent: onEvent)
+                            self.emitLive(result.text, from: .dictation, start: startSec, end: endSec, onEvent: onEvent)
                         }
                     }
                 } catch {
@@ -316,7 +373,7 @@ final class LiveTranscriber: @unchecked Sendable {
                         onError(error)
                     }
                 }
-                self?.markPrimaryEnded()
+                self?.markAppleEnded()
             }
 
             try await primaryAnalyzer.start(inputSequence: stream)
@@ -333,19 +390,28 @@ final class LiveTranscriber: @unchecked Sendable {
 
     private func noteFinalized(through seconds: TimeInterval) {
         guard seconds.isFinite else { return }
-        stateLock.withLock { primaryFinalizedThrough = max(primaryFinalizedThrough, seconds) }
+        stateLock.withLock { appleFinalizedThrough = max(appleFinalizedThrough, seconds) }
     }
 
-    private func markPrimaryEnded() {
-        stateLock.withLock { primaryEnded = true }
+    private func markAppleEnded() {
+        stateLock.withLock { appleEnded = true }
+    }
+
+    static func configureContext(_ analyzer: SpeechAnalyzer, hints: [String]) async {
+        guard !hints.isEmpty else { return }
+        let context = AnalysisContext()
+        context.contextualStrings[.general] = hints
+        try? await analyzer.setContext(context)
     }
 
     private func startLiveDictation(
         _ transcriber: DictationTranscriber,
         format: AVAudioFormat,
+        hints: [String],
         onEvent: @escaping @Sendable (LiveTranscriptionEvent) -> Void
     ) async throws {
         let analyzer = SpeechAnalyzer(modules: [transcriber])
+        await Self.configureContext(analyzer, hints: hints)
         try await analyzer.prepareToAnalyze(in: format)
         let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
         try await analyzer.start(inputSequence: stream)
@@ -357,7 +423,7 @@ final class LiveTranscriber: @unchecked Sendable {
             do {
                 for try await result in transcriber.results where !result.isFinal {
                     guard let self else { break }
-                    self.emitLive(String(result.text.characters), from: .dictation,
+                    self.emitLive(result.text, from: .dictation,
                                   start: CMTimeGetSeconds(result.range.start),
                                   end: CMTimeGetSeconds(CMTimeRangeGetEnd(result.range)), onEvent: onEvent)
                 }
@@ -379,14 +445,17 @@ final class LiveTranscriber: @unchecked Sendable {
         guard count > 0 else { return }
 
         stateLock.lock()
-        guard !isStopped, let continuation = inputContinuation, let targetFormat = analyzerFormat else {
+        guard !isStopped else {
             stateLock.unlock()
             return
         }
+        let primary = parakeet, continuation = inputContinuation, targetFormat = analyzerFormat
         let dictContinuation = dictationContinuation
-        if streamStartUptime == nil {
+        if needsOrigin {
             let bufferStart = hostTime ?? ProcessInfo.processInfo.systemUptime - Double(count) / 16_000
-            streamStartUptime = bufferStart - Double(receivedFrames) / 16_000
+            let start = Double(receivedFrames) / 16_000
+            clock.append((start, bufferStart - start))
+            needsOrigin = false
         }
         receivedFrames += Int64(count)
 
@@ -400,18 +469,30 @@ final class LiveTranscriber: @unchecked Sendable {
         stateLock.unlock()
 
         for chunk in readyChunks {
-            if let pcm = makeAnalyzerBuffer(from16kFloat: chunk, targetFormat: targetFormat) {
+            primary?.append(chunk)
+            guard let targetFormat, let continuation else { continue }
+            if let pcm = Self.makeAnalyzerBuffer(from16kFloat: chunk, targetFormat: targetFormat) {
                 continuation.yield(AnalyzerInput(buffer: pcm))
             }
-            if let dictContinuation, let pcm = makeAnalyzerBuffer(from16kFloat: chunk, targetFormat: targetFormat) {
+            if let dictContinuation, let pcm = Self.makeAnalyzerBuffer(from16kFloat: chunk, targetFormat: targetFormat) {
                 dictContinuation.yield(AnalyzerInput(buffer: pcm))
             }
         }
     }
 
-    /// Finish the words already supplied to Speech without ending its input stream.
+    /// Drain even a short reply, keeping both streams open for Resume.
     func pause() {
-        let frames = stateLock.withLock { receivedFrames - Int64(pendingSamples.count) }
+        let frames = stateLock.withLock {
+            if !pendingSamples.isEmpty {
+                parakeet?.append(pendingSamples)
+                if let analyzerFormat, let pcm = Self.makeAnalyzerBuffer(from16kFloat: pendingSamples, targetFormat: analyzerFormat) {
+                    inputContinuation?.yield(AnalyzerInput(buffer: pcm))
+                }
+                pendingSamples.removeAll(keepingCapacity: true)
+            }
+            parakeet?.flush()
+            return receivedFrames
+        }
         guard frames > 0, let analyzer else { return }
         let boundary = CMTime(value: frames, timescale: 16_000)
         Task { try? await analyzer.finalize(through: boundary) }
@@ -419,7 +500,7 @@ final class LiveTranscriber: @unchecked Sendable {
 
     /// The first buffer after a pause establishes the new mapping for mic echo detection.
     func resume() {
-        stateLock.withLock { streamStartUptime = nil }
+        stateLock.withLock { needsOrigin = true }
     }
 
     /// Flushes remaining buffered samples and finalizes remaining speech cleanly.
@@ -427,8 +508,9 @@ final class LiveTranscriber: @unchecked Sendable {
         let (alreadyStopped, remaining, targetFormat, continuation) = beginStop()
         guard !alreadyStopped else { return }
 
+        if !remaining.isEmpty { parakeet?.append(remaining) }
         if !remaining.isEmpty, let targetFormat, let continuation,
-           let pcm = makeAnalyzerBuffer(from16kFloat: remaining, targetFormat: targetFormat) {
+           let pcm = Self.makeAnalyzerBuffer(from16kFloat: remaining, targetFormat: targetFormat) {
             continuation.yield(AnalyzerInput(buffer: pcm))
         }
 
@@ -456,6 +538,11 @@ final class LiveTranscriber: @unchecked Sendable {
             await dTask.value
         }
 
+        await parakeet?.finish()
+        stateLock.withLock {
+            parakeet = nil
+            parakeetThrough = nil
+        }
         speechResultsTask = nil
         dictationResultsTask = nil
         analyzer = nil
@@ -467,7 +554,7 @@ final class LiveTranscriber: @unchecked Sendable {
     func uptime(forAudioTime t: TimeInterval) -> TimeInterval? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return streamStartUptime.map { $0 + t }
+        return (clock.last { $0.start <= t } ?? clock.first).map { $0.origin + t }
     }
 
     // MARK: - Live Text Alignment
@@ -489,13 +576,13 @@ final class LiveTranscriber: @unchecked Sendable {
                 let ws = CMTimeGetSeconds(tr.start)
                 let we = CMTimeGetSeconds(CMTimeRangeGetEnd(tr))
                 if ws.isFinite, we.isFinite {
-                    words.append(TimedWord(text: piece, start: ws, end: max(we, ws + 0.02)))
+                    words.append(TimedWord(text: piece, start: ws, end: max(we, ws + 0.02), confidence: run.transcriptionConfidence))
                     continue
                 }
             }
             // Untimed text (spaces/punctuation): attach to the previous word
             if let last = words.popLast() {
-                words.append(TimedWord(text: last.text + piece, start: last.start, end: last.end))
+                words.append(TimedWord(text: last.text + piece, start: last.start, end: last.end, confidence: last.confidence))
             } else if !piece.trimmingCharacters(in: .whitespaces).isEmpty {
                 words.append(TimedWord(text: piece, start: fallbackStart, end: fallbackStart + 0.1))
             }
@@ -504,9 +591,9 @@ final class LiveTranscriber: @unchecked Sendable {
         return (words, avgConf)
     }
 
-    private func emitLive(_ text: String, from engine: LiveResultFilter.Engine, start: Double, end: Double,
+    private func emitLive(_ attributed: AttributedString, from engine: LiveResultFilter.Engine, start: Double, end: Double,
                           onEvent: @Sendable (LiveTranscriptionEvent) -> Void) {
-        let text = Self.cleanLiveText(text)
+        let text = Self.cleanLiveText(String(attributed.characters))
         let start = start.isFinite ? max(0, start) : 0
         let end = end.isFinite ? max(end, start + 0.25) : start + 0.5
         let event: LiveTranscriptionEvent? = stateLock.withLock {
@@ -515,7 +602,10 @@ final class LiveTranscriber: @unchecked Sendable {
                                           endTime: end, isFinal: false, confidence: nil,
                                           utterance: liveResults.utterance)
         }
-        if let event { onEvent(event) }
+        if var event {
+            if usesParakeet { event.words = Self.extractTimedWords(from: attributed, fallbackStart: start).words }
+            onEvent(event)
+        }
     }
 
     private static func cleanLiveText(_ text: String) -> String {
@@ -536,10 +626,11 @@ final class LiveTranscriber: @unchecked Sendable {
     private func resetStateForStart() {
         stateLock.lock()
         isStopped = false
-        streamStartUptime = nil
+        clock = []
+        needsOrigin = true
         receivedFrames = 0
-        primaryFinalizedThrough = 0
-        primaryEnded = false
+        appleFinalizedThrough = 0
+        appleEnded = false
         pendingSamples.removeAll(keepingCapacity: true)
         liveResults = LiveResultFilter()
         stateLock.unlock()
@@ -560,7 +651,7 @@ final class LiveTranscriber: @unchecked Sendable {
         return (false, rem, fmt, cont)
     }
 
-    private func makeAnalyzerBuffer(from16kFloat samples: [Float], targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
+    static func makeAnalyzerBuffer(from16kFloat samples: [Float], targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
         let count = samples.count
         guard count > 0,
               let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(count)) else {

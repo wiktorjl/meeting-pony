@@ -41,11 +41,11 @@ struct LiveTranslationTests {
         }
     }
 
-    @Test func englishOnlyFormattingExportCoalescingAndBackwardCompatibleDecoding() throws {
+    @Test func englishOnlyFormattingExportGroupingAndBackwardCompatibleDecoding() throws {
         let speakerA = SpeakerProfile(label: "Minji", colorHex: SpeakerProfile.palette[0])
         let speakerB = SpeakerProfile(label: "Zosia", colorHex: SpeakerProfile.palette[1])
 
-        var meeting = MeetingRecord(
+        let meeting = MeetingRecord(
             title: "Bilingual Sync",
             sourceName: "Zoom",
             speakers: [speakerA, speakerB],
@@ -76,14 +76,13 @@ struct LiveTranslationTests {
             translationTargetLanguage: "en"
         )
 
-        meeting.coalesceSpeakerTurns()
-        #expect(meeting.segments.count == 2)
-        #expect(meeting.segments[0].text == "안녕하세요, 오늘 회의 시작하겠습니다. 일정을 확인해 주세요.")
-        #expect(meeting.segments[0].translatedText == "Hello, let's start today's meeting. Please check the schedule.")
-        #expect(meeting.segments[0].displayText(englishOnly: true) == "Hello, let's start today's meeting. Please check the schedule.")
-        #expect(meeting.segments[0].displayText(englishOnly: false) == "안녕하세요, 오늘 회의 시작하겠습니다. 일정을 확인해 주세요.")
-        #expect(meeting.segments[0].matchesSearch("schedule"))
-        #expect(meeting.segments[0].matchesSearch("일정"))
+        #expect(meeting.segments.count == 3)
+        #expect(meeting.segments[1].continues(meeting.segments[0]))
+        #expect(!meeting.segments[2].continues(meeting.segments[1]))
+        #expect(meeting.segments[0].displayText(englishOnly: true) == "Hello, let's start today's meeting.")
+        #expect(meeting.segments[1].displayText(englishOnly: false) == "일정을 확인해 주세요.")
+        #expect(meeting.segments[1].matchesSearch("schedule"))
+        #expect(meeting.segments[1].matchesSearch("일정"))
 
         let englishPlain = meeting.formattedTranscriptText(englishOnly: true)
         #expect(englishPlain.contains("Hello, let's start today's meeting."))
@@ -125,12 +124,12 @@ struct LiveTranslationTests {
         }
 
         let store = MeetingStore(directoryURL: directory)
-        let controller = MeetingController(store: store, zoomDefaults: defaults, translator: stub)
+        let controller = MeetingController(store: store, preferences: defaults, translator: stub)
         controller.selectedLanguageIdentifier = "pl_PL"
         controller.liveTranslateToEnglish = true
         controller.englishOnlyTranscript = true
 
-        let reloadedController = MeetingController(store: store, zoomDefaults: defaults, translator: stub)
+        let reloadedController = MeetingController(store: store, preferences: defaults, translator: stub)
         #expect(reloadedController.selectedLanguageIdentifier == "pl_PL")
         #expect(reloadedController.liveTranslateToEnglish == true)
         #expect(reloadedController.englishOnlyTranscript == true)

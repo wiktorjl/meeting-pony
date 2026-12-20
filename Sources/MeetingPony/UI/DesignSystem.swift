@@ -83,6 +83,8 @@ enum AppTheme {
     static func inkTertiary(_ scheme: ColorScheme) -> Color { inkTertiary }
     static func oledBg(_ scheme: ColorScheme) -> Color { oledTop }
     static func oledBorder(_ scheme: ColorScheme) -> Color { oledBorderLight }
+    static func sourceLink(_ scheme: ColorScheme) -> Color { ledBlue }
+    static func caution(_ scheme: ColorScheme) -> Color { ledAmber }
     static let encoderMint = ledMint
     static let encoderBlue = ledBlue
     static let encoderOchre = ledAmber

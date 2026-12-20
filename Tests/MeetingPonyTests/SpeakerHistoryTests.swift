@@ -102,7 +102,7 @@ struct SpeakerHistoryTests {
         let removed = try #require(reopened.deleteMeeting(id: meeting.id))
         #expect(reopened.speakerHistory.recordings(for: merged.id).isEmpty)
         reopened.restoreMeeting(removed)
-        #expect(reopened.speakerHistory.recordings(for: merged.id).first?.turns.first?.text == "First Second")
+        #expect(reopened.speakerHistory.recordings(for: merged.id).first?.turns.map(\.id) == [line.id, reply.id])
         try reopened.forgetProfile(merged.id)
         store.flushNow()
         #expect(store.loadAll().first?.speakers.allSatisfy { $0.profileLink == .unlinked } == true)

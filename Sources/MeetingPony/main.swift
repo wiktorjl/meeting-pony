@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 
 struct MeetingPonyApp: App {
-    @StateObject private var controller = MeetingController(zoomDefaults: .standard)
+    @StateObject private var controller = MeetingController(preferences: .standard)
     @AppStorage("deckCompactMode") private var isCompactMode = false
     @AppStorage("deckFloatOnTop") private var floatOnTop = false
     @Environment(\.openWindow) private var openWindow
@@ -15,6 +15,7 @@ struct MeetingPonyApp: App {
                 .preferredColorScheme(.dark)
                 .tint(AppTheme.signalOrange)
                 .onAppear {
+                    controller.prepareTranscriptionModel()
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
                     if CommandLine.arguments.contains("--auto-demo") {
@@ -54,8 +55,6 @@ struct MeetingPonyApp: App {
                     .disabled(controller.phase.isBusy)
                 Button("Run Demo Call") { controller.startLiveDemoCall() }
                     .disabled(controller.phase.isBusy)
-                Divider()
-                ZoomRecordingControls(controller: controller)
             }
             CommandGroup(after: .toolbar) {
                 Divider()
@@ -80,8 +79,6 @@ struct MeetingPonyApp: App {
                 }
                 .disabled(controller.phase.isBusy)
             }
-            Divider()
-            ZoomRecordingControls(controller: controller)
             Divider()
             Button("Show Meeting Pony") {
                 NSApp.activate(ignoringOtherApps: true)
@@ -130,6 +127,33 @@ private struct MenuBarStatusLabel: View {
 
 // MARK: - Headless End-to-End Pipeline Verification CLI
 
+private final class VerificationTranscript: @unchecked Sendable {
+    private let lock = NSLock()
+    private var meeting = MeetingRecord(title: "Pipeline Verification Call", sourceName: "demo_call.wav")
+    private var volatileCount = 0
+
+    func append(_ event: LiveTranscriptionEvent, diarizer: VoiceDiarizer) {
+        lock.withLock {
+            guard event.isFinal else { volatileCount += 1; return }
+            for piece in diarizer.assignSpeakers(for: event) {
+                if let index = meeting.speakers.firstIndex(where: { $0.id == piece.speaker.id }) {
+                    meeting.speakers[index] = piece.speaker
+                } else {
+                    meeting.speakers.append(piece.speaker)
+                }
+                for var sentence in event.sentences(in: piece) {
+                    sentence.source = .liveDemo
+                    meeting.segments.append(sentence)
+                }
+                meeting.durationSeconds = max(meeting.durationSeconds, piece.endTime)
+            }
+            meeting.liveNotes = MeetingNotes.updating(meeting.liveNotes, from: meeting, english: false)
+        }
+    }
+
+    func snapshot() -> (MeetingRecord, Int) { lock.withLock { (meeting, volatileCount) } }
+}
+
 enum PipelineVerifier {
     static func runAndExit() -> Never {
         let sem = DispatchSemaphore(value: 0)
@@ -154,52 +178,15 @@ enum PipelineVerifier {
                 let transcriber = LiveTranscriber()
                 let summarizer = MeetingSummarizer()
 
-                var meeting = MeetingRecord(
-                    title: "Pipeline Verification Call",
-                    sourceName: "demo_call.wav (3 Speakers)"
-                )
-
-                let lock = NSLock()
-                var volatileCount = 0
-
+                let capture = VerificationTranscript()
                 try await transcriber.start(
-                    onEvent: { event in
-                        lock.lock()
-                        defer { lock.unlock() }
-                        if event.isFinal {
-                            for piece in diarizer.assignSpeakers(for: event) {
-                                let sp = piece.speaker
-                                if let sIdx = meeting.speakers.firstIndex(where: { $0.id == sp.id }) {
-                                    meeting.speakers[sIdx] = sp
-                                } else {
-                                    meeting.speakers.append(sp)
-                                }
-                                if var last = meeting.segments.last, last.speakerId == sp.id {
-                                    last.text += " " + piece.text
-                                    last.endTime = max(last.endTime, piece.endTime)
-                                    meeting.segments[meeting.segments.count - 1] = last
-                                } else {
-                                    meeting.segments.append(
-                                        TranscriptSegment(
-                                            speakerId: sp.id,
-                                            text: piece.text,
-                                            startTime: piece.startTime,
-                                            endTime: piece.endTime,
-                                            source: .liveDemo,
-                                            confidence: event.confidence
-                                        )
-                                    )
-                                }
-                                meeting.durationSeconds = max(meeting.durationSeconds, piece.endTime)
-                            }
-                        } else {
-                            volatileCount += 1
-                        }
-                    },
+                    onEvent: { capture.append($0, diarizer: diarizer) },
                     onError: { err in
                         fputs("Transcription error: \(err)\n", stderr)
                     }
                 )
+
+                print("Primary transcription engine: \(transcriber.usesParakeet ? "Parakeet Ultra" : "Apple Speech")")
 
                 // Stream demo_call.wav through the exact same AudioFileStreamer (fast mode)
                 let streamDone = DispatchSemaphore(value: 0)
@@ -221,11 +208,13 @@ enum PipelineVerifier {
                 streamDone.wait()
                 diarizer.finishInput()
                 await transcriber.stopAndFinalize()
+                let (meeting, volatileCount) = capture.snapshot()
+                let known = meeting.speakers.filter { $0.isUnidentified != true }
 
                 print("\n--- Live Events ---")
                 print("Volatile live updates emitted: \(volatileCount)")
-                print("Finalized transcript turns:    \(meeting.segments.count)")
-                print("Distinct speakers recognized:  \(meeting.speakers.count)")
+                print("Finalized transcript lines:    \(meeting.segments.count)")
+                print("Distinct speakers recognized:  \(known.count)")
                 for sp in meeting.speakers {
                     print("  • \(sp.label): \(sp.segmentCount) turns, \(String(format: "%.1fs", sp.totalSpeakingSeconds))")
                 }
@@ -234,30 +223,41 @@ enum PipelineVerifier {
                 print(meeting.formattedTranscriptText())
 
                 print("\n--- Summarizing (\(SummaryTemplate.default.name)) ---")
-                var summaryText = ""
-                if let reason = MeetingSummarizer.unavailableReason {
-                    print("Skipped: \(reason)")
-                } else {
-                    summaryText = try await summarizer.summarize(
-                        meeting: meeting,
-                        systemPrompt: SummaryTemplate.default.systemPrompt,
-                        onPartial: { _ in }
-                    )
-                    print(summaryText)
-                }
+                let digest = try await summarizer.digest(meeting: meeting, systemPrompt: SummaryTemplate.default.systemPrompt,
+                                                         onPartial: { _ in })
+                print(digest.text)
 
-                // Sanity assertions
-                if meeting.segments.count < 3 {
-                    fputs("FAIL: Expected at least 3 finalized transcript turns.\n", stderr)
+                // The demo has seven known turns, with recurrent voices and a
+                // question whose owner and deadline are only given in later lines.
+                let turns = [4.0, 16.0, 29.0, 40.0, 51.0, 57.0, 68.0]
+                let actual = turns.map { time in
+                    meeting.segments.min { abs(($0.startTime + $0.endTime) / 2 - time)
+                        < abs(($1.startTime + $1.endTime) / 2 - time) }?.speakerId
+                }
+                let pattern = [0, 1, 2, 0, 1, 2, 0]
+                let correct = pattern.indices.filter { i in
+                    guard let id = actual[i] else { return false }
+                    return actual[pattern[i]] == id && known.contains { $0.id == id }
+                }.count
+                print("\nDemo voice assignments: \(correct)/7")
+                let actions = meeting.liveNotes?.active(.action) ?? []
+                let migration = actions.first { $0.currentText.localizedCaseInsensitiveContains("migration") }
+                let release = actions.first { $0.currentText.localizedCaseInsensitiveContains("release notes") }
+                let sentences = Set(meeting.segments.map(\.id))
+                if meeting.segments.count < 12 || meeting.liveNotes?.processed != meeting.segments.count {
+                    fputs("FAIL: Missing finalized demo speech or notes.\n", stderr)
                     exitCode = 2
-                } else if meeting.speakers.count < 2 {
-                    fputs("FAIL: Expected at least 2 distinct speakers recognized.\n", stderr)
+                } else if known.count != 3 || Set(actual.prefix(3)).count != 3 || correct != 7 {
+                    fputs("FAIL: Expected three distinct voices and seven correctly attributed turns.\n", stderr)
                     exitCode = 3
-                } else if MeetingSummarizer.unavailableReason == nil && summaryText.isEmpty {
-                    fputs("FAIL: Expected a non-empty summary.\n", stderr)
+                } else if digest.citations.isEmpty || !digest.citations.allSatisfy({ sentences.contains($0.segmentID) })
+                    || meeting.liveNotes?.active(.decision).contains(where: { $0.text.localizedCaseInsensitiveContains("dark mode") }) != true
+                    || migration?.latest.owner == nil || migration?.latest.owner != release?.latest.owner
+                    || migration?.latest.deadline?.contains("Wednesday") != true || release?.latest.deadline?.contains("Thursday") != true {
+                    fputs("FAIL: Missing evidence, decision, task owner or deadline.\n", stderr)
                     exitCode = 4
                 } else {
-                    print("\nPASS: End-to-end transcription, speaker recognition, and summarization verified!")
+                    print("PASS: Transcription, voice attribution, decisions and follow-ups verified.")
                 }
             } catch {
                 fputs("FAIL: \(error)\n", stderr)

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import Foundation
 import Testing
 @testable import MeetingPony
@@ -6,71 +7,32 @@ import Testing
 struct CaptureScopeTests {
     private static let modelsEnabled = ProcessInfo.processInfo.environment["MEETINGPONY_TEST_MODELS"] == "1"
 
-    @Test func appChoiceIsItsBundleNotItsProcessOrAudioState() {
-        let idle = AudioCaptureSource.app(bundleID: "com.example.call", name: "Example Call", subtitle: "Running — tap ready")
-        let inCall = AudioCaptureSource.app(bundleID: "com.example.call", name: "Example Call", subtitle: "Active audio session")
-        #expect(idle == inCall && idle.id == "app-com.example.call")
-        #expect(idle != .allSystemAudio && !idle.isAllSystemAudio)
-        let zoom = AudioCaptureSource.app(bundleID: ZoomAudioActivity.client, name: ZoomAudioActivity.client, subtitle: "")
-        #expect(zoom.name == "Zoom" && zoom.isKnownConferencingApp)
-
-        let restored = AudioCaptureSource.saved(id: idle.id, name: "Example Call")
-        #expect(restored == idle && restored?.isRunning == false)
-        #expect(restored?.bundleIdentifier == "com.example.call" && restored?.name == "Example Call")
-        #expect(AudioCaptureSource.saved(id: "system-all", name: nil) == .allSystemAudio)
-        #expect(AudioCaptureSource.saved(id: "mic-room", name: nil) == .microphoneOnly)
-        #expect(AudioCaptureSource.saved(id: "app-", name: nil) == nil)
-        #expect(AudioCaptureSource.saved(id: "unknown", name: nil) == nil)
-    }
-
-    private final class RecordingTap: SystemAudioTapping {
-        var started: [AudioCaptureSource] = []
-        func start(source: AudioCaptureSource, onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+    private final class RecordingTap: SystemAudioTapping, MicrophoneCapturing {
+        var granted = true
+        var starts = 0
+        func requestPermission() async -> Bool { granted }
+        func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
                    onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
-            started.append(source)
+            starts += 1
         }
         func stop() {}
     }
 
     @MainActor
     @Test(.enabled(if: modelsEnabled))
-    func refreshNeverWidensAChoiceAndChoicesSurviveARestart() throws {
-        let suite = UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: directory)
-        }
-        var running = true
-        var subtitle = "Running — tap ready"
-        let discover: () -> [AudioCaptureSource] = {
-            var sources: [AudioCaptureSource] = [.allSystemAudio, .microphoneOnly]
-            if running { sources.append(.app(bundleID: "com.example.call", name: "Example Call", subtitle: subtitle)) }
-            return sources
-        }
+    func deniedMicrophoneNeverOpensTheSystemTap() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
         let store = MeetingStore(directoryURL: directory)
-        let controller = MeetingController(store: store, zoomDefaults: defaults, systemTap: RecordingTap(),
-                                           zoomChanges: { AsyncStream { $0.finish() } }, sourceDiscovery: discover)
-        #expect(controller.selectedSource == .allSystemAudio && controller.captureMicrophone)
-        let app = try #require(controller.availableSources.first { $0.bundleIdentifier == "com.example.call" })
-        controller.selectedSource = app
-        controller.captureMicrophone = false
-        #expect(controller.captureScopeDescription == "Example Call")
-
-        subtitle = "Active audio session"  // the app joined a call
-        controller.refreshSources()
-        #expect(controller.selectedSource == app && controller.selectedSource.isRunning)
-        running = false  // the app quit
-        controller.refreshSources()
-        #expect(controller.selectedSource == app && !controller.selectedSource.isRunning)
-        #expect(controller.availableSources.contains(app))
-
-        let reopened = MeetingController(store: store, zoomDefaults: defaults, systemTap: RecordingTap(),
-                                         zoomChanges: { AsyncStream { $0.finish() } }, sourceDiscovery: discover)
-        #expect(reopened.selectedSource == app && !reopened.captureMicrophone)
-        reopened.captureMicrophone = true
-        #expect(reopened.captureScopeDescription == "Example Call + My Mic")
+        let tap = RecordingTap(), mic = RecordingTap()
+        mic.granted = false
+        let controller = MeetingController(store: store, systemTap: tap, microphone: mic)
+        controller.startLiveConferenceCall()
+        let deadline = Date().addingTimeInterval(5)
+        while controller.phase != .idle && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(controller.phase == .idle && tap.starts == 0 && mic.starts == 0)
+        #expect(controller.errorBanner?.contains("Microphone") == true)
+        #expect(controller.activeMeetingID == nil && controller.meetings.isEmpty)
     }
 
     @MainActor
@@ -80,9 +42,7 @@ struct CaptureScopeTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = MeetingStore(directoryURL: directory)
         let tap = RecordingTap()
-        let controller = MeetingController(store: store, systemTap: tap, zoomChanges: { AsyncStream { $0.finish() } },
-                                           sourceDiscovery: { [.allSystemAudio, .microphoneOnly] })
-        controller.captureMicrophone = false
+        let controller = MeetingController(store: store, systemTap: tap, microphone: RecordingTap())
         controller.startLiveConferenceCall()
         #expect(controller.phase == .starting && controller.canCancelStart)
         controller.cancelStart()
@@ -90,7 +50,7 @@ struct CaptureScopeTests {
         while controller.phase != .idle && Date() < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(controller.phase == .idle && tap.started.isEmpty)
+        #expect(controller.phase == .idle && tap.starts == 0)
         #expect(controller.meetings.isEmpty && controller.errorBanner == nil)
         store.flushNow()
         #expect(store.loadAll().isEmpty)
@@ -105,9 +65,7 @@ struct CaptureScopeTests {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             try? FileManager.default.removeItem(at: directory)
         }
-        let controller = MeetingController(store: store, systemTap: RecordingTap(),
-                                           zoomChanges: { AsyncStream { $0.finish() } },
-                                           sourceDiscovery: { [.allSystemAudio, .microphoneOnly] })
+        let controller = MeetingController(store: store, systemTap: RecordingTap(), microphone: RecordingTap())
         let meeting = MeetingRecord(title: "Board call")
         controller.meetings = [meeting]
         store.save(meeting)
@@ -121,5 +79,42 @@ struct CaptureScopeTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         #expect(controller.deleteMeeting(id: meeting.id)?.id == meeting.id)
         #expect(controller.meetings.isEmpty && store.loadAll().isEmpty)
+    }
+
+    @Test func aggregateIncludesOnlyTheTapAndNoHeadsetInputs() throws {
+        let configuration = CoreAudioProcessTap.aggregateDescription(tapUID: "test-tap")
+        #expect(configuration[kAudioAggregateDeviceSubDeviceListKey as String] == nil)
+        #expect(configuration[kAudioAggregateDeviceMainSubDeviceKey as String] == nil)
+        let taps = try #require(configuration[kAudioAggregateDeviceTapListKey as String] as? [[String: Any]])
+        #expect(taps.count == 1)
+        #expect(taps.first?[kAudioSubTapUIDKey as String] as? String == "test-tap")
+    }
+
+    /// An aggregate that waits for the first tapped audio makes Core Audio hold up the tapped
+    /// apps' own device starts, so a call app couldn't open its microphone to join.
+    @Test func aggregateStartsWithoutWaitingForTappedAudio() {
+        let configuration = CoreAudioProcessTap.aggregateDescription(tapUID: "test-tap")
+        let autoStart = configuration[kAudioAggregateDeviceTapAutoStartKey as String] as? Bool
+        #expect(autoStart != true)
+    }
+
+    @MainActor @Test func micActivityCannotHideMissingRemoteAudio() async throws {
+        let meters = LiveMeters()
+        meters.start(wallClock: false)
+        defer { meters.stop() }
+        meters.micAccumulator.push(0.8)
+        meters.elapsedSeconds = 14
+        #expect(!meters.waitingForRemoteAudio)
+        meters.elapsedSeconds = 15
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(meters.waitingForRemoteAudio)
+        meters.remoteAccumulator.push(0.2)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(!meters.waitingForRemoteAudio)
+        meters.stop()
+        meters.resume()
+        #expect(!meters.waitingForRemoteAudio)
+        meters.elapsedSeconds = 30
+        #expect(meters.waitingForRemoteAudio)
     }
 }

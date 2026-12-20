@@ -75,7 +75,9 @@ struct TranscriptView: View {
                             .padding(.top, 4)
                     } else {
                         let liveTail = (isLive && !paused && filteredSpeakerID == nil) ? meeting.segments.last : nil
-                        ForEach(displayedSegments) { segment in
+                        let rows = displayedSegments
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, segment in
+                            let previous = index > 0 ? rows[index - 1] : nil
                             TranscriptRow(
                                 controller: controller,
                                 meetingID: meeting.id,
@@ -84,6 +86,7 @@ struct TranscriptView: View {
                                 allSpeakers: meeting.speakers,
                                 suggestion: suggestedName(for: segment.speakerId),
                                 isTarget: targetSegmentID == segment.id,
+                                continuation: segment.continues(previous) && meeting.speaker(for: segment.speakerId)?.isUnidentified != true,
                                 isCompact: isCompact,
                                 onBrowseSpeaker: onBrowseSpeaker,
                                 liveTail: segment.id == liveTail?.id ? controller.liveCaptions : nil,
@@ -185,7 +188,7 @@ struct TranscriptView: View {
                 }
             }
             .onAppear {
-                if isLive && !paused {
+                if isLive && !paused && targetSegmentID == nil {
                     followLive = true
                     scheduleScrollToBottom(proxy)
                 }
@@ -269,9 +272,9 @@ struct TranscriptView: View {
     }
 
     private func scheduleScrollToBottom(_ proxy: ScrollViewProxy) {
-        guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil else { return }
+        guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil && targetSegmentID == nil else { return }
         DispatchQueue.main.async {
-            guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil else { return }
+            guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil && targetSegmentID == nil else { return }
             scrollToBottom(proxy)
         }
     }
@@ -331,10 +334,9 @@ private struct CompactMeetingHeader: View {
     }
 
     private var subtitle: String {
-        var parts = [
-            meeting.sourceName,
-            meeting.createdAt.formatted(date: .abbreviated, time: .shortened)
-        ]
+        var parts = [meeting.sourceName]
+        if isLive && controller.phase.canStop { parts.append(controller.transcriptionEngineLabel) }
+        parts.append(meeting.createdAt.formatted(date: .abbreviated, time: .shortened))
         if !isLive && meeting.durationSeconds > 0 {
             parts.append(meeting.formattedDuration)
         }
@@ -719,13 +721,18 @@ private struct SpeakerChipButton: View {
         .help("Rename, remember voice, or filter \(speaker.label)")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 11) {
-                SpeakerEditor(controller: controller, meetingID: meetingID, speaker: speaker)
+                if speaker.isUnidentified == true {
+                    Text("This voice could not be identified. Use a sentence’s speaker menu to assign it to a speaker.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    SpeakerEditor(controller: controller, meetingID: meetingID, speaker: speaker)
+                }
                 Divider()
 
                 if speaker.totalSpeakingSeconds > 0 || speaker.segmentCount > 0 {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("\(speaker.segmentCount) \(speaker.segmentCount == 1 ? "turn" : "turns") · \(speaker.totalSpeakingSeconds.conciseSpeakingDuration)")
+                            Text("\(speaker.segmentCount) \(speaker.segmentCount == 1 ? "line" : "lines") · \(speaker.totalSpeakingSeconds.conciseSpeakingDuration)")
                                 .font(AppTheme.monoLabel(9.5, weight: .medium))
                                 .foregroundStyle(AppTheme.inkSecondary)
                             Spacer()
@@ -805,6 +812,7 @@ private struct TranscriptRow: View {
     let allSpeakers: [SpeakerProfile]
     let suggestion: String?
     let isTarget: Bool
+    let continuation: Bool
     var isCompact: Bool = false
     let onBrowseSpeaker: (UUID) -> Void
     var liveTail: LiveCaptions? = nil
@@ -816,90 +824,16 @@ private struct TranscriptRow: View {
     var englishOnly: Bool = false
 
     @State private var isHovered = false
+    @State private var showReview = false
+    @State private var assigningSpeaker = false
+    @State private var assignedName = ""
+    @Environment(\.undoManager) private var undoManager
     private var speakerColor: Color { speaker?.color ?? AppTheme.signalOrange }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3.5) {
-            HStack(spacing: 6) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(speakerColor)
-                    .frame(width: 6, height: 6)
-
-                Menu {
-                    if let speaker {
-                        if let profileID = speaker.profileLink?.profileID {
-                            Button("View Across Meetings", systemImage: "person.text.rectangle") {
-                                onBrowseSpeaker(profileID)
-                            }
-                        }
-                        Button {
-                            onRename(speaker)
-                        } label: {
-                            Label("Rename or Remember Voice…", systemImage: "person.crop.circle")
-                        }
-                    }
-                    if allSpeakers.count > 1 {
-                        Menu {
-                            ForEach(allSpeakers.filter { $0.id != speaker?.id }) { sp in
-                                Button(sp.label) { onReassign(sp.id) }
-                            }
-                        } label: {
-                            Label("This Line Was Said By", systemImage: "person.2")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(speaker?.label ?? "Speaker")
-                            .font(.system(size: isCompact ? 11 : 12, weight: .bold))
-                            .foregroundStyle(isCompact ? speakerColor : AppTheme.ink)
-                            .lineLimit(1)
-
-                        if isHovered {
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 7.5, weight: .bold))
-                                .foregroundStyle(AppTheme.inkTertiary)
-                        }
-                    }
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .help("Rename, remember a voice, or reassign this line")
-
-                Text(segment.formattedTime)
-                    .font(AppTheme.monoLabel(isCompact ? 9 : 9.5, weight: .medium))
-                    .foregroundStyle(isTarget ? AppTheme.signalOrange : AppTheme.inkTertiary)
-
-                if let suggestion, let speaker {
-                    Button {
-                        onRename(speaker)
-                    } label: {
-                        Text("Possibly \(suggestion)")
-                            .font(AppTheme.monoLabel(8.5, weight: .bold))
-                            .foregroundStyle(AppTheme.ledAmber)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(AppTheme.ledAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 2.5))
-                    }
-                    .buttonStyle(.plain)
-                    .lineLimit(1)
-                }
-
-                Spacer()
-
-                if isHovered && editingSegmentID != segment.id {
-                    Button(action: onCopy) {
-                        Text("COPY")
-                            .font(AppTheme.monoLabel(8, weight: .bold))
-                            .foregroundStyle(AppTheme.inkSecondary)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
-                            .recessedWell(cornerRadius: 3)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Copy this line")
-                    .transition(.opacity)
-                }
+            if !continuation || isTarget {
+                speakerHeader
             }
 
             EditableTranscriptText(
@@ -915,6 +849,36 @@ private struct TranscriptRow: View {
             )
             .foregroundStyle(AppTheme.ink.opacity(0.9))
             .padding(.leading, 12)
+            .overlay(alignment: .leading) {
+                if continuation && !isTarget {
+                    Menu {
+                        lineOptions
+                        Button("Copy sentence", action: onCopy)
+                    } label: {
+                        Capsule()
+                            .fill(speakerColor)
+                            .frame(width: isHovered ? 4 : 2, height: 13)
+                            .frame(width: 12, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .menuIndicator(.hidden)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Sentence by \(speaker?.label ?? "Speaker")")
+                    .help("Assign or copy this sentence")
+                }
+            }
+
+            if segment.needsReview {
+                Button { showReview = true } label: {
+                    Label("CHECK WORDS", systemImage: "exclamationmark.triangle")
+                        .font(AppTheme.monoLabel(9, weight: .bold))
+                        .foregroundStyle(AppTheme.ledAmber)
+                }
+                .padding(.leading, 12)
+                .buttonStyle(.plain)
+                .popover(isPresented: $showReview) { reviewPopover }
+            }
 
             if !englishOnly,
                let translated = segment.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -936,7 +900,7 @@ private struct TranscriptRow: View {
             }
         }
         .padding(.horizontal, isCompact ? 6 : 8)
-        .padding(.vertical, isCompact ? 6 : 9)
+        .padding(.vertical, continuation && !isTarget ? 4 : (isCompact ? 6 : 9))
         .background(
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .fill(isTarget ? AppTheme.selectedTint : (isHovered ? AppTheme.hoverRow : Color.clear))
@@ -949,11 +913,143 @@ private struct TranscriptRow: View {
                     .padding(.vertical, 3)
             }
         }
+        .alert("Who said this sentence?", isPresented: $assigningSpeaker) {
+            TextField("Speaker name", text: $assignedName)
+            Button("Assign") {
+                controller.assignUnidentifiedLine(meetingID: meetingID, segmentID: segment.id, name: assignedName)
+            }
+            .disabled(assignedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Only this sentence will change. No voiceprint will be saved.")
+        }
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.08)) {
                 isHovered = hovering
             }
         }
+    }
+
+    private var speakerHeader: some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(speakerColor)
+                .frame(width: 6, height: 6)
+
+            Menu {
+                lineOptions
+            } label: {
+                HStack(spacing: 4) {
+                    Text(speaker?.label ?? "Speaker")
+                        .font(.system(size: isCompact ? 11 : 12, weight: .bold))
+                        .foregroundStyle(isCompact ? speakerColor : AppTheme.ink)
+                        .lineLimit(1)
+
+                    if isHovered {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(AppTheme.inkTertiary)
+                    }
+                }
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .help("Rename, remember a voice, or reassign this line")
+
+            Text(segment.formattedTime)
+                .font(AppTheme.monoLabel(isCompact ? 9 : 9.5, weight: .medium))
+                .foregroundStyle(isTarget ? AppTheme.signalOrange : AppTheme.inkTertiary)
+
+            if let suggestion, let speaker {
+                Button {
+                    onRename(speaker)
+                } label: {
+                    Text("Possibly \(suggestion)")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .foregroundStyle(AppTheme.ledAmber)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(AppTheme.ledAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 2.5))
+                }
+                .buttonStyle(.plain)
+                .lineLimit(1)
+            }
+
+            Spacer()
+
+            if isHovered && editingSegmentID != segment.id {
+                Button(action: onCopy) {
+                    Text("COPY")
+                        .font(AppTheme.monoLabel(8, weight: .bold))
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .recessedWell(cornerRadius: 3)
+                }
+                .buttonStyle(.plain)
+                .help("Copy this line")
+                .transition(.opacity)
+            }
+        }
+    }
+
+    @ViewBuilder private var lineOptions: some View {
+        if speaker?.isUnidentified == true {
+            Button("Name This Sentence’s Speaker…", systemImage: "person.badge.plus") {
+                assignedName = ""
+                assigningSpeaker = true
+            }
+        }
+        if let speaker, speaker.isUnidentified != true {
+            if let profileID = speaker.profileLink?.profileID {
+                Button("View Across Meetings", systemImage: "person.text.rectangle") {
+                    onBrowseSpeaker(profileID)
+                }
+            }
+            Button {
+                onRename(speaker)
+            } label: {
+                Label("Rename or Remember Voice…", systemImage: "person.crop.circle")
+            }
+        }
+        if allSpeakers.count > 1 {
+            Menu {
+                ForEach(allSpeakers.filter { $0.id != speaker?.id }) { sp in
+                    Button(sp.label) { onReassign(sp.id) }
+                }
+            } label: {
+                Label("This Line Was Said By", systemImage: "person.2")
+            }
+        }
+    }
+
+    private var reviewPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Check the wording").font(.headline)
+            if let words = segment.uncertainWords, !words.isEmpty {
+                Text("Low confidence in “\(words.joined(separator: " · "))”").foregroundStyle(.secondary)
+            }
+            Text(segment.text).textSelection(.enabled)
+            if let alternative = segment.alternativeText {
+                Divider()
+                Text("Second pass").font(.headline)
+                Text(alternative).textSelection(.enabled)
+                Button("Use second pass") {
+                    showReview = false
+                    controller.correctTranscript(meetingID: meetingID, segmentID: segment.id,
+                                                 replacing: segment.text, with: alternative, undoManager: undoManager)
+                }
+            }
+            Text("Click a sentence to edit it yourself.").font(.caption).foregroundStyle(.secondary)
+            Button("Keep original") {
+                showReview = false
+                controller.acceptTranscript(meetingID: meetingID, segmentID: segment.id)
+            }
+        }
+        .frame(width: 285, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(16)
     }
 }
 

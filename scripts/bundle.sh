@@ -132,9 +132,9 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Meeting Pony uses your microphone to transcribe your voice and separate you from remote conference call speakers.</string>
+    <string>Meeting Pony records your microphone alongside all system audio, even when you’re muted in a call.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>Meeting Pony captures system and conference call audio (Zoom, Google Meet, Teams, Slack) to transcribe meetings live on-device.</string>
+    <string>Meeting Pony captures all system audio alongside your microphone to transcribe meetings on this Mac.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Meeting Pony performs on-device speech recognition to transcribe your meetings in real time.</string>
 </dict>

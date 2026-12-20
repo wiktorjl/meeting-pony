@@ -14,9 +14,15 @@ protocol MicrophoneCapturing: AnyObject {
 
 enum MicrophoneCaptureError: LocalizedError {
     case noInputDevice
+    case permissionDenied
 
     var errorDescription: String? {
-        "No microphone is available. Connect one or choose an input in System Settings → Sound."
+        switch self {
+        case .permissionDenied:
+            return "Allow Meeting Pony to use your microphone in System Settings → Privacy & Security → Microphone, then start recording again."
+        case .noInputDevice:
+            return "No microphone is available. Connect one or choose an input in System Settings → Sound."
+        }
     }
 }
 

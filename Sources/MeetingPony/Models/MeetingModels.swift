@@ -26,6 +26,8 @@ struct SpeakerProfile: Identifiable, Codable, Hashable {
     var segmentCount: Int
     var totalSpeakingSeconds: TimeInterval
     var profileLink: SpeakerLink? = .unlinked
+    /// No acoustic match. Never enroll or treat this bucket as a task owner.
+    var isUnidentified: Bool?
 
     init(
         id: UUID = UUID(),
@@ -90,6 +92,13 @@ struct TranscriptSegment: Identifiable, Codable, Hashable {
     var timestamp: Date
     var source: AudioChannelSource
     var confidence: Double?
+    var uncertainWords: [String]?
+    var alternativeText: String?
+    var reviewed: Bool?
+
+    var needsReview: Bool {
+        reviewed != true && ((confidence ?? 1) < 0.76 || uncertainWords?.isEmpty == false)
+    }
 
     init(
         id: UUID = UUID(),
@@ -143,8 +152,16 @@ struct TranscriptSegment: Identifiable, Codable, Hashable {
         return correction + text.dropFirst(original.count)
     }
 
-    var formattedTime: String {
-        let total = max(0, Int(startTime.rounded()))
+    func continues(_ previous: TranscriptSegment?) -> Bool {
+        guard let previous else { return false }
+        return previous.speakerId == speakerId && previous.source == source && startTime - previous.endTime < 12
+    }
+
+    var formattedTime: String { Self.timecode(startTime) }
+    var formattedEndTime: String { Self.timecode(endTime) }
+
+    private static func timecode(_ time: Double) -> String {
+        let total = max(0, Int(time.rounded()))
         let mins = total / 60
         let secs = total % 60
         return String(format: "%02d:%02d", mins, secs)
@@ -190,6 +207,8 @@ struct MeetingSummary: Codable, Hashable {
     /// The system prompt the summary was generated with.
     var systemPrompt: String
     var generatedAt: Date
+    var citations: [NoteCitation]?
+    var through: TimeInterval?
 
     init(text: String, templateName: String, systemPrompt: String, generatedAt: Date = Date()) {
         self.text = text
@@ -199,7 +218,7 @@ struct MeetingSummary: Codable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case text, templateName, systemPrompt, generatedAt
+        case text, templateName, systemPrompt, generatedAt, citations, through
         // Legacy structured summary fields (pre-template versions)
         case overview, keyDecisions, actionItems, openQuestions
     }
@@ -212,6 +231,8 @@ struct MeetingSummary: Codable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        citations = try c.decodeIfPresent([NoteCitation].self, forKey: .citations)
+        through = try c.decodeIfPresent(Double.self, forKey: .through)
         generatedAt = (try? c.decode(Date.self, forKey: .generatedAt)) ?? Date()
         if let text = try c.decodeIfPresent(String.self, forKey: .text) {
             self.text = text
@@ -248,6 +269,8 @@ struct MeetingSummary: Codable, Hashable {
         try c.encode(templateName, forKey: .templateName)
         try c.encode(systemPrompt, forKey: .systemPrompt)
         try c.encode(generatedAt, forKey: .generatedAt)
+        try c.encodeIfPresent(citations, forKey: .citations)
+        try c.encodeIfPresent(through, forKey: .through)
     }
 }
 
@@ -258,6 +281,7 @@ struct MeetingQAEntry: Identifiable, Codable, Hashable {
     var question: String
     var answer: String
     var askedAt: Date
+    var citations: [NoteCitation]?
     /// Elapsed meeting time (seconds) when asked during a live recording, if applicable.
     var transcriptTime: TimeInterval?
 
@@ -300,6 +324,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var speakers: [SpeakerProfile]
     var segments: [TranscriptSegment]
     var summary: MeetingSummary?
+    var liveNotes: MeetingNotes?
     var qaHistory: [MeetingQAEntry]
     var tags: [String]
     var languageIdentifier: String?
@@ -341,7 +366,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory, tags
-        case languageIdentifier, translationTargetLanguage, editedAt
+        case languageIdentifier, translationTargetLanguage, editedAt, liveNotes
     }
 
     init(from decoder: Decoder) throws {
@@ -355,6 +380,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         speakers = try c.decode([SpeakerProfile].self, forKey: .speakers)
         segments = try c.decode([TranscriptSegment].self, forKey: .segments)
         summary = try c.decodeIfPresent(MeetingSummary.self, forKey: .summary)
+        if let notes = try? c.decode(MeetingNotes.self, forKey: .liveNotes), notes.isValid(for: segments) {
+            liveNotes = notes
+        }
         qaHistory = try c.decodeIfPresent([MeetingQAEntry].self, forKey: .qaHistory) ?? []
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         languageIdentifier = try c.decodeIfPresent(String.self, forKey: .languageIdentifier)
@@ -368,8 +396,10 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
 
     /// The summary was generated before the last correction, so it may still quote old wording.
     var summaryPredatesEdits: Bool {
-        guard let summary, let editedAt else { return false }
-        return editedAt > summary.generatedAt
+        guard let summary else { return false }
+        if let editedAt, editedAt > summary.generatedAt { return true }
+        if let through = summary.through { return segments.contains { $0.endTime > through } }
+        return false
     }
 
     func speaker(for id: UUID) -> SpeakerProfile? {
@@ -385,28 +415,6 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
             return String(format: "%d:%02d:%02d", hrs, mins, secs)
         }
         return String(format: "%02d:%02d", mins, secs)
-    }
-
-    /// Joins consecutive segments from the same speaker (and channel) into a single turn.
-    mutating func coalesceSpeakerTurns() {
-        var merged: [TranscriptSegment] = []
-        for seg in segments {
-            if var last = merged.last, last.speakerId == seg.speakerId, last.source == seg.source {
-                last.text += (last.text.hasSuffix(" ") ? "" : " ") + seg.text
-                if let nextTr = seg.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines), !nextTr.isEmpty {
-                    if let prevTr = last.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines), !prevTr.isEmpty {
-                        last.translatedText = prevTr + (prevTr.hasSuffix(" ") ? "" : " ") + nextTr
-                    } else {
-                        last.translatedText = nextTr
-                    }
-                }
-                last.endTime = max(last.endTime, seg.endTime)
-                merged[merged.count - 1] = last
-            } else {
-                merged.append(seg)
-            }
-        }
-        if merged.count != segments.count { segments = merged }
     }
 
     func formattedTranscriptText(englishOnly: Bool = false) -> String {
@@ -443,8 +451,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
                 lines.append("- **Language:** \(langName)")
             }
         }
-        if !speakers.isEmpty {
-            lines.append("- **Participants:** \(speakers.map { safe($0.label) }.joined(separator: ", "))")
+        let participants = speakers.filter { $0.isUnidentified != true }
+        if !participants.isEmpty {
+            lines.append("- **Participants:** \(participants.map { safe($0.label) }.joined(separator: ", "))")
         }
         if !tags.isEmpty {
             lines.append("- **Tags:** \(tags.map { "#\(safe($0))" }.joined(separator: " "))")
@@ -462,6 +471,9 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
             lines.append("")
         }
 
+        if let liveNotes, !liveNotes.items.isEmpty, summary == nil {
+            lines += ["## Meeting notes", "", safe(report(.notes).text), ""]
+        }
         lines.append("## Transcript")
         lines.append("")
         for seg in segments {

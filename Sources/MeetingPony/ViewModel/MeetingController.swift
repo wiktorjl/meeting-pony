@@ -7,7 +7,7 @@ import Translation
 import UniformTypeIdentifiers
 
 enum SessionMode: Equatable {
-    case liveCall(sourceName: String)
+    case liveCall
     case liveDemo
     case audioImport(fileName: String)
 }
@@ -36,13 +36,6 @@ enum RecordingPhase: Equatable {
     }
 }
 
-enum MicSpeakerMode: String, CaseIterable, Identifiable {
-    case recognizeMultiple = "Multi-Speaker Mic"
-    case onlyYou = "Mic = Only You"
-
-    var id: String { rawValue }
-}
-
 @MainActor
 final class MeetingController: ObservableObject {
     // MARK: - Published State
@@ -51,29 +44,42 @@ final class MeetingController: ObservableObject {
         didSet { cachedSpeakerHistory = nil }
     }
     @Published var selectedMeetingID: UUID?
-    @Published var availableSources: [AudioCaptureSource] = [.allSystemAudio, .microphoneOnly]
-    /// What a manual recording captures. Saved, and only ever changed by the person using the app.
-    @Published var selectedSource: AudioCaptureSource = .allSystemAudio {
-        didSet {
-            zoomDefaults?.set(selectedSource.id, forKey: "captureSourceID")
-            zoomDefaults?.set(selectedSource.name, forKey: "captureSourceName")
+    let captureScopeDescription = "All System Audio + My Mic"
+    @Published var nextMeetingVocabulary = ""
+    @Published private(set) var parakeetInstalled = ParakeetModel.installed
+    @Published private(set) var preparingParakeet = false
+    private var preparedParakeet = false
+    private var sessionHasParakeet = false
+    private var reviewTail: Task<Void, Never>?
+    private var pendingReviews = 0
+    private var vocabulary = MeetingVocabulary("")
+
+    /// Warm up cached weights, or fetch them in the background on first use.
+    /// Starting a meeting during a download uses Apple for that entire session.
+    func prepareTranscriptionModel() {
+        guard !preparedParakeet, !preparingParakeet,
+              ParakeetModel.language(for: selectedLanguageIdentifier) != nil || micUsesEnglish else { return }
+        preparingParakeet = true
+        Task {
+            defer { preparingParakeet = false }
+            do {
+                try await ParakeetModel.shared.prepare(download: true)
+                parakeetInstalled = true
+                preparedParakeet = true
+            } catch {
+                parakeetInstalled = false
+                errorBanner = "Parakeet Ultra couldn’t load. Apple Speech is available. Retry from the language menu."
+            }
         }
     }
-    @Published var captureMicrophone: Bool = true {
-        didSet { zoomDefaults?.set(captureMicrophone, forKey: "captureMicrophone") }
+
+    var transcriptionEngineLabel: String {
+        let active = [callChannel.transcriber, micChannel.transcriber].compactMap { $0 }
+        let count = active.filter(\.usesParakeet).count
+        if count == 0 { return "Apple Speech" }
+        return count == active.count ? "Parakeet Ultra" : "Parakeet Ultra + Apple Speech"
     }
-    @Published var micSpeakerMode: MicSpeakerMode = .recognizeMultiple
-    @Published var autoRecordZoom: Bool {
-        didSet {
-            guard autoRecordZoom != oldValue else { return }
-            zoomDefaults?.set(autoRecordZoom, forKey: "autoRecordZoom")
-            updateZoomMonitoring()
-        }
-    }
-    @Published var includeMicInZoomRecordings: Bool {
-        didSet { zoomDefaults?.set(includeMicInZoomRecordings, forKey: "includeMicInZoomRecordings") }
-    }
-    @Published private(set) var isAutomaticZoomRecording = false
+
     @Published var playDemoAudioOutLoud: Bool = true
     @Published var demoSpeed: Double = 1.0
 
@@ -83,27 +89,27 @@ final class MeetingController: ObservableObject {
     @Published var selectedLanguageIdentifier: String {
         didSet {
             guard selectedLanguageIdentifier != oldValue else { return }
-            zoomDefaults?.set(selectedLanguageIdentifier, forKey: "transcriptionLocaleIdentifier")
+            preferences?.set(selectedLanguageIdentifier, forKey: "transcriptionLocaleIdentifier")
             updateTranslationPackNotice()
         }
     }
     @Published var liveTranslateToEnglish: Bool {
         didSet {
             guard liveTranslateToEnglish != oldValue else { return }
-            zoomDefaults?.set(liveTranslateToEnglish, forKey: "liveTranslateToEnglish")
+            preferences?.set(liveTranslateToEnglish, forKey: "liveTranslateToEnglish")
             updateTranslationPackNotice()
         }
     }
     @Published var englishOnlyTranscript: Bool {
         didSet {
             guard englishOnlyTranscript != oldValue else { return }
-            zoomDefaults?.set(englishOnlyTranscript, forKey: "englishOnlyTranscript")
+            preferences?.set(englishOnlyTranscript, forKey: "englishOnlyTranscript")
         }
     }
     @Published var micUsesEnglish: Bool {
         didSet {
             guard micUsesEnglish != oldValue else { return }
-            zoomDefaults?.set(micUsesEnglish, forKey: "micUsesEnglish")
+            preferences?.set(micUsesEnglish, forKey: "micUsesEnglish")
         }
     }
     /// Non-nil when SwiftUI's `.translationTask` should prepare/download a language pack.
@@ -126,6 +132,8 @@ final class MeetingController: ObservableObject {
     /// The call's (or a file's) audio, and your microphone.
     private let callChannel: AudioChannel
     private let micChannel: AudioChannel
+    private var echoDetector: AcousticEchoDetector?
+    private var activeGate: LiveInputGate?
 
     @Published var errorBanner: String? = nil
     @Published private(set) var recognition: SpeakerRecognition
@@ -141,19 +149,10 @@ final class MeetingController: ObservableObject {
     private let translator: any LiveTextTranslating
 
     private let systemTap: any SystemAudioTapping
-    private let sourceDiscovery: () -> [AudioCaptureSource]
     private let microphone: any MicrophoneCapturing
     private let fileStreamer = AudioFileStreamer()
-    private var activeSource: AudioCaptureSource?
-    /// The call or app audio a live recording captures (not the microphone), while recording.
-    var recordingCallSource: AudioCaptureSource? {
-        guard phase.isRecording, let activeSource, !activeSource.isMicrophoneOnly else { return nil }
-        return activeSource
-    }
     private var startTask: Task<Void, Never>?
-    private let zoomDefaults: UserDefaults?
-    private let zoomChanges: () -> AsyncStream<ZoomCallDetector.Change>
-    private var zoomMonitor: Task<Void, Never>?
+    private let preferences: UserDefaults?
 
     private var segmentTranslationTail: Task<Void, Never>?
     /// Bumped when a line's original text is edited, so translations of the old wording,
@@ -164,12 +163,10 @@ final class MeetingController: ObservableObject {
 
     @Published private(set) var activeMeetingID: UUID?
 
-    init(store: MeetingStore = MeetingStore(), zoomDefaults: UserDefaults? = nil,
+    init(store: MeetingStore = MeetingStore(), preferences: UserDefaults? = nil,
          systemTap: any SystemAudioTapping = CoreAudioProcessTap(),
          microphone: any MicrophoneCapturing = MicrophoneCapture(),
-         zoomChanges: @escaping () -> AsyncStream<ZoomCallDetector.Change> = ZoomCallDetector.changes,
-         translator: any LiveTextTranslating = AppleLiveTranslator(),
-         sourceDiscovery: @escaping () -> [AudioCaptureSource] = AudioSourceDiscovery.discoverSources) {
+         translator: any LiveTextTranslating = AppleLiveTranslator()) {
         let meters = LiveMeters()
         self.meters = meters
         callChannel = AudioChannel(kind: .call, meter: meters.remoteAccumulator)
@@ -177,37 +174,18 @@ final class MeetingController: ObservableObject {
         self.store = store
         self.systemTap = systemTap
         self.microphone = microphone
-        self.sourceDiscovery = sourceDiscovery
-        self.zoomChanges = zoomChanges
-        self.zoomDefaults = zoomDefaults
+        self.preferences = preferences
         self.translator = translator
-        autoRecordZoom = zoomDefaults?.bool(forKey: "autoRecordZoom") ?? false
-        includeMicInZoomRecordings = zoomDefaults?.bool(forKey: "includeMicInZoomRecordings") ?? false
-        selectedLanguageIdentifier = zoomDefaults?.string(forKey: "transcriptionLocaleIdentifier") ?? "en_US"
-        if let defaults = zoomDefaults, defaults.object(forKey: "liveTranslateToEnglish") != nil {
+        selectedLanguageIdentifier = preferences?.string(forKey: "transcriptionLocaleIdentifier") ?? "en_US"
+        if let defaults = preferences, defaults.object(forKey: "liveTranslateToEnglish") != nil {
             liveTranslateToEnglish = defaults.bool(forKey: "liveTranslateToEnglish")
         } else {
             liveTranslateToEnglish = true
         }
-        englishOnlyTranscript = zoomDefaults?.bool(forKey: "englishOnlyTranscript") ?? false
-        micUsesEnglish = zoomDefaults?.bool(forKey: "micUsesEnglish") ?? false
-        if let defaults = zoomDefaults {
-            if defaults.object(forKey: "captureMicrophone") != nil {
-                captureMicrophone = defaults.bool(forKey: "captureMicrophone")
-            }
-            if let savedID = defaults.string(forKey: "captureSourceID"),
-               let saved = AudioCaptureSource.saved(id: savedID, name: defaults.string(forKey: "captureSourceName")) {
-                selectedSource = saved
-            }
-        }
+        englishOnlyTranscript = preferences?.bool(forKey: "englishOnlyTranscript") ?? false
+        micUsesEnglish = preferences?.bool(forKey: "micUsesEnglish") ?? false
         recognition = SpeakerRecognition(store: store.voiceProfileStore)
         errorBanner = recognition.loadError
-        if autoRecordZoom, errorBanner == nil {
-            // Said at every launch: any app running as this user can change the saved setting.
-            errorBanner = includeMicInZoomRecordings
-                ? "Automatic Zoom recording is on, including your microphone. Turn it off in the source menu."
-                : "Automatic Zoom recording is on. Turn it off in the source menu."
-        }
         PerfLog.shared.startMainThreadHeartbeat()
         // Download (first run only) / compile the neural speaker-recognition model in the background
         NeuralSpeakerEmbedder.shared.loadIfNeeded()
@@ -222,20 +200,16 @@ final class MeetingController: ObservableObject {
         let profiles = recognition.profiles
         meetings = store.loadAll().map { record in
             var m = record
-            m.coalesceSpeakerTurns()
             m.resolveLegacySpeakers(profiles: profiles)
             return m
         }
         selectedMeetingID = meetings.first?.id
-        refreshSources()
-        updateZoomMonitoring()
         Task { [weak self] in
             await self?.refreshSupportedLanguages()
         }
     }
 
     deinit {
-        zoomMonitor?.cancel()
         segmentTranslationTail?.cancel()
         for task in volatileTranslationTasks.values { task.cancel() }
     }
@@ -372,11 +346,14 @@ final class MeetingController: ObservableObject {
                       meetings[mIdx].segments[sIdx].text == text else { continue }  // edited meanwhile
                 meetings[mIdx].segments[sIdx].translatedText = translated
                 meetings[mIdx].translationTargetLanguage = "en"
+                meetings[mIdx].liveNotes = nil
+                noteTasks.removeValue(forKey: meetingID)?.cancel()
             } catch {
                 break
             }
         }
         if let mIdx = meetings.firstIndex(where: { $0.id == meetingID }) {
+            refreshNotes(for: meetingID, rebuild: true)
             store.save(meetings[mIdx])
         }
     }
@@ -395,27 +372,7 @@ final class MeetingController: ObservableObject {
         return history
     }
 
-    // MARK: - Sources & Navigation
-
-    func refreshSources() {
-        var discovered = sourceDiscovery()
-        if let current = discovered.first(where: { $0.id == selectedSource.id }) {
-            selectedSource = current
-        } else {
-            // Never widen a choice. An app that has quit or restarted stays selected and is
-            // tapped by bundle ID; falling back to All System Audio would record other apps.
-            let kept = selectedSource.notRunning
-            discovered.append(kept)
-            selectedSource = kept
-        }
-        availableSources = discovered
-    }
-
-    /// What a manual Start Recording captures, shown wherever one can be started.
-    var captureScopeDescription: String {
-        if selectedSource.isMicrophoneOnly { return "Microphone (Room)" }
-        return captureMicrophone ? "\(selectedSource.name) + My Mic" : selectedSource.name
-    }
+    // MARK: - Navigation
 
     /// Removes the meeting from disk first. If that fails it stays listed and saved, and the
     /// error is shown, rather than reporting a deletion that would be undone at the next launch.
@@ -429,6 +386,8 @@ final class MeetingController: ObservableObject {
             errorBanner = "Couldn’t delete “\(meetings[idx].title)”. It’s still saved on this Mac. \(error.localizedDescription)"
             return nil
         }
+        noteTasks.removeValue(forKey: id)?.cancel()
+        if qaJob.meetingID == id { cancelQuestion() }
         let removed = meetings.remove(at: idx)
         if recognition.meetingID == id { recognition.beginMeeting(nil) }
         if selectedMeetingID == id {
@@ -464,47 +423,11 @@ final class MeetingController: ObservableObject {
         return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
-    // MARK: - Zoom auto-recording
-
-    private func updateZoomMonitoring() {
-        zoomMonitor?.cancel()
-        zoomMonitor = nil
-        guard autoRecordZoom else {
-            stopAutomaticZoomRecording()
-            return
-        }
-        let changes = zoomChanges()
-        zoomMonitor = Task { [weak self] in
-            for await change in changes {
-                guard !Task.isCancelled else { return }
-                self?.zoomCallChanged(change)
-            }
-        }
-    }
-
-    private func zoomCallChanged(_ change: ZoomCallDetector.Change) {
-        switch change {
-        case .began:
-            guard phase == .idle else { return }
-            startLiveConferenceCall(source: .zoom, includeMic: includeMicInZoomRecordings, automatic: true)
-        case .ended:
-            stopAutomaticZoomRecording()
-        }
-    }
-
-    private func stopAutomaticZoomRecording() {
-        guard isAutomaticZoomRecording else { return }
-        if phase == .starting {
-            startTask?.cancel()
-            stopLiveInputs()
-        } else {
-            stopRecording()
-        }
-    }
-
     // MARK: - Live Conference Call Capture
 
     private func beginSpeakerSession(_ id: UUID) {
+        sessionHasParakeet = parakeetInstalled
+        vocabulary = MeetingVocabulary(nextMeetingVocabulary, names: recognition.profiles.map(\.name))
         recognition.beginMeeting(id)
         callChannel.beginSession()
         micChannel.beginSession()
@@ -518,26 +441,42 @@ final class MeetingController: ObservableObject {
                                   liveDictation: Bool = true, errorPrefix: String) async throws -> LiveTranscriber {
         let transcriber = LiveTranscriber()
         channel.transcriber = transcriber
+        let echo = channel.kind == .microphone ? echoDetector : nil
+        let session = activeMeetingID
+        let pending = channel.pendingResults
         try await transcriber.start(
             localeIdentifier: localeIdentifier,
             farField: farField,
             liveDictation: liveDictation,
-            onEvent: { [weak self] event in
+            hints: vocabulary.hints,
+            preferParakeet: sessionHasParakeet,
+            onEvent: { [weak self, weak transcriber] event in
+                let echoMatch: Bool
+                let from = event.isFinal ? event.startTime : max(event.startTime, event.endTime - 1.2)
+                // A late final can end exactly at the resume boundary. Map
+                // both endpoints using the clock for the start of its audio.
+                if let echo, let start = transcriber?.uptime(forAudioTime: from) {
+                    echoMatch = echo.isEcho(from: start, to: start + (event.endTime - from))
+                } else { echoMatch = false }
+                pending.enter()
                 Task { @MainActor [weak self] in
-                    self?.handleTranscriptionEvent(event, on: channel)
+                    defer { pending.leave() }
+                    guard let self, self.activeMeetingID == session else { return }
+                    if echoMatch || event.text.isEmpty {
+                        self.clearLiveCaption(on: channel, through: event.utterance)
+                        return
+                    }
+                    self.handleTranscriptionEvent(event, on: channel)
                 }
             },
             onError: { [weak self] error in
                 Task { @MainActor [weak self] in
-                    self?.errorBanner = "\(errorPrefix): \(error.localizedDescription)"
+                    guard let self, self.activeMeetingID == session else { return }
+                    self.errorBanner = "\(errorPrefix): \(error.localizedDescription)"
                 }
             }
         )
         return transcriber
-    }
-
-    func startLiveConferenceCall() {
-        startLiveConferenceCall(source: selectedSource, includeMic: captureMicrophone, automatic: false)
     }
 
     /// A live recording that is still starting can be cancelled. No input is open yet.
@@ -548,25 +487,22 @@ final class MeetingController: ObservableObject {
         startTask?.cancel()
     }
 
-    private func startLiveConferenceCall(source: AudioCaptureSource, includeMic: Bool, automatic: Bool) {
+    func startLiveConferenceCall() {
         guard phase == .idle else { return }
         errorBanner = nil
         phase = .starting
-        activeSource = source
-        isAutomaticZoomRecording = automatic
 
         startTask = Task {
             defer { startTask = nil }
             do {
                 try Task.checkCancellation()
+                let granted = await microphone.requestPermission()
+                try Task.checkCancellation()
+                guard granted else { throw MicrophoneCaptureError.permissionDenied }
                 let remoteLocale = selectedLanguageIdentifier
-                let localLocale = (micUsesEnglish && !source.isMicrophoneOnly) ? "en_US" : selectedLanguageIdentifier
+                let localLocale = micUsesEnglish ? "en_US" : remoteLocale
                 let remoteWillTranslate = !SupportedSpeechLanguage.isEnglishLocale(remoteLocale) && liveTranslateToEnglish
                 let localWillTranslate = !SupportedSpeechLanguage.isEnglishLocale(localLocale) && liveTranslateToEnglish
-                let primaryLocale = source.isMicrophoneOnly ? localLocale : remoteLocale
-                let anyTranslation = (!source.isMicrophoneOnly && remoteWillTranslate)
-                    || ((source.isMicrophoneOnly || includeMic) && localWillTranslate)
-
                 callChannel.localeIdentifier = remoteLocale
                 callChannel.translatesToEnglish = remoteWillTranslate
                 callChannel.segmentSource = .remoteCall
@@ -574,10 +510,10 @@ final class MeetingController: ObservableObject {
                 micChannel.translatesToEnglish = localWillTranslate
 
                 let record = MeetingRecord(
-                    title: (automatic ? "Zoom · " : "") + Self.shortTimestamp(),
-                    sourceName: source.name,
-                    languageIdentifier: primaryLocale,
-                    translationTargetLanguage: anyTranslation ? "en" : nil
+                    title: Self.shortTimestamp(),
+                    sourceName: captureScopeDescription,
+                    languageIdentifier: remoteLocale,
+                    translationTargetLanguage: (remoteWillTranslate || localWillTranslate) ? "en" : nil
                 )
                 meetings.insert(record, at: 0)
                 selectedMeetingID = record.id
@@ -589,52 +525,19 @@ final class MeetingController: ObservableObject {
                 beginSpeakerSession(record.id)
                 meters.demoProgress = nil
 
-                // Ask for permission and prepare speech recognition before opening any input.
-                // While the toolbar shows Starting… there is only Cancel, so nothing may be
-                // captured yet; inputs open below with no suspension point before `.recording`.
-                var micTranscriber: LiveTranscriber?
-                if source.isMicrophoneOnly || includeMic {
-                    let granted = await microphone.requestPermission()
-                    try Task.checkCancellation()
-                    if granted {
-                        micTranscriber = try await startTranscriber(on: micChannel, localeIdentifier: localLocale, farField: true,
-                                                                    errorPrefix: "Microphone transcription error")
-                    } else if source.isMicrophoneOnly {
-                        throw NSError(
-                            domain: "MicrophoneCapture",
-                            code: -3,
-                            userInfo: [NSLocalizedDescriptionKey: "Microphone permission is required for Room / External Speakers mode. Grant access in System Settings → Privacy & Security → Microphone."]
-                        )
-                    } else {
-                        errorBanner = "Microphone access wasn't granted, so only \(source.name) is being transcribed."
-                    }
-                }
-
-                // Remote call audio, unless the user chose Microphone-Only (Room / External Speakers)
-                var callTranscriber: LiveTranscriber?
-                if !source.isMicrophoneOnly {
-                    callTranscriber = try await startTranscriber(on: callChannel, localeIdentifier: remoteLocale,
-                                                                 errorPrefix: "Remote transcription error")
-                }
-
+                // Prepare both recognizers before opening either device. Inputs
+                // open together with no suspension point before Stop is available.
+                echoDetector = AcousticEchoDetector()
+                let mic = try await startTranscriber(on: micChannel, localeIdentifier: localLocale, farField: true,
+                                                     errorPrefix: "Microphone transcription error")
                 try Task.checkCancellation()
-                if let callTranscriber {
-                    try startCallCapture(source: source, transcriber: callTranscriber)
-                }
-                if let micTranscriber {
-                    do {
-                        try startMicrophoneCapture(transcriber: micTranscriber)
-                    } catch {
-                        if source.isMicrophoneOnly { throw error }
-                        // Finish the unused transcriber in the background: awaiting it here
-                        // would leave the call tap running before Stop is available.
-                        micChannel.transcriber = nil
-                        Task { await micTranscriber.stopAndFinalize() }
-                        errorBanner = "Microphone couldn't start (\(error.localizedDescription)); transcribing \(source.name) only."
-                    }
-                }
+                let system = try await startTranscriber(on: callChannel, localeIdentifier: remoteLocale,
+                                                        errorPrefix: "System audio transcription error")
+                try Task.checkCancellation()
+                try startLiveInputs(system: system, mic: mic)
+                nextMeetingVocabulary = ""
                 meters.start(wallClock: true)
-                phase = .recording(.liveCall(sourceName: source.name))
+                phase = .recording(.liveCall)
             } catch {
                 await cleanupCaptureHardware()
                 if let failedID = activeMeetingID,
@@ -645,37 +548,40 @@ final class MeetingController: ObservableObject {
                     selectedMeetingID = meetings.first?.id
                 }
                 activeMeetingID = nil
-                activeSource = nil
-                isAutomaticZoomRecording = false
                 phase = .idle
                 if !Task.isCancelled { errorBanner = error.localizedDescription }
             }
         }
     }
 
-    private func startCallCapture(source: AudioCaptureSource, transcriber: LiveTranscriber) throws {
-        let channel = callChannel
-        try systemTap.start(source: source, onAudio: channel.sink(for: transcriber)) { [weak self] event in
-            Task { @MainActor [weak self] in self?.captureChanged(event, on: channel) }
+    /// The two inputs are one recording. A partial start also releases the first device.
+    private func startLiveInputs(system: LiveTranscriber, mic: LiveTranscriber) throws {
+        let call = callChannel, local = micChannel
+        let gate = LiveInputGate()
+        do {
+            try systemTap.start(onAudio: gate.whenActive(call.sink(for: system, echo: echoDetector))) { [weak self] event in
+                Task { @MainActor [weak self] in self?.captureChanged(event, on: call, gate: gate) }
+            }
+            try microphone.start(onAudio: gate.whenActive(local.sink(for: mic, echo: echoDetector))) { [weak self] event in
+                Task { @MainActor [weak self] in self?.captureChanged(event, on: local, gate: gate) }
+            }
+            call.isCapturing = true
+            local.isCapturing = true
+            activeGate = gate
+            gate.activate()
+        } catch {
+            stopLiveInputs()
+            throw error
         }
-        channel.isCapturing = true
-    }
-
-    private func startMicrophoneCapture(transcriber: LiveTranscriber) throws {
-        let channel = micChannel
-        try microphone.start(onAudio: channel.sink(for: transcriber)) { [weak self] event in
-            Task { @MainActor [weak self] in self?.captureChanged(event, on: channel) }
-        }
-        channel.isCapturing = true
     }
 
     /// Says when an input stops delivering audio mid-recording, and clears it when audio returns.
-    private func captureChanged(_ event: CaptureEvent, on channel: AudioChannel) {
-        guard channel.isCapturing else { return }
+    private func captureChanged(_ event: CaptureEvent, on channel: AudioChannel, gate: LiveInputGate) {
+        guard activeGate === gate, channel.isCapturing else { return }
         switch event {
         case .interrupted:
             let message = channel.kind == .call
-                ? "Call audio stopped arriving. Meeting Pony is reconnecting to it, and the recording continues."
+                ? "System audio stopped arriving. Meeting Pony is reconnecting to it, and the recording continues."
                 : "Your microphone stopped sending audio. The recording continues, and your microphone is picked up again as soon as it’s available."
             channel.interruptionMessage = message
             errorBanner = message
@@ -772,6 +678,7 @@ final class MeetingController: ObservableObject {
                 let transcriber = try await startTranscriber(on: callChannel, localeIdentifier: sessionLocale,
                                                              liveDictation: realTime, errorPrefix: "Transcription error")
 
+                if mode != .liveDemo { nextMeetingVocabulary = "" }
                 meters.start(wallClock: false)
                 callChannel.isCapturing = true
                 micChannel.isCapturing = false
@@ -843,21 +750,14 @@ final class MeetingController: ObservableObject {
         guard case let .paused(mode) = phase else { return }
         switch mode {
         case .liveCall:
-            guard let source = activeSource else { return }
-            // Keep the analyzers and speaker clusters. Their timelines only
-            // advance when buffers arrive, so the paused interval is omitted.
+            guard let system = callChannel.transcriber, let mic = micChannel.transcriber else { return }
+            // Keep the analyzers and speaker clusters. Paused time is omitted.
             do {
-                if let transcriber = callChannel.transcriber {
-                    transcriber.resume()
-                    try startCallCapture(source: source, transcriber: transcriber)
-                }
-                if let transcriber = micChannel.transcriber {
-                    transcriber.resume()
-                    try startMicrophoneCapture(transcriber: transcriber)
-                }
+                system.resume()
+                mic.resume()
+                try startLiveInputs(system: system, mic: mic)
                 errorBanner = nil
             } catch {
-                stopLiveInputs()
                 errorBanner = "Couldn’t resume. Recording is still paused. \(error.localizedDescription)"
                 return
             }
@@ -870,6 +770,7 @@ final class MeetingController: ObservableObject {
     }
 
     private func stopLiveInputs() {
+        activeGate = nil
         callChannel.isCapturing = false
         micChannel.isCapturing = false
         systemTap.stop()
@@ -884,6 +785,7 @@ final class MeetingController: ObservableObject {
             cancelVolatileTranslations()
             await cleanupCaptureHardware()
             await drainPendingTranslations()
+            if let id = activeMeetingID { await drainNotes(for: id) }
             liveCaptions.items = []
             let unsaved = recognition.endCapture()
             if !unsaved.isEmpty {
@@ -903,11 +805,71 @@ final class MeetingController: ObservableObject {
             }
 
             activeMeetingID = nil
-            activeSource = nil
-            isAutomaticZoomRecording = false
+            noteCheckpoint = nil
             meters.demoProgress = nil
             phase = .idle
         }
+    }
+
+    // MARK: - Live notes
+
+    /// Batch bursts of final results without restarting the clock on every sentence.
+    /// Edits and out-of-order insertions invalidate any snapshot that saw the old text.
+    private var noteTasks: [UUID: Task<Void, Never>] = [:]
+    // One previous prefix for the current recording. A late translation or a
+    // delayed mic result generally needs to replay only the last few sentences.
+    private var noteCheckpoint: (id: UUID, prefix: MeetingNotes)?
+
+    private func reviseNotes(for id: UUID, from index: Int) {
+        guard let m = meetings.firstIndex(where: { $0.id == id }) else { return }
+        noteTasks.removeValue(forKey: id)?.cancel()
+        if (meetings[m].liveNotes?.processed ?? 0) > index {
+            if let checkpoint = noteCheckpoint, checkpoint.id == id, checkpoint.prefix.processed <= index {
+                meetings[m].liveNotes = checkpoint.prefix
+            } else {
+                meetings[m].liveNotes = nil
+                if noteCheckpoint?.id == id { noteCheckpoint = nil }
+            }
+        }
+        refreshNotes(for: id)
+    }
+
+    func refreshNotes(for id: UUID, rebuild: Bool = false) {
+        guard let index = meetings.firstIndex(where: { $0.id == id }) else { return }
+        if rebuild {
+            noteTasks.removeValue(forKey: id)?.cancel()
+            meetings[index].liveNotes = nil
+            if noteCheckpoint?.id == id { noteCheckpoint = nil }
+        }
+        guard noteTasks[id] == nil, !meetings[index].segments.isEmpty,
+              meetings[index].liveNotes?.processed != meetings[index].segments.count else { return }
+        noteTasks[id] = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let snapshot = self?.meetings.first(where: { $0.id == id }) else { return }
+            let start = PerfLog.now
+            let worker = Task.detached(priority: .utility) {
+                MeetingNotes.updating(snapshot.liveNotes, from: snapshot, english: snapshot.notesUseEnglish)
+            }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self, let m = self.meetings.firstIndex(where: { $0.id == id }) else { return }
+            self.noteTasks[id] = nil
+            if id == self.activeMeetingID, let prefix = snapshot.liveNotes, prefix.english == result.english {
+                self.noteCheckpoint = (id, prefix)
+            }
+            self.meetings[m].liveNotes = result
+            self.store.save(self.meetings[m])
+            PerfLog.shared.log(String(format: "NOTES through=%.1fs segments=%d compute=%.0fms",
+                                      result.through, result.processed, (PerfLog.now - start) * 1000))
+            // More finals may have arrived during analysis.
+            self.refreshNotes(for: id)
+        }
+    }
+
+    func drainNotes(for id: UUID) async {
+        refreshNotes(for: id)
+        while let task = noteTasks[id] { await task.value }
     }
 
     // MARK: - Summary
@@ -916,25 +878,21 @@ final class MeetingController: ObservableObject {
         guard !summaryJob.isRunning,
               let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
 
+        let started = Date()
         summaryJob.begin(meetingID: meetingID)
         let job = summaryJob
-        let summarizer = self.summarizer
-
         Task {
             do {
-                let text = try await summarizer.summarize(
-                    meeting: meeting,
-                    systemPrompt: systemPrompt,
-                    preferEnglishTranslation: englishOnlyTranscript
-                ) { partial in
+                let report = try await summarizer.digest(meeting: meeting, systemPrompt: systemPrompt,
+                                                         preferEnglishTranslation: englishOnlyTranscript) { partial in
                     await MainActor.run { job.text = partial }
                 }
                 if let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
-                    meetings[idx].summary = MeetingSummary(
-                        text: text,
-                        templateName: templateName,
-                        systemPrompt: systemPrompt
-                    )
+                    var summary = MeetingSummary(text: report.text, templateName: templateName,
+                                                 systemPrompt: systemPrompt, generatedAt: started)
+                    summary.citations = report.citations
+                    summary.through = meeting.segments.map(\.endTime).max()
+                    meetings[idx].summary = summary
                     store.save(meetings[idx])
                 }
                 job.finish(error: nil)
@@ -946,47 +904,49 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Live & Recorded Q&A
 
+    private var questionTask: Task<Void, Never>?
+    private var questionTimeout: Task<Void, Never>?
+
+    func cancelQuestion(message: String? = nil) {
+        questionTask?.cancel()
+        questionTask = nil
+        questionTimeout?.cancel()
+        questionTimeout = nil
+        qaJob.finish(error: message)
+    }
+
     func askQuestion(meetingID: UUID, question: String) {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !qaJob.isRunning,
-              let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard !trimmed.isEmpty, !qaJob.isRunning,
+              let meeting = meetings.first(where: { $0.id == meetingID }), !meeting.segments.isEmpty else { return }
 
-        let isLive = (activeMeetingID == meetingID)
-        let currentCaptions = isLive ? liveCaptions.items : []
-        let transcriptTime: TimeInterval? = isLive ? meters.elapsedSeconds : nil
-        let recentQA = Array(meeting.qaHistory.suffix(2))
-
+        let started = Date()
+        let transcriptTime = activeMeetingID == meetingID ? meeting.segments.map(\.endTime).max() : nil
         qaJob.begin(meetingID: meetingID, question: trimmed)
-        let job = qaJob
-        let summarizer = self.summarizer
-
-        Task {
+        questionTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            self?.cancelQuestion(message: "This question took too long. Try a shorter question or use Live Notes.")
+        }
+        questionTask = Task {
             do {
-                let answer = try await summarizer.answerQuestion(
-                    meeting: meeting,
-                    liveCaptions: currentCaptions,
-                    isLive: isLive,
-                    question: trimmed,
-                    recentQA: recentQA,
-                    preferEnglishTranslation: englishOnlyTranscript
-                ) { partial in
-                    await MainActor.run { job.answerText = partial }
-                }
+                let report = try await summarizer.answer(meeting: meeting, question: trimmed,
+                                                         preferEnglishTranslation: englishOnlyTranscript)
+                guard !Task.isCancelled else { return }
                 if let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
-                    meetings[idx].qaHistory.append(
-                        MeetingQAEntry(
-                            question: trimmed,
-                            answer: answer,
-                            transcriptTime: transcriptTime
-                        )
-                    )
+                    var entry = MeetingQAEntry(question: trimmed, answer: report.text, askedAt: started,
+                                               transcriptTime: transcriptTime)
+                    entry.citations = report.citations
+                    meetings[idx].qaHistory.append(entry)
                     store.save(meetings[idx])
                 }
-                job.finish(error: nil)
+                qaJob.finish(error: nil)
             } catch {
-                job.finish(error: error.localizedDescription)
+                guard !Task.isCancelled else { return }
+                qaJob.finish(error: error.localizedDescription)
             }
+            questionTimeout?.cancel()
+            questionTimeout = nil
+            questionTask = nil
         }
     }
 
@@ -1001,32 +961,14 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Transcription Event Handling
 
-    /// Results from either input's recognizer. The microphone's are first checked for echo of the
-    /// call, and in "Mic = Only You" mode they all belong to you.
+    /// Both inputs keep independent speaker recognition after microphone echo filtering.
     private func handleTranscriptionEvent(_ event: LiveTranscriptionEvent, on channel: AudioChannel) {
-        guard event.isFinal || !phase.isPaused else { return }
+        guard event.isFinal || phase.isRecording else { return }
         let isMic = channel.kind == .microphone
         PerfLog.shared.log(String(format: "UI_APPLY %@ %@ hop=%.0fms words=%d", isMic ? "mic" : "remote", event.isFinal ? "FINAL" : "live",
                                   (PerfLog.now - event.emittedAt) * 1000, event.text.split(separator: " ").count))
         guard let meetingID = activeMeetingID,
               let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-
-        if isMic {
-            // Reject the mic hearing the call / video through the Mac's speakers: if system audio was
-            // carrying voice during most of this mic speech, it's echo, not another person.
-            let echoReason = isMicEcho(event) ? "overlaps-call-audio"
-                : (event.isFinal && isEchoOfRecentRemoteSegment(text: event.text, in: meetings[idx]) ? "repeats-call-text" : nil)
-            if let echoReason {
-                clearLiveCaption(on: channel, through: event.utterance)
-                // Counts only: dropped words never reach the transcript, so they must not reach a log file.
-                PerfLog.shared.log("MIC_ECHO_DROPPED \(event.isFinal ? "FINAL" : "live") words=\(event.text.split(separator: " ").count) reason=\(echoReason)")
-                return
-            }
-            if activeSource?.isMicrophoneOnly != true && micSpeakerMode == .onlyYou {
-                recordAsYou(event, on: channel, meetingID: meetingID, inMeetingAt: idx)
-                return
-            }
-        }
 
         if event.isFinal {
             attributeSpeakers(of: event, on: channel, meetingID: meetingID)
@@ -1038,10 +980,13 @@ final class MeetingController: ObservableObject {
     /// Splits a finished sentence between speakers on the channel's queue, then records the pieces.
     private func attributeSpeakers(of event: LiveTranscriptionEvent, on channel: AudioChannel, meetingID: UUID) {
         let diarizer = channel.diarizer
+        let pending = channel.pendingResults
+        pending.enter()
         channel.attributionQueue.async { [weak self] in
             let pieces = diarizer.assignSpeakers(for: event)
             let samples = diarizer.profileSamples(for: pieces)
             Task { @MainActor [weak self] in
+                defer { pending.leave() }
                 guard let self,
                       self.activeMeetingID == meetingID,
                       let curIdx = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
@@ -1050,63 +995,13 @@ final class MeetingController: ObservableObject {
                         ? self.resolveMicSpeakerLabel(piece.speaker, meeting: self.meetings[curIdx])
                         : piece.speaker
                     self.upsertSpeaker(speaker, inMeetingAt: curIdx)
-                    if let res = self.appendOrMergeSegment(
-                        speakerId: speaker.id,
-                        text: piece.text,
-                        startTime: piece.startTime,
-                        endTime: piece.endTime,
-                        source: channel.segmentSource,
-                        confidence: event.confidence,
-                        inMeetingAt: curIdx
-                    ), channel.translatesToEnglish {
-                        self.enqueueSegmentTranslation(
-                            meetingID: meetingID,
-                            segmentID: res.segmentID,
-                            pieceText: piece.text,
-                            appendToExisting: res.appended,
-                            localeIdentifier: channel.localeIdentifier
-                        )
-                    }
+                    self.commit(event, piece: piece, channel: channel, inMeetingAt: curIdx)
                 }
                 self.recognize(samples, inMeetingAt: curIdx)
                 self.clearLiveCaption(on: channel, through: event.utterance)
                 self.store.save(self.meetings[curIdx])
             }
         }
-    }
-
-    /// "Mic = Only You": every microphone line is yours, without asking the speaker model.
-    private func recordAsYou(_ event: LiveTranscriptionEvent, on channel: AudioChannel, meetingID: UUID, inMeetingAt idx: Int) {
-        let you = channel.fixedSpeaker ?? SpeakerProfile(label: "You", colorHex: SpeakerProfile.localUserColorHex, isLocalUser: true)
-        channel.fixedSpeaker = you
-        upsertSpeaker(you, inMeetingAt: idx)
-        guard event.isFinal else {
-            showLiveCaption(event, on: channel, inMeetingAt: idx, fixedSpeaker: you)
-            return
-        }
-        if let res = appendOrMergeSegment(
-            speakerId: you.id,
-            text: event.text,
-            startTime: event.startTime,
-            endTime: event.endTime,
-            source: channel.segmentSource,
-            confidence: event.confidence,
-            inMeetingAt: idx
-        ), channel.translatesToEnglish {
-            enqueueSegmentTranslation(
-                meetingID: meetingID,
-                segmentID: res.segmentID,
-                pieceText: event.text,
-                appendToExisting: res.appended,
-                localeIdentifier: channel.localeIdentifier
-            )
-        }
-        if let spIdx = meetings[idx].speakers.firstIndex(where: { $0.id == you.id }) {
-            meetings[idx].speakers[spIdx].segmentCount += 1
-            meetings[idx].speakers[spIdx].totalSpeakingSeconds += max(0.3, event.endTime - event.startTime)
-        }
-        clearLiveCaption(on: channel, through: event.utterance)
-        store.save(meetings[idx])
     }
 
     private func clearLiveCaption(on channel: AudioChannel, through utterance: Int) {
@@ -1117,7 +1012,7 @@ final class MeetingController: ObservableObject {
     /// provisional row until its own audio identifies a speaker, so a new person's first
     /// words never land in the previous speaker's line, even on the same channel.
     private func showLiveCaption(_ event: LiveTranscriptionEvent, on channel: AudioChannel,
-                                 inMeetingAt idx: Int, fixedSpeaker: SpeakerProfile? = nil) {
+                                 inMeetingAt idx: Int) {
         let mic = channel.kind == .microphone
         let id = channel.captionID
         let translate = channel.translatesToEnglish
@@ -1128,11 +1023,11 @@ final class MeetingController: ObservableObject {
         // Keep the speaker while the recognizers trade off within one sentence.
         let previous = current?.utterance == event.utterance ? current : nil
         var caption = previous ?? VolatileCaption(
-            id: id, speakerId: fixedSpeaker?.id ?? UUID(),
-            speakerLabel: fixedSpeaker?.label ?? (mic ? "Microphone" : "Speaker"),
-            colorHex: fixedSpeaker?.colorHex ?? VolatileCaption.provisionalColorHex,
+            id: id, speakerId: UUID(),
+            speakerLabel: mic ? "Microphone" : "Speaker",
+            colorHex: VolatileCaption.provisionalColorHex,
             text: event.text, startTime: event.startTime, source: channel.segmentSource, translatesToEnglish: translate,
-            utterance: event.utterance, isProvisional: fixedSpeaker == nil
+            utterance: event.utterance, isProvisional: true
         )
         caption.text = event.text
         caption.startTime = min(caption.startTime, event.startTime)
@@ -1142,7 +1037,6 @@ final class MeetingController: ObservableObject {
             scheduleVolatileTranslation(captionID: id, text: event.text, localeIdentifier: channel.localeIdentifier,
                                         hasExistingTranslation: caption.translatedText != nil)
         }
-        guard fixedSpeaker == nil else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         let model = channel.diarizer
@@ -1178,24 +1072,12 @@ final class MeetingController: ObservableObject {
         _ = await (activityModel, embedder)
     }
 
-    /// Whether call audio was carrying voice while the mic heard this speech. Both inputs stamp
-    /// their audio with its capture time, so this compares the same moments. It doesn't matter if the
-    /// call tap is open right now: Pause and Stop close it first, then flush the mic's last sentence.
-    private func isMicEcho(_ event: LiveTranscriptionEvent) -> Bool {
-        guard activeSource?.isMicrophoneOnly == false, let mic = micChannel.transcriber,
-              let callVoice = callChannel.voiceActivity,
-              let end = mic.uptime(forAudioTime: event.endTime),
-              let start = mic.uptime(forAudioTime: event.isFinal ? event.startTime : max(event.startTime, event.endTime - 1.5))
-        else { return false }
-        // Small margin: the tap hears call audio before the speakers play it and the mic picks it up.
-        return callVoice.activeFraction(from: start - 0.15, to: end) >= 0.4
-    }
-
     /// Use distinct mic labels from the first word of a call, even if the mic speaks first.
     private func resolveMicSpeakerLabel(
         _ speaker: SpeakerProfile,
         meeting: MeetingRecord
     ) -> SpeakerProfile {
+        if speaker.isUnidentified == true { return speaker }
         if let existing = meeting.speaker(for: speaker.id) {
             var copy = speaker
             copy.label = existing.label
@@ -1203,45 +1085,18 @@ final class MeetingController: ObservableObject {
             copy.isLocalUser = existing.isLocalUser
             return copy
         }
-        guard activeSource?.isMicrophoneOnly == false else { return speaker }
         var copy = speaker
         let existingLabels = Set(meeting.speakers.map(\.label))
-        if !meeting.speakers.contains(where: \.isLocalUser) && !existingLabels.contains("You (Mic)") {
-            copy.label = "You (Mic)"
+        if !existingLabels.contains("Room Speaker 1") {
+            copy.label = "Room Speaker 1"
             copy.colorHex = SpeakerProfile.localUserColorHex
-            copy.isLocalUser = true
+            copy.isLocalUser = false
         } else {
             var n = 2
             while existingLabels.contains("Room Speaker \(n)") { n += 1 }
             copy.label = "Room Speaker \(n)"
         }
         return copy
-    }
-
-    /// Returns true if a mic-captured sentence closely duplicates a remote System Audio segment just received.
-    private func isEchoOfRecentRemoteSegment(text: String, in meeting: MeetingRecord) -> Bool {
-        let now = Date()
-        let micWords = Set(
-            text.lowercased()
-                .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                .filter { $0.count > 2 }
-        )
-        guard micWords.count >= 3 else { return false }
-
-        for seg in meeting.segments.suffix(6).reversed() where seg.source == .remoteCall {
-            guard abs(now.timeIntervalSince(seg.timestamp)) <= 5.0 else { continue }
-            let remoteWords = Set(
-                seg.text.lowercased()
-                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                    .filter { $0.count > 2 }
-            )
-            guard !remoteWords.isEmpty else { continue }
-            let overlap = Double(micWords.intersection(remoteWords).count) / Double(min(micWords.count, remoteWords.count))
-            if overlap >= 0.65 {
-                return true
-            }
-        }
-        return false
     }
 
     private func upsertSpeaker(_ speaker: SpeakerProfile, inMeetingAt idx: Int) {
@@ -1259,45 +1114,67 @@ final class MeetingController: ObservableObject {
         }
     }
 
-    @discardableResult
-    private func appendOrMergeSegment(
-        speakerId: UUID,
-        text: String,
-        startTime: TimeInterval,
-        endTime: TimeInterval,
-        source: AudioChannelSource,
-        confidence: Double?,
-        inMeetingAt idx: Int
-    ) -> (segmentID: UUID, appended: Bool)? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let result: (UUID, Bool)
-        // One bubble per speaker turn: keep appending while the same person (on the same channel) talks
-        if var last = meetings[idx].segments.last,
-           last.speakerId == speakerId,
-           last.source == source {
-            let joiner = last.text.hasSuffix(" ") ? "" : " "
-            last.text += joiner + trimmed
-            last.endTime = max(last.endTime, endTime)
-            meetings[idx].segments[meetings[idx].segments.count - 1] = last
-            result = (last.id, true)
-        } else {
-            let seg = TranscriptSegment(
-                speakerId: speakerId,
-                text: trimmed,
-                startTime: startTime,
-                endTime: endTime,
-                timestamp: Date(),
-                source: source,
-                confidence: confidence
-            )
-            meetings[idx].segments.append(seg)
-            result = (seg.id, false)
+    /// Keep the independent channels in audio-time order even when one recognizer
+    /// or speaker model finishes later. Only the presentation groups speaker turns.
+    private func commit(_ event: LiveTranscriptionEvent, piece: AttributedSpeech, channel: AudioChannel,
+                        inMeetingAt idx: Int) {
+        let meetingID = meetings[idx].id
+        for var line in event.sentences(in: piece) {
+            line.source = channel.segmentSource
+            line.text = vocabulary.correcting(line.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.text.isEmpty else { continue }
+            let insertion = meetings[idx].segments.lastIndex { $0.startTime <= line.startTime }.map { $0 + 1 } ?? 0
+            let insertedEarlier = insertion < meetings[idx].segments.count
+            meetings[idx].segments.insert(line, at: insertion)
+            if insertedEarlier {
+                reviseNotes(for: meetingID, from: insertion)
+            } else {
+                refreshNotes(for: meetingID)
+            }
+            meetings[idx].durationSeconds = max(meetings[idx].durationSeconds, line.endTime)
+            if channel.translatesToEnglish {
+                enqueueSegmentTranslation(meetingID: meetingID, segmentID: line.id, pieceText: line.text,
+                                          localeIdentifier: channel.localeIdentifier)
+            }
+            if line.needsReview { enqueueReview(line, channel: channel, meetingID: meetingID) }
         }
+    }
 
-        meetings[idx].durationSeconds = max(meetings[idx].durationSeconds, endTime)
-        return result
+    private func enqueueReview(_ line: TranscriptSegment, channel: AudioChannel, meetingID: UUID) {
+        // Keep a bounded queue on fast imports. Even unreviewed lines retain their uncertainty badge.
+        guard pendingReviews < 8, line.duration >= 0.4 else { return }
+        let samples = channel.diarizer.reviewSamples(from: line.startTime, to: line.endTime)
+        guard !samples.isEmpty else { return }
+        let locale = channel.localeIdentifier, vocab = vocabulary, previous = reviewTail
+        pendingReviews += 1
+        reviewTail = Task { [weak self] in
+            if let previous { await previous.value }
+            defer {
+                self?.pendingReviews -= 1
+                if self?.pendingReviews == 0 { self?.reviewTail = nil }
+            }
+            guard !Task.isCancelled,
+                  let result = try? await RecognitionReview.dictation(samples, localeID: locale, hints: vocab.hints),
+                  let self, let m = self.meetings.firstIndex(where: { $0.id == meetingID }),
+                  let s = self.meetings[m].segments.firstIndex(where: { $0.id == line.id }),
+                  self.meetings[m].segments[s].text == line.text,
+                  self.meetings[m].segments[s].reviewed != true else { return }
+            let alternative = vocab.correcting(result).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !alternative.isEmpty, alternative.localizedCaseInsensitiveCompare(line.text) != .orderedSame else { return }
+            self.meetings[m].segments[s].alternativeText = alternative
+            self.store.save(self.meetings[m])
+        }
+    }
+
+    func acceptTranscript(meetingID: UUID, segmentID: UUID) {
+        guard let m = meetings.firstIndex(where: { $0.id == meetingID }),
+              let s = meetings[m].segments.firstIndex(where: { $0.id == segmentID }) else { return }
+        guard meetings[m].segments[s].needsReview else { return }
+        meetings[m].editedAt = Date()
+        meetings[m].segments[s].reviewed = true
+        meetings[m].segments[s].alternativeText = nil
+        reviseNotes(for: meetingID, from: s)
+        store.save(meetings[m])
     }
 
     // MARK: - Live Translation Pipeline
@@ -1306,7 +1183,6 @@ final class MeetingController: ObservableObject {
         meetingID: UUID,
         segmentID: UUID,
         pieceText: String,
-        appendToExisting: Bool,
         localeIdentifier: String
     ) {
         let trimmed = pieceText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1325,15 +1201,9 @@ final class MeetingController: ObservableObject {
                       let mIdx = self.meetings.firstIndex(where: { $0.id == meetingID }),
                       let sIdx = self.meetings[mIdx].segments.firstIndex(where: { $0.id == segmentID }) else { return }
 
-                if appendToExisting,
-                   let existing = self.meetings[mIdx].segments[sIdx].translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !existing.isEmpty {
-                    let joiner = existing.hasSuffix(" ") ? "" : " "
-                    self.meetings[mIdx].segments[sIdx].translatedText = existing + joiner + translated
-                } else {
-                    self.meetings[mIdx].segments[sIdx].translatedText = translated
-                }
+                self.meetings[mIdx].segments[sIdx].translatedText = translated
                 self.meetings[mIdx].translationTargetLanguage = "en"
+                self.reviseNotes(for: meetingID, from: sIdx)
                 self.store.save(self.meetings[mIdx])
             } catch let err as LiveTranslationError {
                 if !self.hasNotifiedMissingPackThisSession {
@@ -1402,12 +1272,11 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Speaker Profiles
 
-    func isFixedMicSpeaker(_ id: UUID) -> Bool { micChannel.fixedSpeaker?.id == id }
-
     /// While recording, a speaker can be named before enough clear speech has been heard.
     func canRememberLater(meetingID: UUID, speakerID: UUID) -> Bool {
         activeMeetingID == meetingID && recognition.meetingID == meetingID
-            && !isFixedMicSpeaker(speakerID) && NeuralSpeakerEmbedder.shared.isReady
+            && meetings.first(where: { $0.id == meetingID })?.speaker(for: speakerID)?.isUnidentified != true
+            && NeuralSpeakerEmbedder.shared.isReady
     }
 
     private func recognize(_ samples: [UUID: VoiceEmbedding], inMeetingAt index: Int) {
@@ -1432,6 +1301,7 @@ final class MeetingController: ObservableObject {
 
     func saveSpeaker(meetingID: UUID, speakerID: UUID, name: String, remember: Bool) throws {
         guard let speaker = meetings.first(where: { $0.id == meetingID })?.speaker(for: speakerID) else { return }
+        guard speaker.isUnidentified != true else { return }
         if remember {
             guard recognition.meetingID == meetingID else { throw SpeakerRecognition.ProfileError.noSample }
             try recognition.remember(speakerID: speakerID, label: speaker.label, name: name,
@@ -1462,6 +1332,7 @@ final class MeetingController: ObservableObject {
     func linkSpeaker(meetingID: UUID, speakerID: UUID, to profileID: UUID?) {
         guard let m = meetings.firstIndex(where: { $0.id == meetingID }),
               let s = meetings[m].speakers.firstIndex(where: { $0.id == speakerID }) else { return }
+        guard meetings[m].speakers[s].isUnidentified != true else { return }
         if let profileID, recognition.profile(profileID) == nil { return }
         if recognition.meetingID == meetingID { recognition.dismiss(speakerID) }
         meetings[m].speakers[s].profileLink = profileID.map(SpeakerLink.linked) ?? .unlinked
@@ -1519,7 +1390,12 @@ final class MeetingController: ObservableObject {
               let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
               let sIdx = meetings[mIdx].speakers.firstIndex(where: { $0.id == speakerID }) else { return }
 
-        meetings[mIdx].speakers[sIdx].label = cleaned
+        guard meetings[mIdx].speakers[sIdx].isUnidentified != true else { return }
+        if meetings[mIdx].speakers[sIdx].label != cleaned {
+            meetings[mIdx].speakers[sIdx].label = cleaned
+            meetings[mIdx].editedAt = Date()
+            refreshNotes(for: meetingID, rebuild: true)
+        }
         if recognition.meetingID == meetingID, let match = recognition.match(for: speakerID), match.kind != .suggested {
             meetings[mIdx].speakers[sIdx].profileLink = .linked(match.profileID)
             if match.kind == .confirmed { checkLegacyNames(for: match.profileID) }
@@ -1552,6 +1428,7 @@ final class MeetingController: ObservableObject {
             let corrected = correction + existing.dropFirst(original.count)
             meetings[m].segments[s].translatedText = corrected
             meetings[m].editedAt = Date()
+            reviseNotes(for: meetingID, from: s)
             store.save(meetings[m])
 
             undoManager?.registerUndo(withTarget: self) { [weak undoManager] controller in
@@ -1566,13 +1443,20 @@ final class MeetingController: ObservableObject {
         guard let corrected = meetings[m].segments[s].correctedText(replacing: original, with: draft) else { return }
 
         let previous = meetings[m].segments[s].text
+        let wasUncertain = meetings[m].segments[s].needsReview
+        let secondPass = meetings[m].segments[s].alternativeText
         let hadTranslation = meetings[m].segments[s].hasTranslation
         meetings[m].segments[s].text = corrected
+        if meetings[m].segments[s].needsReview {
+            meetings[m].segments[s].reviewed = true
+            meetings[m].segments[s].alternativeText = nil
+        }
         // The translation described the old wording. Drop it until the corrected line is
         // translated, so a failed or late translation can't put the old words back.
         translationRevisions[segmentID, default: 0] += 1
         meetings[m].segments[s].translatedText = nil
         meetings[m].editedAt = Date()
+        reviseNotes(for: meetingID, from: s)
         store.save(meetings[m])
 
         if meetings[m].translationTargetLanguage != nil || hadTranslation,
@@ -1582,7 +1466,6 @@ final class MeetingController: ObservableObject {
                 meetingID: meetingID,
                 segmentID: segmentID,
                 pieceText: corrected,
-                appendToExisting: false,
                 localeIdentifier: localeID
             )
         }
@@ -1591,18 +1474,45 @@ final class MeetingController: ObservableObject {
             controller.correctTranscript(meetingID: meetingID, segmentID: segmentID,
                                          replacing: corrected, with: previous,
                                          editingTranslation: false, undoManager: undoManager)
+            if wasUncertain, let m = controller.meetings.firstIndex(where: { $0.id == meetingID }),
+               let s = controller.meetings[m].segments.firstIndex(where: { $0.id == segmentID }),
+               controller.meetings[m].segments[s].text.hasPrefix(previous) {
+                controller.meetings[m].segments[s].reviewed = nil
+                controller.meetings[m].segments[s].alternativeText = secondPass
+                controller.reviseNotes(for: meetingID, from: s)
+                controller.store.save(controller.meetings[m])
+            }
         }
         undoManager?.setActionName("Edit Transcript")
+    }
+
+    /// Assign only this sentence when there was no usable voice sample. Never
+    /// rename all unrelated unidentified fragments or create a saved voiceprint.
+    func assignUnidentifiedLine(meetingID: UUID, segmentID: UUID, name: String) {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, let m = meetings.firstIndex(where: { $0.id == meetingID }),
+              let segment = meetings[m].segments.first(where: { $0.id == segmentID }),
+              meetings[m].speaker(for: segment.speakerId)?.isUnidentified == true else { return }
+        let matches = meetings[m].speakers.filter { $0.isUnidentified != true && $0.label.localizedCaseInsensitiveCompare(label) == .orderedSame }
+        guard matches.count <= 1 else {
+            errorBanner = "More than one speaker has this name. Choose a speaker from the sentence menu."
+            return
+        }
+        let color = SpeakerProfile.palette[meetings[m].speakers.count % SpeakerProfile.palette.count]
+        let target = matches.first ?? SpeakerProfile(label: label, colorHex: color)
+        if matches.isEmpty { meetings[m].speakers.append(target) }
+        reassignSegment(meetingID: meetingID, segmentID: segmentID, newSpeakerID: target.id)
     }
 
     func reassignSegment(meetingID: UUID, segmentID: UUID, newSpeakerID: UUID) {
         guard let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
               let segIdx = meetings[mIdx].segments.firstIndex(where: { $0.id == segmentID }) else { return }
 
+        guard meetings[mIdx].speaker(for: newSpeakerID) != nil, meetings[mIdx].segments[segIdx].speakerId != newSpeakerID else { return }
         meetings[mIdx].segments[segIdx].speakerId = newSpeakerID
-        meetings[mIdx].coalesceSpeakerTurns()
         recomputeSpeakerStats(inMeetingAt: mIdx)
         meetings[mIdx].editedAt = Date()
+        reviseNotes(for: meetingID, from: segIdx)
         store.save(meetings[mIdx])
     }
 
@@ -1710,13 +1620,15 @@ final class MeetingController: ObservableObject {
                 channel.transcriber = nil
             }
         }
+        // A transcriber can emit its last sentence inside stopAndFinalize.
+        // Wait until that sentence and its speaker have both reached the meeting.
         for channel in channels {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                channel.attributionQueue.async { cont.resume() }
+                channel.pendingResults.notify(queue: channel.attributionQueue) { cont.resume() }
             }
         }
-        await Task.yield()
         for channel in channels { channel.diarizer.discardAudio() }
+        echoDetector = nil
     }
 
     private static func shortTimestamp() -> String {

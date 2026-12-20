@@ -8,7 +8,6 @@ enum CoreAudioTapError: LocalizedError {
     case failedToReadTapFormat(OSStatus)
     case failedToCreateIOProc(OSStatus)
     case failedToStartDevice(OSStatus)
-    case unsupportedSource(String)
 
     var errorDescription: String? {
         switch self {
@@ -22,23 +21,19 @@ enum CoreAudioTapError: LocalizedError {
             return "Could not register audio IO callback (OSStatus \(status))."
         case .failedToStartDevice(let status):
             return "Could not start audio tap device (OSStatus \(status))."
-        case .unsupportedSource(let name):
-            return "\(name) can't be captured as call audio."
         }
     }
 }
 
 protocol SystemAudioTapping: AnyObject {
-    /// Starts capturing `source`. Audio and events arrive on a background queue.
-    func start(source: AudioCaptureSource,
-               onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+    /// Starts capturing all system output. Audio and events arrive on a background queue.
+    func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
                onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws
     /// Stops capturing. Audio already captured is delivered before this returns.
     func stop()
 }
 
-/// Captures system audio or one app's call audio with a Core Audio process tap (no Screen
-/// Recording permission or virtual audio driver).
+/// Captures the system mix except Meeting Pony itself with a private Core Audio tap.
 ///
 /// The tap feeds a private aggregate device whose IOProc only copies samples into a ring; a drain
 /// queue converts and delivers them. If no audio arrives for a while (the tap's device went away,
@@ -46,19 +41,15 @@ protocol SystemAudioTapping: AnyObject {
 final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
     private let ring = CaptureRing()
     private let drain: CaptureDrain
-    /// Setup, teardown, process refresh and recovery all happen here, one at a time.
+    /// Setup, teardown and recovery all happen here, one at a time.
     private let control = DispatchQueue(label: "com.meetingpony.calltap", qos: .userInitiated)
 
     // Confined to `control`:
-    private var source: AudioCaptureSource?
-    private var appBundlePaths: [String] = []
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var input: HALInputProc?
-    private var attachedProcesses: Set<AudioObjectID> = []
     private var session = 0
     private var onEvent: (@Sendable (CaptureEvent) -> Void)?
-    private var processRefresh: DispatchSourceTimer?
     private var recovery: DispatchSourceTimer?
     private var serviceRestart: PropertyListener?
 
@@ -68,21 +59,14 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
 
     deinit { stop() }
 
-    func start(source: AudioCaptureSource,
-               onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+    func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
                onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
         stop()
-        guard source.isAllSystemAudio || source.bundleIdentifier != nil else {
-            throw CoreAudioTapError.unsupportedSource(source.name)
-        }
         drain.start(onAudio: onAudio, onStall: { [weak self] stalled in self?.stallChanged(stalled) })
         do {
             try control.sync {
-                self.source = source
                 self.onEvent = onEvent
-                appBundlePaths = source.isAllSystemAudio ? [] : AudioSourceDiscovery.appBundlePaths(for: source)
                 try createTap()
-                if !source.isAllSystemAudio { followProcesses() }
                 serviceRestart = PropertyListener(object: AudioDevices.system, selector: kAudioHardwarePropertyServiceRestarted,
                                                   queue: control) { [weak self] in self?.recover() }
             }
@@ -94,14 +78,11 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
 
     func stop() {
         control.sync {
-            processRefresh?.cancel()
-            processRefresh = nil
             recovery?.cancel()
             recovery = nil
             serviceRestart?.cancel()
             serviceRestart = nil
             teardownTap()
-            source = nil
             onEvent = nil
         }
         drain.stop()
@@ -110,18 +91,8 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
     // MARK: - Tap and device (control queue)
 
     private func createTap() throws {
-        guard let source else { return }
-        let description: CATapDescription
-        if source.isAllSystemAudio {
-            let me = AudioSourceDiscovery.processObjectID(forPID: ProcessInfo.processInfo.processIdentifier)
-            description = CATapDescription(monoGlobalTapButExcludeProcesses: me.map { [$0] } ?? [])
-        } else {
-            let processes = AudioSourceDiscovery.processObjects(for: source, appBundlePaths: appBundlePaths)
-            description = CATapDescription(monoMixdownOfProcesses: processes)
-            description.bundleIDs = source.tapBundleIDs
-            description.isProcessRestoreEnabled = true
-            attachedProcesses = Set(processes)
-        }
+        let me = Self.processObjectID(forPID: ProcessInfo.processInfo.processIdentifier)
+        let description = CATapDescription(monoGlobalTapButExcludeProcesses: me.map { [$0] } ?? [])
         description.name = "Meeting Pony Audio Tap"
         description.muteBehavior = .unmuted
         description.isPrivate = true
@@ -177,39 +148,12 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
         }
     }
 
-    /// A process only gets an audio object once it first plays sound, so a helper that joins
-    /// the call after recording starts (or a call that moves to a new Zoom helper) isn't in the
-    /// tap yet. Process restoration only covers restarts. Update the tap without interrupting IO.
-    private func followProcesses() {
-        let timer = DispatchSource.makeTimerSource(queue: control)
-        timer.schedule(deadline: .now() + 1, repeating: 1)
-        timer.setEventHandler { [weak self] in self?.refreshProcesses() }
-        timer.resume()
-        processRefresh = timer
-    }
-
-    private func refreshProcesses() {
-        guard let source, tapID != kAudioObjectUnknown else { return }
-        let current = Set(AudioSourceDiscovery.processObjects(for: source, appBundlePaths: appBundlePaths))
-        guard current != attachedProcesses else { return }
-        do {
-            let tap = AudioHardwareTap(id: tapID)
-            let description = try tap.description
-            description.processes = Array(current)
-            try tap.setDescription(description)
-            attachedProcesses = current
-        } catch {
-            // Retry on the next pass if the process changed during the update.
-            PerfLog.shared.log("TAP_PROCESS_REFRESH_FAILED")
-        }
-    }
-
     // MARK: - Recovery
 
     /// Called on the drain's queue when audio stops or starts arriving again.
     private func stallChanged(_ stalled: Bool) {
         control.async { [weak self] in
-            guard let self, self.source != nil else { return }
+            guard let self, self.onEvent != nil else { return }
             self.onEvent?(stalled ? .interrupted : .resumed)
             if stalled {
                 self.retryUntilAudioReturns()
@@ -231,7 +175,7 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
 
     /// Recreates the tap and its device: after coreaudiod restarts the old ones are gone.
     private func recover() {
-        guard source != nil else { return }
+        guard onEvent != nil else { return }
         PerfLog.shared.log("TAP_RECREATE")
         teardownTap()
         do {
@@ -246,8 +190,7 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
     ///
     /// The aggregate runs as soon as recording starts and reads silence until the tapped apps
     /// play. With tap auto-start it would instead wait for their first audio, and while it
-    /// waits Core Audio holds up those apps' own device starts: Zoom, which opens its
-    /// microphone before it plays anything, stayed on "Connecting…" until recording stopped.
+    /// waits Core Audio can hold up a call app trying to open its microphone.
     static func aggregateDescription(tapUID: String) -> [String: Any] {
         [
             kAudioAggregateDeviceNameKey as String: "Meeting Pony Tap Device",
@@ -259,5 +202,26 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
                 [kAudioSubTapUIDKey as String: tapUID]
             ]
         ]
+    }
+
+    private static func processObjectID(forPID targetPID: pid_t) -> AudioObjectID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pid = targetPID
+        var objectID: AudioObjectID = kAudioObjectUnknown
+        var outSize = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            UInt32(MemoryLayout<pid_t>.size),
+            &pid,
+            &outSize,
+            &objectID
+        )
+        guard status == noErr, objectID != kAudioObjectUnknown else { return nil }
+        return objectID
     }
 }

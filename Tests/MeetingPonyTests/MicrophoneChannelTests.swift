@@ -15,10 +15,6 @@ struct MicrophoneChannelTests {
         var onEvent: (@Sendable (CaptureEvent) -> Void)?
 
         func requestPermission() async -> Bool { true }
-        func start(source: AudioCaptureSource, onAudio: @escaping @Sendable (CapturedAudio) -> Void,
-                   onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
-            try start(onAudio: onAudio, onEvent: onEvent)
-        }
         func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void, onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
             self.onAudio = onAudio
             self.onEvent = onEvent
@@ -74,8 +70,7 @@ struct MicrophoneChannelTests {
     }
 
     private func makeController(call: StandInCapture, mic: StandInCapture, directory: URL) -> MeetingController {
-        MeetingController(store: MeetingStore(directoryURL: directory), systemTap: call, microphone: mic,
-                          zoomChanges: { AsyncStream { $0.finish() } }, sourceDiscovery: { [.allSystemAudio, .microphoneOnly] })
+        MeetingController(store: MeetingStore(directoryURL: directory), systemTap: call, microphone: mic)
     }
 
     /// The microphone hears the call through the speakers. None of that becomes your lines,
@@ -125,6 +120,36 @@ struct MicrophoneChannelTests {
         #expect(!(controller.selectedMeeting?.segments.contains { $0.source == .remoteCall } ?? true))
     }
 
+    /// Two independent speakers, simultaneous: the first and second demo turns on separate inputs.
+    @Test(.enabled(if: modelsEnabled))
+    func microphoneCommitmentDuringRemoteSpeechSurvives() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let call = StandInCapture(), mic = StandInCapture()
+        let controller = makeController(call: call, mic: mic, directory: dir)
+        controller.startLiveConferenceCall()
+        try await waitUntil { controller.phase.isRecording }
+        let remote = try #require(call.onAudio), local = try #require(mic.onAudio)
+        let buffers = try demo(seconds: 24)
+        let start = ProcessInfo.processInfo.systemUptime
+        for i in 0..<130 {
+            let t = start + Double(i) * 0.1
+            let a = scaled(buffers[i], by: i < 101 ? 1 : 0)
+            let b = scaled(buffers[i + 102], by: i < 111 ? 0.7 : 0)
+            remote(CapturedAudio(buffer: a.buffer, level: a.level, hostTime: t))
+            local(CapturedAudio(buffer: b.buffer, level: b.level, hostTime: t))
+        }
+        try await waitUntil { controller.selectedMeeting?.segments.contains { $0.source == .remoteCall } == true }
+        controller.stopRecording()
+        try await waitUntil { controller.phase == .idle }
+        let meeting = try #require(controller.selectedMeeting)
+        let turns = meeting.segments
+        #expect(meeting.liveNotes?.processed == turns.count)
+        #expect(meeting.liveNotes?.active(.action).contains { $0.latest.deadline?.contains("Wednesday") == true } == true)
+        #expect(turns.contains { $0.source == .localMicrophone && $0.text.contains("Wednesday") })
+        #expect(turns.contains { $0.source == .remoteCall && $0.text.contains("Friday") })
+    }
+
     /// A capture that stops delivering says so in the banner, and the banner goes when audio returns.
     @Test(.enabled(if: modelsEnabled))
     func interruptedInputsAreReportedAndCleared() async throws {
@@ -140,11 +165,11 @@ struct MicrophoneChannelTests {
         micEvent(.interrupted)
         try await waitUntil { controller.errorBanner?.contains("microphone stopped") == true }
         callEvent(.interrupted)
-        try await waitUntil { controller.errorBanner?.contains("Call audio stopped") == true }
+        try await waitUntil { controller.errorBanner?.contains("System audio stopped") == true }
         // The microphone recovering doesn't hide the call's problem.
         micEvent(.resumed)
         try await Task.sleep(for: .milliseconds(200))
-        #expect(controller.errorBanner?.contains("Call audio stopped") == true)
+        #expect(controller.errorBanner?.contains("System audio stopped") == true)
         callEvent(.resumed)
         try await waitUntil { controller.errorBanner == nil }
 
@@ -153,6 +178,10 @@ struct MicrophoneChannelTests {
         callEvent(.interrupted)
         try await Task.sleep(for: .milliseconds(200))
         #expect(controller.errorBanner == nil)
+        controller.resumeRecording()
+        callEvent(.interrupted) // Late notice from the input closed by Pause.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(controller.phase.isRecording && controller.errorBanner == nil)
         controller.stopRecording()
         try await waitUntil { controller.phase == .idle }
     }

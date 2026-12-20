@@ -39,6 +39,7 @@ struct TranscriptCorrectionTests {
         undo.endUndoGrouping()
         var corrected = turn
         corrected.text = "T3 code"
+        corrected.reviewed = true
         #expect(controller.meetings[0].segments == [corrected])
         #expect(controller.meetings[1].segments == [turn])
         #expect(controller.speakerHistory.recordings(for: profileID, matching: "T3 code").map(\.id) == [meeting.id])
@@ -53,6 +54,7 @@ struct TranscriptCorrectionTests {
         controller.meetings[0].segments[0].text += " Next sentence."
         undo.undo()
         #expect(controller.meetings[0].segments[0].text == "t-free code Next sentence.")
+        #expect(controller.meetings[0].segments[0].needsReview)
         undo.redo()
         #expect(controller.meetings[0].segments[0].text == "T3 code Next sentence.")
         store.flushNow()
@@ -80,8 +82,7 @@ struct TranscriptCorrectionTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = MeetingStore(directoryURL: directory)
-        let controller = MeetingController(store: store, zoomChanges: { AsyncStream { $0.finish() } },
-                                           translator: ScriptedTranslator())
+        let controller = MeetingController(store: store, translator: ScriptedTranslator())
         let speaker = SpeakerProfile(label: "Ola", colorHex: SpeakerProfile.palette[0])
         let line = TranscriptSegment(speakerId: speaker.id, text: "Stary tekst", translatedText: "Old text",
                                      startTime: 0, endTime: 2)

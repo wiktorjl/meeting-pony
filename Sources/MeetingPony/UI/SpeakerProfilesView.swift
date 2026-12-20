@@ -151,8 +151,6 @@ struct SpeakerEditor: View {
     private var unavailableReason: String {
         if library.meetingID != meetingID {
             return "You can rename this speaker. Voice samples are only available until the next recording or app restart."
-        } else if controller.isFixedMicSpeaker(speaker.id) {
-            return "Mic = Only You skips voice recognition."
         } else if !NeuralSpeakerEmbedder.shared.isReady {
             return "The voice recognition model is unavailable. You can still rename this speaker."
         } else if controller.activeMeetingID == meetingID {

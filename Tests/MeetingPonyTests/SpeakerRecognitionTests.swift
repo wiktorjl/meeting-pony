@@ -58,6 +58,20 @@ struct SpeakerRecognitionTests {
         #expect(try store.load().first?.confirmations == 1)
     }
 
+    @Test func laterEvidenceCanWithdrawAutomaticButNotConfirmedNames() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var library = try enrolled()
+        library.beginMeeting(UUID())
+        let id = UUID()
+        #expect(library.observe(voice(0.87), speakerID: id, label: "Speaker 1") == "Sarah")
+        #expect(library.observe(voice(0.1), speakerID: id, label: "Sarah") == "Speaker 1")
+        #expect(library.match(for: id) == nil)
+        _ = library.observe(voice(0.87), speakerID: id, label: "Speaker 1")
+        try library.confirm(speakerID: id, label: "Sarah", profileID: #require(library.profiles.first).id)
+        #expect(library.observe(voice(0.1), speakerID: id, label: "Sarah") == nil)
+        #expect(library.match(for: id)?.kind == .confirmed)
+    }
+
     @Test func suggestionsOnlyLearnOnConfirmation() throws {
         defer { try? FileManager.default.removeItem(at: directory) }
         var library = try enrolled()

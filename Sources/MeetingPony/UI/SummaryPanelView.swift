@@ -6,7 +6,7 @@ struct SummaryPanelView: View {
     @ObservedObject var controller: MeetingController
     @ObservedObject var job: SummaryJob
     @ObservedObject var qaJob: QAJob
-    let liveCaptions: LiveCaptions
+    let onJump: (UUID) -> Void
     let meeting: MeetingRecord
     let isLive: Bool
     var mode: DeckDetailTab = .summary
@@ -30,7 +30,7 @@ struct SummaryPanelView: View {
         !job.isRunning
             && !meeting.segments.isEmpty
             && !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && unavailableReason == nil
+            && (!isCustom || unavailableReason == nil)
     }
 
     var body: some View {
@@ -39,7 +39,7 @@ struct SummaryPanelView: View {
                 LiveMeetingQAView(
                     controller: controller,
                     qaJob: qaJob,
-                    liveCaptions: liveCaptions,
+                    onJump: onJump,
                     meeting: meeting,
                     isLive: isLive && !controller.phase.isPaused,
                     unavailableReason: unavailableReason,
@@ -260,14 +260,14 @@ struct SummaryPanelView: View {
                     .background(AppTheme.ledAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                 }
 
-                MarkdownText(text: summary.text)
+                MarkdownText(text: summary.text, citations: summary.citations ?? [], onJump: onJump)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .recessedWell(cornerRadius: 5)
-        } else if let reason = unavailableReason {
+        } else if isCustom, let reason = unavailableReason {
             VStack(alignment: .leading, spacing: 6) {
-                Text("ON-DEVICE SUMMARY UNAVAILABLE")
+                Text("CUSTOM SUMMARY UNAVAILABLE")
                     .font(AppTheme.monoLabel(9.5, weight: .bold))
                     .foregroundStyle(AppTheme.ink)
                 Text(reason)
@@ -296,7 +296,7 @@ struct SummaryPanelView: View {
                     .font(AppTheme.monoLabel(9.5, weight: .bold))
                     .tracking(0.8)
                     .foregroundStyle(AppTheme.ink)
-                Text("Pick a template above and press Generate (⌘↩) to summarize locally with Apple Intelligence.")
+                Text("Choose a template to summarize your meeting notes (⌘↩). Custom prompts use Apple Intelligence.")
                     .font(.callout)
                     .foregroundStyle(AppTheme.inkSecondary)
                     .multilineTextAlignment(.center)
@@ -331,7 +331,7 @@ struct SummaryPanelView: View {
 private struct LiveMeetingQAView: View {
     @ObservedObject var controller: MeetingController
     @ObservedObject var qaJob: QAJob
-    @ObservedObject var liveCaptions: LiveCaptions
+    let onJump: (UUID) -> Void
     let meeting: MeetingRecord
     let isLive: Bool
     let unavailableReason: String?
@@ -345,10 +345,10 @@ private struct LiveMeetingQAView: View {
 
     private var isAskingHere: Bool { qaJob.isRunning && qaJob.meetingID == meeting.id }
     private var hasTranscriptContent: Bool {
-        !meeting.segments.isEmpty || (isLive && !liveCaptions.items.isEmpty)
+        !meeting.segments.isEmpty
     }
     private var canAsk: Bool {
-        !qaJob.isRunning && hasTranscriptContent && unavailableReason == nil
+        !qaJob.isRunning && hasTranscriptContent
     }
 
     private var quickPrompts: [(title: String, question: String)] {
@@ -373,7 +373,7 @@ private struct LiveMeetingQAView: View {
         VStack(spacing: 0) {
             // Compact Quick-Prompts Strip + Clear History
             HStack(spacing: 6) {
-                if hasTranscriptContent && unavailableReason == nil {
+                if hasTranscriptContent {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
                             ForEach(quickPrompts, id: \.title) { prompt in
@@ -426,7 +426,8 @@ private struct LiveMeetingQAView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         if let reason = unavailableReason {
                             unavailableCard(reason)
-                        } else if meeting.qaHistory.isEmpty && !isAskingHere && !(qaJob.error != nil && qaJob.meetingID == meeting.id) {
+                        }
+                        if unavailableReason == nil && meeting.qaHistory.isEmpty && !isAskingHere && !(qaJob.error != nil && qaJob.meetingID == meeting.id) {
                             emptyState
                         } else {
                             ForEach(meeting.qaHistory) { entry in
@@ -434,7 +435,7 @@ private struct LiveMeetingQAView: View {
                             }
 
                             if isAskingHere {
-                                streamingCard
+                                pendingCard
                             }
 
                             if let error = qaJob.error, qaJob.meetingID == meeting.id, !isAskingHere {
@@ -454,11 +455,6 @@ private struct LiveMeetingQAView: View {
                         proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
                     }
                 }
-                .onChange(of: qaJob.answerText) { _, _ in
-                    if isAskingHere {
-                        proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
-                    }
-                }
                 .onChange(of: qaJob.isRunning) { _, running in
                     if running && qaJob.meetingID == meeting.id {
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -468,14 +464,15 @@ private struct LiveMeetingQAView: View {
                 }
             }
 
-            // Bottom Composer Bar
-            composerBar
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .background(Color(hex: "#1A1D24"))
-                .overlay(alignment: .top) {
-                    Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                }
+            if unavailableReason == nil {
+                composerBar
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(Color(hex: "#1A1D24"))
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(AppTheme.hairline).frame(height: 1)
+                    }
+            }
         }
         .onChange(of: meeting.id) { _, _ in
             copiedEntryID = nil
@@ -491,7 +488,7 @@ private struct LiveMeetingQAView: View {
                 .foregroundStyle(AppTheme.ink)
             Text(hasTranscriptContent
                  ? "Use a quick prompt above or type a question below. Answers run privately on-device."
-                 : "Questions unlock as soon as speech is transcribed.")
+                 : "Questions become available after the first finalized sentence.")
                 .font(.callout)
                 .foregroundStyle(AppTheme.inkSecondary)
                 .multilineTextAlignment(.center)
@@ -525,7 +522,12 @@ private struct LiveMeetingQAView: View {
                 Rectangle().fill(AppTheme.hairlineSoft).frame(height: 1)
             }
 
-            MarkdownText(text: entry.answer)
+            if let edit = meeting.editedAt, edit > entry.askedAt {
+                Text("Transcript edited since this answer")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.ledAmber)
+            }
+            MarkdownText(text: entry.answer, citations: entry.citations ?? [], onJump: onJump)
 
             HStack {
                 Spacer()
@@ -549,7 +551,7 @@ private struct LiveMeetingQAView: View {
         .recessedWell(cornerRadius: 5)
     }
 
-    private var streamingCard: some View {
+    private var pendingCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(qaJob.question)
                 .font(.system(size: 13, weight: .semibold))
@@ -557,12 +559,11 @@ private struct LiveMeetingQAView: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
                 HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5, pulsing: true)
-                Text(qaJob.answerText.isEmpty ? "READING TRANSCRIPT…" : "ANSWERING…")
+                Text("READING TRANSCRIPT…")
                     .font(AppTheme.monoLabel(9, weight: .bold))
                     .foregroundStyle(AppTheme.signalOrange)
-            }
-            if !qaJob.answerText.isEmpty {
-                MarkdownText(text: qaJob.answerText)
+                Spacer()
+                Button("Cancel") { controller.cancelQuestion() }.controlSize(.small)
             }
         }
         .padding(13)
@@ -610,7 +611,7 @@ private struct LiveMeetingQAView: View {
 
     private func unavailableCard(_ reason: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("ON-DEVICE Q&A UNAVAILABLE")
+            Text("CUSTOM QUESTIONS UNAVAILABLE")
                 .font(AppTheme.monoLabel(9.5, weight: .bold))
                 .foregroundStyle(AppTheme.ink)
             Text(reason)
@@ -685,11 +686,27 @@ private struct LiveMeetingQAView: View {
 /// Renders the Markdown the model produces: headings, checkboxes, bullet/numbered lists, quotes, rules, and inline styles.
 struct MarkdownText: View {
     let text: String
+    var citations: [NoteCitation] = []
+    var onJump: (UUID) -> Void = { _ in }
 
     var body: some View {
+        let references = Dictionary(grouping: citations, by: \.line)
         VStack(alignment: .leading, spacing: 7) {
             ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
                 lineView(line, isFirst: idx == 0)
+                if let links = references[idx] {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 66))], alignment: .leading, spacing: 4) {
+                        ForEach(Array(links.enumerated()), id: \.offset) { _, link in
+                            Button { onJump(link.segmentID) } label: {
+                                Label(link.time, systemImage: "waveform")
+                                    .font(AppTheme.monoLabel(10, weight: .medium))
+                                    .foregroundStyle(AppTheme.ledBlue)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Jump to the supporting sentence")
+                        }
+                    }
+                }
             }
         }
         .font(.system(size: 13))

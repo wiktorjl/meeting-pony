@@ -107,19 +107,23 @@ struct SpeakerRecognition {
     mutating func observe(_ sample: VoiceEmbedding, speakerID: UUID, label: String) -> String? {
         guard meetingID != nil else { return nil }
         samples[speakerID] = sample
-        guard !manuallyEdited.contains(speakerID),
-              matches[speakerID]?.kind != .automatic else { return nil }
+        guard !manuallyEdited.contains(speakerID) else { return nil }
 
-        matches[speakerID] = nil
+        let previous = matches.removeValue(forKey: speakerID)
+        let original = previous?.originalLabel ?? label
+        let restore = previous?.kind == .automatic ? original : nil
         let ranked = profiles.map { ($0, $0.voice.similarity(to: sample)) }.sorted { $0.1 > $1.1 }
-        guard let (best, score) = ranked.first, score >= 0.48 else { return nil }
+        guard let (best, score) = ranked.first, score >= 0.48 else { return restore }
         let margin = score - (ranked.dropFirst().first?.1 ?? -1)
-        guard margin >= 0.03 else { return nil }
+        guard margin >= 0.03 else { return restore }
         // A second slot (including the mic) must never silently take the same identity.
         let taken = matches.values.contains { $0.profileID == best.id && $0.kind != .suggested }
-        let automatic = !taken && score >= 0.70 && margin >= 0.10
-        matches[speakerID] = SpeakerMatch(profileID: best.id, kind: automatic ? .automatic : .suggested, originalLabel: label)
-        return automatic ? best.name : nil
+        let verified = previous?.kind == .automatic && previous?.profileID == best.id
+        // Hysteresis avoids flicker. Contradictory evidence demotes an automatic match to review.
+        let automatic = !taken && (verified ? score >= 0.58 && margin >= 0.06
+            : previous?.kind != .automatic && score >= 0.70 && margin >= 0.10)
+        matches[speakerID] = SpeakerMatch(profileID: best.id, kind: automatic ? .automatic : .suggested, originalLabel: original)
+        return automatic ? (best.name == label ? nil : best.name) : restore
     }
 
     /// A correction, including a simple meeting-only rename, wins over later predictions.

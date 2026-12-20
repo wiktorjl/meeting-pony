@@ -23,6 +23,25 @@ struct SpeakerTurnTests {
                                words: words.map { TimedWord(text: $0.0, start: $0.1, end: $0.2) })
     }
 
+    @Test func silenceAndTiedVoicesDoNotInheritThePreviousIdentity() {
+        let diarizer = VoiceDiarizer()
+        let line = sentence([("I agree.", 0.0, 1.0)])
+        _ = diarizer.assignSpeakers(for: line, slotMass: activity([(1, 0, 1, 1)]))
+        for evidence in [activity([]), activity([(0, 0, 1, 1), (1, 0, 1, 1)])] {
+            let result = diarizer.assignSpeakers(for: line, slotMass: evidence)
+            #expect(result.first?.speaker.isUnidentified == true)
+        }
+    }
+
+    @Test func unsupportedTailCannotBecomeThePreviousSpeakersCommitment() throws {
+        let event = sentence([("Any volunteers?", 0, 1), (" I'll do it.", 2, 3)])
+        let pieces = VoiceDiarizer().assignSpeakers(for: event, slotMass: activity([(1, 0, 1, 1)]))
+        try #require(pieces.count == 2)
+        #expect(pieces[0].speaker.isUnidentified != true)
+        #expect(pieces[1].speaker.isUnidentified == true)
+        #expect(pieces[1].text == "I'll do it.")
+    }
+
     @Test func clearShortReplyKeepsItsOwnSpeaker() {
         // Speech often puts a question and a one-word answer in the same sentence.
         let event = sentence([("Can", 0.0, 0.3), (" we", 0.3, 0.5), (" ship", 0.5, 0.8), (" it?", 0.8, 1.1),

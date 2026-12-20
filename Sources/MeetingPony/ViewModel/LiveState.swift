@@ -135,48 +135,6 @@ final class LiveCaptions: ObservableObject {
     }
 }
 
-/// Records when an audio channel carries voice (50 ms bins on the host clock), so mic audio that
-/// overlaps loud call/system audio can be recognised as speaker echo rather than a new person.
-final class VoiceActivityTimeline: @unchecked Sendable {
-    private let binsPerSecond = 20.0
-    private let capacity = 20 * 60 * 15 // 15 minutes of history
-    private var bins: [Int]
-    private let lock = NSLock()
-
-    init() {
-        bins = Array(repeating: -1, count: capacity)
-    }
-
-    func reset() {
-        lock.lock()
-        bins = Array(repeating: -1, count: capacity)
-        lock.unlock()
-    }
-
-    /// Marks every bin that `duration` seconds of audio starting at `uptime` overlap, so the
-    /// timeline doesn't depend on how long the capture's buffers are.
-    func markActive(from uptime: TimeInterval, duration: TimeInterval) {
-        let first = Int((uptime * binsPerSecond).rounded(.down))
-        let end = Int(((uptime + max(0, duration)) * binsPerSecond).rounded(.up))
-        let last = min(max(first, end - 1), first + capacity - 1)
-        lock.lock()
-        for b in first...last { bins[b % capacity] = b }
-        lock.unlock()
-    }
-
-    /// Fraction (0...1) of the interval during which the channel carried voice.
-    func activeFraction(from start: TimeInterval, to end: TimeInterval) -> Double {
-        let b0 = Int(start * binsPerSecond)
-        let b1 = max(b0 + 1, Int(end * binsPerSecond))
-        guard b1 - b0 < capacity else { return 0 }
-        lock.lock()
-        defer { lock.unlock() }
-        var active = 0
-        for b in b0..<b1 where bins[b % capacity] == b { active += 1 }
-        return Double(active) / Double(b1 - b0)
-    }
-}
-
 /// State of the (single) in-flight summary generation. Isolated so streamed tokens only re-render
 /// the summary panel.
 @MainActor
@@ -204,20 +162,18 @@ final class SummaryJob: ObservableObject {
     }
 }
 
-/// State of the (single) in-flight Q&A query. Isolated so streamed tokens only re-render the Q&A view.
+/// Progress and cancellation state for the current evidence search.
 @MainActor
 final class QAJob: ObservableObject {
     @Published private(set) var meetingID: UUID?
     @Published private(set) var question = ""
     @Published private(set) var isRunning = false
-    @Published var answerText = ""
     @Published private(set) var error: String?
 
     func begin(meetingID: UUID, question: String) {
         self.meetingID = meetingID
         self.question = question
         isRunning = true
-        answerText = ""
         error = nil
     }
 
@@ -226,7 +182,6 @@ final class QAJob: ObservableObject {
         self.error = error
         if error == nil {
             question = ""
-            answerText = ""
         }
     }
 
