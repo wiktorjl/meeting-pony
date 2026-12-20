@@ -20,6 +20,19 @@ enum DeckDetailTab: String, CaseIterable, Identifiable {
     }
 }
 
+private struct TranscriptRemoval {
+    let ids: Set<UUID>
+    let section: String?
+    let filtered: Bool
+
+    var title: String {
+        if let section {
+            return "Remove \(filtered ? "matches" : "transcripts") from “\(section)”?"
+        }
+        return filtered ? "Remove all matching transcripts?" : "Remove all saved transcripts?"
+    }
+}
+
 struct MainWindowView: View {
     @ObservedObject var controller: MeetingController
     @AppStorage("deckCompactMode") private var isCompactMode = false
@@ -38,7 +51,9 @@ struct MainWindowView: View {
     @State private var titleDraft = ""
     @State private var taggingMeetingID: UUID?
     @State private var tagDraft = ""
-    @State private var recentlyDeleted: MeetingRecord?
+    @State private var archiveDate = Date.now
+    @State private var pendingRemoval: TranscriptRemoval?
+    @State private var recentlyDeleted: (meetings: [MeetingRecord], selection: UUID?)?
     @State private var toast: ToastMessage?
     @State private var toastDismissTask: Task<Void, Never>?
 
@@ -52,8 +67,11 @@ struct MainWindowView: View {
         selectedMeeting != nil && selectedMeeting?.id == controller.activeMeetingID
     }
 
+    private var transcriptQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasTranscriptFilter: Bool { selectedTag != nil || !transcriptQuery.isEmpty }
+
     private var filteredMeetings: [MeetingRecord] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = transcriptQuery
         let strippedQuery = query.hasPrefix("#") ? String(query.dropFirst()) : query
         return controller.meetings.filter { meeting in
             if let tag = selectedTag,
@@ -72,10 +90,6 @@ struct MainWindowView: View {
             if let summary = meeting.summary?.text, summary.localizedCaseInsensitiveContains(query) { return true }
             return false
         }
-    }
-
-    private var groupedSections: [MeetingDateSection] {
-        MeetingDateSection.group(filteredMeetings, activeID: controller.activeMeetingID, paused: controller.phase.isPaused)
     }
 
     private var visibleProfiles: [RememberedSpeaker] {
@@ -700,12 +714,12 @@ struct MainWindowView: View {
 
     private func leftRail(history: SpeakerHistory?, profiles: [RememberedSpeaker]) -> some View {
         VStack(spacing: 0) {
-            // Compact CALLS | VOICES rail header + Import menu
+            // Compact TRANSCRIPTS | VOICES rail header + Import menu
             HStack(spacing: 6) {
                 Button {
                     showVoices = false
                 } label: {
-                    Text("CALLS")
+                    Text("TRANSCRIPTS")
                         .font(AppTheme.monoLabel(9, weight: .bold))
                         .tracking(0.8)
                         .foregroundStyle(!showVoices ? AppTheme.ink : AppTheme.inkTertiary)
@@ -769,16 +783,19 @@ struct MainWindowView: View {
                     selection: $selectedProfileID
                 )
             } else {
-                callsSidebar
+                transcriptsSidebar
             }
         }
         .background(AppTheme.surfaceRail)
     }
 
-    private var callsSidebar: some View {
-        VStack(spacing: 0) {
+    private var transcriptsSidebar: some View {
+        let visible = filteredMeetings
+        let sections = MeetingDateSection.group(visible, activeID: controller.activeMeetingID,
+                                                paused: controller.phase.isPaused, now: archiveDate)
+        return VStack(spacing: 0) {
             if !controller.meetings.isEmpty {
-                SidebarSearchField(text: $searchText, prompt: "Search calls…")
+                SidebarSearchField(text: $searchText, prompt: "Search transcripts…")
                     .padding(.horizontal, 8)
                     .padding(.top, 8)
                     .padding(.bottom, 6)
@@ -791,7 +808,7 @@ struct MainWindowView: View {
 
             if controller.meetings.isEmpty {
                 VStack(spacing: 6) {
-                    Text("NO CALLS YET")
+                    Text("NO TRANSCRIPTS YET")
                         .font(AppTheme.monoLabel(9.5, weight: .bold))
                         .tracking(0.9)
                         .foregroundStyle(AppTheme.inkTertiary)
@@ -802,7 +819,7 @@ struct MainWindowView: View {
                         .padding(.horizontal, 14)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if filteredMeetings.isEmpty {
+            } else if visible.isEmpty {
                 VStack(spacing: 8) {
                     Text("NO MATCHES")
                         .font(AppTheme.monoLabel(9.5, weight: .bold))
@@ -824,14 +841,8 @@ struct MainWindowView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(groupedSections) { section in
-                            Text(section.title)
-                                .font(AppTheme.monoLabel(8, weight: .bold))
-                                .tracking(0.9)
-                                .foregroundStyle(AppTheme.inkTertiary)
-                                .padding(.horizontal, 10)
-                                .padding(.top, 8)
-                                .padding(.bottom, 3)
+                        ForEach(sections) { section in
+                            transcriptSectionHeader(section)
 
                             ForEach(section.meetings) { meeting in
                                 let isLiveRow = meeting.id == controller.activeMeetingID
@@ -843,7 +854,7 @@ struct MainWindowView: View {
                                     onSelect: {
                                         controller.selectedMeetingID = meeting.id
                                     },
-                                    onDelete: isLiveRow ? nil : { quickDelete(meeting) }
+                                    onDelete: isLiveRow ? nil : { removeTranscripts([meeting.id]) }
                                 )
                                 .contextMenu { contextMenu(for: meeting) }
                             }
@@ -853,25 +864,83 @@ struct MainWindowView: View {
                 }
             }
 
-            // Quiet footer status
-            HStack {
-                Text(controller.meetings.isEmpty ? "Ready" : "\(controller.meetings.count) \(controller.meetings.count == 1 ? "call" : "calls")")
-                    .font(AppTheme.monoLabel(9, weight: .medium))
-                    .foregroundStyle(AppTheme.inkTertiary)
-                Spacer()
-                if controller.phase.canStop {
-                    Text(controller.transcriptionEngineLabel)
-                        .font(AppTheme.monoLabel(8, weight: .bold))
-                        .foregroundStyle(AppTheme.ledMint)
-                        .lineLimit(1)
+            transcriptFooter(count: visible.count, sections: sections)
+        }
+        .onAppear { archiveDate = .now }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in archiveDate = .now }
+        .alert(pendingRemoval?.title ?? "Remove transcripts?", isPresented: Binding(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { removal in
+            Button("Remove", role: .destructive) { removeTranscripts(removal.ids) }
+            Button("Cancel", role: .cancel) {}
+        } message: { removal in
+            let count = removal.ids.count
+            Text("This deletes \(count) \(count == 1 ? "transcript" : "transcripts") and associated notes, summaries and Q&A from this Mac. Active recordings and saved voice profiles are kept.")
+        }
+    }
+
+    private func transcriptSectionHeader(_ section: MeetingDateSection) -> some View {
+        HStack(spacing: 5) {
+            Text(section.title.uppercased())
+                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                .tracking(0.9)
+                .foregroundStyle(AppTheme.inkSecondary)
+            Spacer(minLength: 0)
+            if section.id == .active {
+                Text(controller.transcriptionEngineLabel)
+                    .font(AppTheme.monoLabel(8, weight: .bold))
+                    .foregroundStyle(AppTheme.ledMint)
+                    .lineLimit(1)
+            } else {
+                Button {
+                    pendingRemoval = TranscriptRemoval(ids: Set(section.meetings.map(\.id)),
+                                                       section: section.title, filtered: hasTranscriptFilter)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(AppTheme.inkTertiary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove \(hasTranscriptFilter ? "matching " : "")transcripts from \(section.title)")
+                .help("Remove \(hasTranscriptFilter ? "matching " : "")transcripts from \(section.title)…")
             }
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(Color(hex: "#15181E"))
-            .overlay(alignment: .top) {
-                Rectangle().fill(AppTheme.hairlineSoft).frame(height: 1)
+        }
+        .frame(minHeight: 22)
+        .padding(.leading, 10)
+        .padding(.trailing, 8)
+        .padding(.top, 4)
+    }
+
+    private func transcriptFooter(count: Int, sections: [MeetingDateSection]) -> some View {
+        let saved = sections.filter { $0.id != .active }
+        let noun = hasTranscriptFilter ? (count == 1 ? "match" : "matches") : (count == 1 ? "transcript" : "transcripts")
+        return HStack {
+            Text(controller.meetings.isEmpty ? "Ready" : "\(count) \(noun)")
+                .font(AppTheme.monoLabel(9, weight: .medium))
+                .foregroundStyle(AppTheme.inkTertiary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if !saved.isEmpty {
+                Button {
+                    let ids = Set(saved.flatMap { $0.meetings.map(\.id) })
+                    pendingRemoval = TranscriptRemoval(ids: ids, section: nil, filtered: hasTranscriptFilter)
+                } label: {
+                    Label(hasTranscriptFilter ? "Remove Matches…" : "Remove All…", systemImage: "trash")
+                        .font(AppTheme.monoLabel(9, weight: .semibold))
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .lineLimit(1)
+                        .frame(height: 22)
+                }
+                .buttonStyle(.plain)
             }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .background(Color(hex: "#15181E"))
+        .overlay(alignment: .top) {
+            Rectangle().fill(AppTheme.hairlineSoft).frame(height: 1)
         }
     }
 
@@ -1234,31 +1303,34 @@ struct MainWindowView: View {
         Divider()
 
         Button(role: .destructive) {
-            quickDelete(meeting)
+            removeTranscripts([meeting.id])
         } label: {
-            Label("Delete", systemImage: "trash")
+            Label("Remove Transcript", systemImage: "trash")
         }
         .disabled(meeting.id == controller.activeMeetingID)
     }
 
-    private func quickDelete(_ meeting: MeetingRecord) {
-        guard let removed = controller.deleteMeeting(id: meeting.id) else { return }
-        recentlyDeleted = removed
-        let label = removed.title.count > 24
-            ? String(removed.title.prefix(23)) + "…"
-            : removed.title
-        showToast(icon: "trash", text: "Deleted “\(label)”", actionTitle: "Undo", duration: 5.0)
+    private func removeTranscripts(_ ids: Set<UUID>) {
+        let selection = controller.selectedMeetingID
+        let removed = controller.deleteMeetings(ids: ids)
+        guard let first = removed.first else { return }
+        recentlyDeleted = (removed, selection)
+        if controller.meetings.isEmpty { searchText = "" }
+        let label = first.title.count > 24 ? String(first.title.prefix(23)) + "…" : first.title
+        let message = removed.count == 1 ? "Removed “\(label)”" : "Removed \(removed.count) transcripts"
+        showToast(icon: "trash", text: message, actionTitle: "Undo", duration: 5.0)
     }
 
     private func undoLastDelete() {
-        guard let meeting = recentlyDeleted else { return }
-        recentlyDeleted = nil
-        controller.restoreMeeting(meeting)
-        showToast(icon: "arrow.uturn.backward", text: "Restored recording")
+        guard let deleted = recentlyDeleted else { return }
+        controller.restoreMeetings(deleted.meetings, selecting: deleted.selection)
+        let count = deleted.meetings.count
+        showToast(icon: "arrow.uturn.backward", text: count == 1 ? "Restored transcript" : "Restored \(count) transcripts")
     }
 
     private func showToast(icon: String, text: String, actionTitle: String? = nil, duration: TimeInterval = 1.8) {
         toastDismissTask?.cancel()
+        if actionTitle == nil { recentlyDeleted = nil }
         toast = ToastMessage(icon: icon, text: text, actionTitle: actionTitle)
         toastDismissTask = Task {
             try? await Task.sleep(for: .seconds(duration))
@@ -1724,7 +1796,7 @@ private struct MeetingRow: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("Delete recording")
+                        .help("Remove transcript")
                     } else if meeting.durationSeconds > 0 && !isLive {
                         Text(meeting.formattedDuration)
                             .font(AppTheme.monoLabel(8.5, weight: .medium))
@@ -1768,10 +1840,11 @@ private struct MeetingRow: View {
     private var metaText: String {
         if isPaused { return "Paused · \(meeting.formattedDuration)" }
         if isLive { return "Recording · \(meeting.sourceName)" }
-        if Calendar.current.isDateInToday(meeting.createdAt) {
-            return "Today · \(meeting.createdAt.formatted(date: .omitted, time: .shortened))"
+        let calendar = Calendar.current
+        if calendar.isDateInToday(meeting.createdAt) || calendar.isDateInYesterday(meeting.createdAt) {
+            return meeting.createdAt.formatted(date: .omitted, time: .shortened)
         }
-        return meeting.createdAt.formatted(.dateTime.month(.abbreviated).day())
+        return meeting.createdAt.formatted(date: .abbreviated, time: .omitted)
     }
 }
 
