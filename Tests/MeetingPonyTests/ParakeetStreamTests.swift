@@ -35,7 +35,7 @@ struct ParakeetStreamTests {
         #expect(lines.last?.needsReview == false)
     }
 
-    @Test func continuousAndSoftSpeechKeepEverySample() throws {
+    @Test func continuousAndSoftSpeechKeepEverySampleWithContext() throws {
         var audio = SpeechWindows()
         var supplied: [Float] = []
         var clips: [SpeechWindows.Window] = []
@@ -47,11 +47,113 @@ struct ParakeetStreamTests {
         let tail = audio.flush()
         clips.append(try #require(tail))
         #expect(clips.count == 3)
-        #expect(clips.allSatisfy { $0.end - $0.start <= 9.01 })
-        #expect(clips.flatMap(\.samples) == supplied)
+        #expect(clips.allSatisfy { $0.end - $0.start <= 14.01 })
         #expect(clips.first?.start == 0 && clips.last?.end == 20)
+        // Continuous cuts carry left context into the next window and leave no sample uncovered.
+        #expect(clips[0].isFinalBoundary == false && clips[1].isFinalBoundary == false && clips[2].isFinalBoundary == true)
+        #expect(clips[1].start < clips[1].commitStart)
+        #expect(clips[2].start < clips[2].commitStart)
+        #expect(clips[0].samples == Array(supplied[0..<clips[0].samples.count]))
+        let lastOffset = clips[2].firstFrame
+        #expect(clips[2].samples == Array(supplied[lastOffset..<(lastOffset + clips[2].samples.count)]))
         let extra = audio.flush()
         #expect(extra == nil)
+    }
+
+    @Test func adaptivePauseIgnoresPlosivesAndDetectsPausesOverBackgroundNoise() throws {
+        var audio = SpeechWindows()
+        let speechFrame = [Float](repeating: 0.12, count: 640)
+        let bedFrame = [Float](repeating: 0.004, count: 640)
+        // Prime noise floor with ambient bed, then 2 s of speech containing an 80 ms plosive dip.
+        for _ in 0..<8 { _ = audio.append(bedFrame) }
+        for _ in 0..<25 { #expect(audio.append(speechFrame) == nil) }
+        for _ in 0..<2 { #expect(audio.append(bedFrame) == nil) } // 80 ms plosive closure must NOT split
+        for _ in 0..<25 { #expect(audio.append(speechFrame) == nil) }
+        // Now a genuine 400 ms pause at the 0.004 noise bed should emit a clean final window.
+        var emitted: SpeechWindows.Window?
+        for _ in 0..<10 {
+            if let w = audio.append(bedFrame) { emitted = w; break }
+        }
+        let window = try #require(emitted)
+        #expect(window.isFinalBoundary == true)
+        #expect(window.end >= 2.3)
+    }
+
+    @Test func overlappingWindowsDeduplicateSeamWordsAndPreserveRealRepeats() {
+        let committedTail = [
+            TimedWord(text: "Then", start: 7.2, end: 7.4),
+            TimedWord(text: " it", start: 7.4, end: 7.6),
+            TimedWord(text: " adds", start: 7.6, end: 7.9)
+        ]
+        // Next window re-decodes left context including "adds" (capitalized/jittered) plus new words.
+        let nextWindowWords = [
+            TimedWord(text: "Then", start: 7.22, end: 7.42),
+            TimedWord(text: " it", start: 7.42, end: 7.62),
+            TimedWord(text: " Adds", start: 7.65, end: 7.95),
+            TimedWord(text: " that", start: 8.0, end: 8.2),
+            TimedWord(text: " that", start: 8.3, end: 8.5),
+            TimedWord(text: " token.", start: 8.5, end: 8.9)
+        ]
+        let trimmed = ParakeetSeam.trimOverlap(newWords: nextWindowWords, committedTail: committedTail, commitStart: 7.95)
+        #expect(trimmed.map(\.text) == ["that", " that", " token."])
+
+        // Continuous selectCommit keeps >= 1.4 s right context after sentence punctuation and >= 1.8 s mid-sentence.
+        let words = [
+            TimedWord(text: "First", start: 0.2, end: 0.6),
+            TimedWord(text: " sentence.", start: 0.6, end: 4.0),
+            TimedWord(text: " Second", start: 4.2, end: 4.7),
+            TimedWord(text: " sentence.", start: 4.7, end: 8.4),
+            TimedWord(text: " Trailing", start: 8.6, end: 9.2),
+            TimedWord(text: " halfword", start: 9.2, end: 9.9)
+        ]
+        let selection = ParakeetSeam.selectCommit(from: words, commitStart: 0, windowEnd: 10.0)
+        #expect(selection.committed.map(\.text) == ["First", " sentence.", " Second", " sentence."])
+        #expect(selection.commitEnd == 8.5)
+    }
+
+    @Test func blankSpeechGapTriggersShiftedRetryAndRecoversWords() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls = 0
+            func next() -> Int { lock.withLock { calls += 1; return calls } }
+        }
+        let calls = Counter()
+        let output = Output()
+        let stream = ParakeetStream(decode: { samples in
+            let n = calls.next()
+            let duration = Double(samples.count) / 16_000
+            if n == 1 {
+                // Simulate Parakeet blanking out 0..7.0 s of an 8 s speech clip and only emitting the tail.
+                return [TimedWord(text: "And", start: max(0, duration - 1.0), end: duration - 0.6, confidence: 0.95),
+                        TimedWord(text: " here.", start: duration - 0.6, end: duration - 0.1, confidence: 0.95)]
+            }
+            // Shifted retry recovers the missing 7 seconds.
+            return [TimedWord(text: "Recovered", start: 0.5, end: 1.5, confidence: 0.96),
+                    TimedWord(text: " speech.", start: 1.5, end: 2.5, confidence: 0.96)]
+        }, onEvent: { output.add($0) }, onProgress: { _ in }, onFailure: { Issue.record("Unexpected failure") })
+
+        // Feed 8 s of active speech (0.08 RMS), then flush.
+        let frame = [Float](repeating: 0.08, count: 640)
+        for _ in 0..<200 { stream.append(frame) }
+        await stream.finish()
+        let fullText = output.finals.map(\.text).joined(separator: " ")
+        #expect(fullText.contains("Recovered speech."))
+        #expect(fullText.contains("And here."))
+    }
+
+    @Test func quietAmbientNoiseDoesNotInviteAppleFallbackHallucination() async {
+        let output = Output()
+        let stream = ParakeetStream(decode: { _ in [] },
+                                    onEvent: { output.add($0) }, onProgress: { _ in },
+                                    onFailure: { Issue.record("Unexpected failure") })
+        // Quiet room tone (0.001 RMS) where Parakeet rightly returns empty.
+        let noise = [Float](repeating: 0.001, count: 640)
+        for _ in 0..<20 { stream.append(noise) }
+        stream.flush()
+        stream.apple(LiveTranscriptionEvent(text: "Oh,", startTime: 0.1, endTime: 0.7, isFinal: true, confidence: 0.4,
+                                            words: [TimedWord(text: "Oh,", start: 0.1, end: 0.7, confidence: 0.4)]))
+        await stream.finish()
+        #expect(output.finals.isEmpty)
     }
 
     private var apple: LiveTranscriptionEvent {

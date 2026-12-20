@@ -95,4 +95,65 @@ struct RecognitionBenchmarkTests {
         #expect(results.events.allSatisfy { $0.engine == .parakeet && !$0.words.isEmpty })
         measure("Parakeet Ultra · live pipeline", output)
     }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MEETINGPONY_BENCHMARK"] == "1"))
+    func continuousSpeechWithBackgroundNoiseMaintainsAccuracy() async throws {
+        let file = try AVAudioFile(forReading: #require(AudioFileStreamer.bundledDemoCallURL()))
+        try await ParakeetModel.shared.prepare(download: true)
+        let resampler = StreamingAudioResampler()
+        var pcm: [Float] = []
+        while file.framePosition < file.length {
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_800))
+            try file.read(into: buffer)
+            let mono = try #require(resampler.convertTo16kMono(buffer)?.buffer)
+            let samples = try #require(mono.floatChannelData?[0])
+            pcm.append(contentsOf: UnsafeBufferPointer(start: samples, count: Int(mono.frameLength)))
+        }
+        // Strip silences > 80 ms and add a -40 dBFS (0.01 RMS) background bed to force
+        // continuous overlapping Parakeet windows (the exact regime that broke on YouTube videos).
+        var continuous: [Float] = []
+        let frame = 640
+        var silentRun = 0
+        var seed: UInt64 = 42
+        for offset in stride(from: 0, to: pcm.count - frame, by: frame) {
+            let slice = pcm[offset..<(offset + frame)]
+            let rms = sqrt(slice.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame))
+            if rms < 0.002 {
+                silentRun += 1
+                if silentRun > 2 { continue }
+            } else {
+                silentRun = 0
+            }
+            for s in slice {
+                seed = seed &* 6364136223846793005 &+ 1
+                let noise = (Float(seed >> 40) / 16_777_216 - 0.5) * 0.025
+                continuous.append(max(-1, min(1, s + noise)))
+            }
+        }
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        let results = Results()
+        let transcriber = LiveTranscriber()
+        try await transcriber.start(liveDictation: false, onEvent: { results.add($0) }, onError: { Issue.record($0) })
+        #expect(transcriber.usesParakeet)
+        for offset in stride(from: 0, to: continuous.count, by: 1_600) {
+            let count = min(1_600, continuous.count - offset)
+            let buf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
+            buf.frameLength = AVAudioFrameCount(count)
+            continuous.withUnsafeBufferPointer { src in
+                buf.floatChannelData![0].update(from: src.baseAddress! + offset, count: count)
+            }
+            transcriber.appendBuffer(buf)
+        }
+        await transcriber.stopAndFinalize()
+        let output = results.events.map(\.text).joined(separator: " ")
+        let reference = words(Self.reference)
+        let hypothesis = words(output)
+        let errors = distance(reference, hypothesis)
+        let rate = Double(errors) / Double(reference.count)
+        print(String(format: "Parakeet Ultra · continuous+noise WER %.1f%% (%d edits / %d words), windows=%d",
+                     rate * 100, errors, reference.count, results.events.count))
+        print("Parakeet Ultra · continuous+noise", output)
+        #expect(results.events.count >= 3)
+        #expect(rate < 0.12)
+    }
 }

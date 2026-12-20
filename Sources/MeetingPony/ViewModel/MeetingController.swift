@@ -6,6 +6,60 @@ import SwiftUI
 import Translation
 import UniformTypeIdentifiers
 
+enum AudioCaptureMode: String, CaseIterable, Identifiable, Sendable {
+    case systemAndMic
+    case systemOnly
+    case micOnly
+
+    var id: String { rawValue }
+
+    var capturesSystemAudio: Bool { self != .micOnly }
+    var capturesMicrophone: Bool { self != .systemOnly }
+
+    var description: String {
+        switch self {
+        case .systemAndMic: return "All System Audio + My Mic"
+        case .systemOnly: return "System Audio Only"
+        case .micOnly: return "Microphone Only"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .systemAndMic: return "SYS + MIC"
+        case .systemOnly: return "SYS"
+        case .micOnly: return "MIC"
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .systemAndMic: return "System + Mic (Calls)"
+        case .systemOnly: return "System Audio Only"
+        case .micOnly: return "Microphone Only"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .systemAndMic: return "headphones"
+        case .systemOnly: return "speaker.wave.2"
+        case .micOnly: return "mic"
+        }
+    }
+
+    var recordHelpText: String {
+        switch self {
+        case .systemAndMic:
+            return "Record all system audio and your microphone, even when muted in a call (⌘R)"
+        case .systemOnly:
+            return "Record system audio only without opening your microphone (⌘R)"
+        case .micOnly:
+            return "Record your microphone only without capturing system audio (⌘R)"
+        }
+    }
+}
+
 enum SessionMode: Equatable {
     case liveCall
     case liveDemo
@@ -44,7 +98,14 @@ final class MeetingController: ObservableObject {
         didSet { cachedSpeakerHistory = nil }
     }
     @Published var selectedMeetingID: UUID?
-    let captureScopeDescription = "All System Audio + My Mic"
+    @Published var captureMode: AudioCaptureMode {
+        didSet {
+            guard captureMode != oldValue else { return }
+            preferences?.set(captureMode.rawValue, forKey: "audioCaptureMode")
+        }
+    }
+    private(set) var activeCaptureMode: AudioCaptureMode = .systemAndMic
+    var captureScopeDescription: String { captureMode.description }
     @Published var nextMeetingVocabulary = ""
     @Published private(set) var parakeetInstalled = ParakeetModel.installed
     @Published private(set) var preparingParakeet = false
@@ -181,6 +242,12 @@ final class MeetingController: ObservableObject {
         self.preferences = preferences
         self.translator = translator
         selectedLanguageIdentifier = preferences?.string(forKey: "transcriptionLocaleIdentifier") ?? "en_US"
+        if let rawMode = preferences?.string(forKey: "audioCaptureMode"),
+           let savedMode = AudioCaptureMode(rawValue: rawMode) {
+            captureMode = savedMode
+        } else {
+            captureMode = .systemAndMic
+        }
         if let defaults = preferences, defaults.object(forKey: "liveTranslateToEnglish") != nil {
             liveTranslateToEnglish = defaults.bool(forKey: "liveTranslateToEnglish")
         } else {
@@ -532,14 +599,18 @@ final class MeetingController: ObservableObject {
         startTask = Task {
             defer { startTask = nil }
             do {
+                let mode = captureMode
+                activeCaptureMode = mode
                 try Task.checkCancellation()
-                let granted = await microphone.requestPermission()
-                try Task.checkCancellation()
-                guard granted else { throw MicrophoneCaptureError.permissionDenied }
+                if mode.capturesMicrophone {
+                    let granted = await microphone.requestPermission()
+                    try Task.checkCancellation()
+                    guard granted else { throw MicrophoneCaptureError.permissionDenied }
+                }
                 let remoteLocale = selectedLanguageIdentifier
-                let localLocale = micUsesEnglish ? "en_US" : remoteLocale
-                let remoteWillTranslate = !SupportedSpeechLanguage.isEnglishLocale(remoteLocale) && liveTranslateToEnglish
-                let localWillTranslate = !SupportedSpeechLanguage.isEnglishLocale(localLocale) && liveTranslateToEnglish
+                let localLocale = (mode.capturesSystemAudio && micUsesEnglish) ? "en_US" : remoteLocale
+                let remoteWillTranslate = mode.capturesSystemAudio && !SupportedSpeechLanguage.isEnglishLocale(remoteLocale) && liveTranslateToEnglish
+                let localWillTranslate = mode.capturesMicrophone && !SupportedSpeechLanguage.isEnglishLocale(localLocale) && liveTranslateToEnglish
                 callChannel.localeIdentifier = remoteLocale
                 callChannel.translatesToEnglish = remoteWillTranslate
                 callChannel.segmentSource = .remoteCall
@@ -548,7 +619,7 @@ final class MeetingController: ObservableObject {
 
                 let record = MeetingRecord(
                     title: Self.shortTimestamp(),
-                    sourceName: captureScopeDescription,
+                    sourceName: mode.description,
                     languageIdentifier: remoteLocale,
                     translationTargetLanguage: (remoteWillTranslate || localWillTranslate) ? "en" : nil
                 )
@@ -562,14 +633,18 @@ final class MeetingController: ObservableObject {
                 beginSpeakerSession(record.id)
                 meters.demoProgress = nil
 
-                // Prepare both recognizers before opening either device. Inputs
+                // Prepare enabled recognizers before opening any device. Inputs
                 // open together with no suspension point before Stop is available.
-                echoDetector = AcousticEchoDetector()
-                let mic = try await startTranscriber(on: micChannel, localeIdentifier: localLocale, farField: true,
-                                                     errorPrefix: "Microphone transcription error")
+                echoDetector = (mode.capturesSystemAudio && mode.capturesMicrophone) ? AcousticEchoDetector() : nil
+                let mic: LiveTranscriber? = if mode.capturesMicrophone {
+                    try await startTranscriber(on: micChannel, localeIdentifier: localLocale, farField: true,
+                                               errorPrefix: "Microphone transcription error")
+                } else { nil }
                 try Task.checkCancellation()
-                let system = try await startTranscriber(on: callChannel, localeIdentifier: remoteLocale,
-                                                        errorPrefix: "System audio transcription error")
+                let system: LiveTranscriber? = if mode.capturesSystemAudio {
+                    try await startTranscriber(on: callChannel, localeIdentifier: remoteLocale,
+                                               errorPrefix: "System audio transcription error")
+                } else { nil }
                 try Task.checkCancellation()
                 try startLiveInputs(system: system, mic: mic)
                 nextMeetingVocabulary = ""
@@ -591,19 +666,23 @@ final class MeetingController: ObservableObject {
         }
     }
 
-    /// The two inputs are one recording. A partial start also releases the first device.
-    private func startLiveInputs(system: LiveTranscriber, mic: LiveTranscriber) throws {
+    /// The active inputs are one recording. A partial start also releases any already-opened device.
+    private func startLiveInputs(system: LiveTranscriber?, mic: LiveTranscriber?) throws {
         let call = callChannel, local = micChannel
         let gate = LiveInputGate()
         do {
-            try systemTap.start(onAudio: gate.whenActive(call.sink(for: system, echo: echoDetector))) { [weak self] event in
-                Task { @MainActor [weak self] in self?.captureChanged(event, on: call, gate: gate) }
+            if let system {
+                try systemTap.start(onAudio: gate.whenActive(call.sink(for: system, echo: echoDetector))) { [weak self] event in
+                    Task { @MainActor [weak self] in self?.captureChanged(event, on: call, gate: gate) }
+                }
+                call.isCapturing = true
             }
-            try microphone.start(onAudio: gate.whenActive(local.sink(for: mic, echo: echoDetector))) { [weak self] event in
-                Task { @MainActor [weak self] in self?.captureChanged(event, on: local, gate: gate) }
+            if let mic {
+                try microphone.start(onAudio: gate.whenActive(local.sink(for: mic, echo: echoDetector))) { [weak self] event in
+                    Task { @MainActor [weak self] in self?.captureChanged(event, on: local, gate: gate) }
+                }
+                local.isCapturing = true
             }
-            call.isCapturing = true
-            local.isCapturing = true
             activeGate = gate
             gate.activate()
         } catch {
@@ -789,11 +868,12 @@ final class MeetingController: ObservableObject {
         guard case let .paused(mode) = phase else { return }
         switch mode {
         case .liveCall:
-            guard let system = callChannel.transcriber, let mic = micChannel.transcriber else { return }
+            let system = callChannel.transcriber, mic = micChannel.transcriber
+            guard system != nil || mic != nil else { return }
             // Keep the analyzers and speaker clusters. Paused time is omitted.
             do {
-                system.resume()
-                mic.resume()
+                system?.resume()
+                mic?.resume()
                 try startLiveInputs(system: system, mic: mic)
                 errorBanner = nil
             } catch {

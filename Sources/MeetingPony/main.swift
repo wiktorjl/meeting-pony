@@ -48,6 +48,15 @@ struct MeetingPonyApp: App {
                     Button("Start Recording (\(controller.captureScopeDescription))") { controller.startLiveConferenceCall() }
                         .keyboardShortcut("r", modifiers: .command)
                         .disabled(controller.phase.isBusy)
+                    Menu("Audio Source") {
+                        Picker("Audio Source", selection: $controller.captureMode) {
+                            ForEach(AudioCaptureMode.allCases) { mode in
+                                Label(mode.menuTitle, systemImage: mode.icon).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                    }
+                    .disabled(controller.phase.isBusy)
                 }
                 Divider()
                 Button("Transcribe Audio File…") { controller.importAudioFile() }
@@ -76,6 +85,15 @@ struct MeetingPonyApp: App {
                 Button("Start Recording (\(controller.captureScopeDescription))") {
                     NSApp.activate(ignoringOtherApps: true)
                     controller.startLiveConferenceCall()
+                }
+                .disabled(controller.phase.isBusy)
+                Menu("Audio Source: \(controller.captureMode.shortLabel)") {
+                    Picker("Audio Source", selection: $controller.captureMode) {
+                        ForEach(AudioCaptureMode.allCases) { mode in
+                            Label(mode.menuTitle, systemImage: mode.icon).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.inline)
                 }
                 .disabled(controller.phase.isBusy)
             }

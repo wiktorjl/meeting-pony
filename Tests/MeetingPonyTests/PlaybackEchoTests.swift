@@ -334,4 +334,41 @@ struct PlaybackEchoTests {
         let resolved = controller.resolveMicSpeakerLabel(fresh, meeting: meeting)
         #expect(resolved.label == "Room Speaker 4")
     }
+
+    @Test func catchesDuplicatedSeamWordsCutWordFragmentsAndTrailingSingleWordEchoes() {
+        let host = SpeakerProfile(label: "Host", colorHex: "#FF5500")
+        let room1 = SpeakerProfile(label: "Room Speaker 1", colorHex: "#22C55E")
+        let room2 = SpeakerProfile(label: "Room Speaker 2", colorHex: "#2D7FF9")
+        func seg(_ sp: SpeakerProfile, _ text: String, _ start: Double, _ end: Double, mic: Bool = false) -> TranscriptSegment {
+            TranscriptSegment(speakerId: sp.id, text: text, startTime: start, endTime: end,
+                              source: mic ? .localMicrophone : .remoteCall)
+        }
+
+        // 1. Duplicated seam words on digital ("street. in the street") must not fool the edit-distance alignment.
+        let sys1 = seg(host, "The animal didn't cross the street.", 320.22, 321.98)
+        let sys2 = seg(host, "in the street because it was too tired.", 322.06, 324.30)
+        let micSpan = seg(room1, "The animal didn't cross the street because it was too", 320.22, 323.18, mic: true)
+
+        // 2. Cut-word suffix fragment ("For it." vs "that came before it.") adjacent to a known echo from the same mic speaker.
+        let sysAnchor = seg(host, "And to predict the next token well, the model has to understand everything that", 90.02, 94.98)
+        let micAnchor = seg(room1, "And to predict the next token well, the model has to understand everything that", 90.05, 95.10, mic: true)
+        let sysBefore = seg(host, "that came before it.", 95.18, 96.38)
+        let micCut = seg(room1, "For it.", 95.74, 96.38, mic: true)
+
+        // 3. Trailing single-word echo whose timestamp runs slightly past the digital segment, adjacent to a known echo.
+        let sysCalc = seg(host, "What gets corrected are the numbers inside it that decide how every value is calculated.", 434.50, 442.90)
+        let micCalcAnchor = seg(room1, "What gets corrected are the numbers inside it that decide how every value is", 434.55, 442.80, mic: true)
+        let micCalcTail = seg(room1, "calculated.", 442.86, 443.82, mic: true)
+
+        // 4. An independent speaker repeating a single trailing word WITHOUT adjacent echoes must survive.
+        let independentRepeat = seg(room2, "calculated.", 442.86, 443.82, mic: true)
+
+        var meeting = MeetingRecord(
+            speakers: [host, room1, room2],
+            segments: [sysAnchor, micAnchor, sysBefore, micCut, sys1, micSpan, sys2, sysCalc, micCalcAnchor, micCalcTail, independentRepeat]
+                .sorted { $0.startTime < $1.startTime }
+        )
+        meeting.hidePlaybackEchoes()
+        #expect(meeting.segments.map(\.id) == [sysAnchor.id, sysBefore.id, sys1.id, sys2.id, sysCalc.id, independentRepeat.id])
+    }
 }

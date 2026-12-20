@@ -139,24 +139,26 @@ struct PlaybackPhrase {
             next[0] = i + 1
             nextOrigin[0] = 0
             for j in reference.indices {
-                if word == reference[j] {
-                    next[j + 1] = prev[j]
-                    nextOrigin[j + 1] = prevOrigin[j]
-                } else {
-                    let sub = prev[j]
-                    let del = prev[j + 1]
-                    let ins = next[j]
-                    if sub <= del && sub <= ins {
-                        next[j + 1] = sub + 1
-                        nextOrigin[j + 1] = prevOrigin[j]
-                    } else if del <= ins {
-                        next[j + 1] = del + 1
-                        nextOrigin[j + 1] = prevOrigin[j + 1]
-                    } else {
-                        next[j + 1] = ins + 1
-                        nextOrigin[j + 1] = nextOrigin[j]
-                    }
+                let diag = prev[j] + (word == reference[j] ? 0 : 1)
+                let diagOrigin = prevOrigin[j]
+                let del = prev[j + 1] + 1
+                let delOrigin = prevOrigin[j + 1]
+                let ins = next[j] + 1
+                let insOrigin = nextOrigin[j]
+                // Among equal-cost alignments, prefer the earlier origin so an exact
+                // prefix (e.g. "the animal didn't") is never traded for substitutions.
+                var bestCost = diag
+                var bestOrigin = diagOrigin
+                if del < bestCost || (del == bestCost && delOrigin < bestOrigin) {
+                    bestCost = del
+                    bestOrigin = delOrigin
                 }
+                if ins < bestCost || (ins == bestCost && insOrigin < bestOrigin) {
+                    bestCost = ins
+                    bestOrigin = insOrigin
+                }
+                next[j + 1] = bestCost
+                nextOrigin[j + 1] = bestOrigin
             }
             swap(&prev, &next)
             swap(&prevOrigin, &nextOrigin)
@@ -187,9 +189,19 @@ struct PlaybackPhrase {
                 bestRange = lo..<col
             }
         }
-        guard let matchedRange = bestRange,
-              bestCoverage >= (end - start) * (preview ? 0.38 : 0.60) else { return .none }
+        guard let matchedRange = bestRange else { return .none }
         let matchedReference = Array(reference[matchedRange])
+        let minCoverage = (end - start) * (preview ? 0.38 : 0.60)
+        if bestCoverage < minCoverage {
+            // A trailing single-word echo can carry a slightly longer timestamp tail than
+            // the digital line it echoes; require adjacent echo context before hiding it.
+            if !preview, errors == 0, localWords.count == 1,
+               !Self.protected.contains(localWords[0]), !Self.backchannels.contains(localWords[0]),
+               bestStrictCoverage > 0 || bestCoverage >= 0.20 {
+                return .needsContext
+            }
+            return .none
+        }
 
         if errors == 0 {
             if localWords.count >= 4 || (preview && localWords.count >= 2) { return .strong }
@@ -220,7 +232,11 @@ struct PlaybackPhrase {
         if errors == 1 && localWords.count == 2 {
             let pairMatches: (String, String) -> Bool = { exact, fuzzy in
                 matchedReference.contains(exact) && fuzzy.count >= 3 &&
-                    matchedReference.contains(where: { fuzzy.difference(from: $0).count == 1 })
+                    matchedReference.contains(where: {
+                        fuzzy.difference(from: $0).count == 1
+                            || ($0.count >= fuzzy.count + 1 && $0.count <= fuzzy.count + 3
+                                && ($0.hasSuffix(fuzzy) || $0.hasPrefix(fuzzy) || $0.hasSuffix(fuzzy + "e")))
+                    })
             }
             if pairMatches(localWords[1], localWords[0]) || pairMatches(localWords[0], localWords[1]) {
                 return .needsContext

@@ -117,4 +117,78 @@ struct CaptureScopeTests {
         meters.elapsedSeconds = 30
         #expect(meters.waitingForRemoteAudio)
     }
+
+    @MainActor @Test func captureModePersistsAndIgnoresLegacyPreference() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        defaults.set(false, forKey: "captureMicrophone")
+        let first = MeetingController(store: MeetingStore(directoryURL: directory), preferences: defaults,
+                                      systemTap: RecordingTap(), microphone: RecordingTap())
+        #expect(first.captureMode == .systemAndMic)
+        #expect(first.captureScopeDescription == "All System Audio + My Mic")
+
+        first.captureMode = .systemOnly
+        #expect(first.captureScopeDescription == "System Audio Only")
+        let second = MeetingController(store: MeetingStore(directoryURL: directory), preferences: defaults,
+                                       systemTap: RecordingTap(), microphone: RecordingTap())
+        #expect(second.captureMode == .systemOnly)
+
+        second.captureMode = .micOnly
+        let third = MeetingController(store: MeetingStore(directoryURL: directory), preferences: defaults,
+                                      systemTap: RecordingTap(), microphone: RecordingTap())
+        #expect(third.captureMode == .micOnly)
+        #expect(third.captureScopeDescription == "Microphone Only")
+    }
+
+    @MainActor
+    @Test(.enabled(if: modelsEnabled))
+    func singleSourceModesOnlyOpenTheirSelectedInput() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MeetingStore(directoryURL: directory)
+
+        // System Audio Only must work even when microphone permission is denied, and never touch the mic.
+        let sysTap = RecordingTap(), deniedMic = RecordingTap()
+        deniedMic.granted = false
+        let sysController = MeetingController(store: store, systemTap: sysTap, microphone: deniedMic)
+        sysController.captureMode = .systemOnly
+        sysController.startLiveConferenceCall()
+        var deadline = Date().addingTimeInterval(25)
+        while !sysController.phase.isRecording && Date() < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(sysController.phase == .recording(.liveCall))
+        #expect(sysController.isRemoteTapActive && !sysController.isMicCaptureActive)
+        #expect(sysTap.starts == 1 && deniedMic.starts == 0)
+        #expect(sysController.selectedMeeting?.sourceName == "System Audio Only")
+        sysController.pauseRecording()
+        sysController.resumeRecording()
+        #expect(sysController.phase == .recording(.liveCall) && sysTap.starts == 2 && deniedMic.starts == 0)
+        sysController.stopRecording()
+        deadline = Date().addingTimeInterval(25)
+        while sysController.phase != .idle && Date() < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(sysController.phase == .idle && sysController.errorBanner == nil)
+
+        // Microphone Only must never open the system audio tap.
+        let unusedTap = RecordingTap(), mic = RecordingTap()
+        let micController = MeetingController(store: store, systemTap: unusedTap, microphone: mic)
+        micController.captureMode = .micOnly
+        micController.startLiveConferenceCall()
+        deadline = Date().addingTimeInterval(25)
+        while !micController.phase.isRecording && Date() < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(micController.phase == .recording(.liveCall))
+        #expect(!micController.isRemoteTapActive && micController.isMicCaptureActive)
+        #expect(unusedTap.starts == 0 && mic.starts == 1)
+        #expect(micController.selectedMeeting?.sourceName == "Microphone Only")
+        micController.pauseRecording()
+        micController.resumeRecording()
+        #expect(micController.phase == .recording(.liveCall) && unusedTap.starts == 0 && mic.starts == 2)
+        micController.stopRecording()
+        deadline = Date().addingTimeInterval(25)
+        while micController.phase != .idle && Date() < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(micController.phase == .idle && micController.errorBanner == nil)
+    }
 }

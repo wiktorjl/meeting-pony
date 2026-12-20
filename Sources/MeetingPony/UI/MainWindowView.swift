@@ -371,7 +371,8 @@ struct MainWindowView: View {
 
                 HStack(spacing: 5) {
                     HardwareLED(color: paused ? AppTheme.ledAmber : AppTheme.ledMint, isOn: true, size: 5)
-                    Text(controller.phase == .recording(.liveCall) || controller.phase == .paused(.liveCall) ? "SYS + MIC" : "FILE")
+                    Text(controller.phase == .recording(.liveCall) || controller.phase == .paused(.liveCall)
+                         ? controller.activeCaptureMode.shortLabel : "FILE")
                         .font(AppTheme.monoLabel(9, weight: .bold))
                         .foregroundStyle(paused ? AppTheme.ledAmber : AppTheme.ledMint)
                 }
@@ -424,9 +425,10 @@ struct MainWindowView: View {
                     .frame(height: 25)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
-                .help("Record all system audio and your microphone, even when muted in a call (⌘R)")
+                .help(controller.captureMode.recordHelpText)
 
                 Spacer(minLength: 4)
+                captureModeMenu(height: 25)
                 languageMenu
             }
         }
@@ -575,8 +577,9 @@ struct MainWindowView: View {
                     .frame(height: 26)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
-                .help("Record all system audio and your microphone, even when muted in a call (⌘R)")
+                .help(controller.captureMode.recordHelpText)
 
+                captureModeMenu(height: 26)
                 languageMenu
             }
 
@@ -1026,6 +1029,39 @@ struct MainWindowView: View {
         return String(lang.shortName.prefix(2)).uppercased()
     }
 
+    private func captureModeMenu(height: CGFloat) -> some View {
+        let mode = controller.captureMode
+        return Menu {
+            Picker("Audio Source", selection: $controller.captureMode) {
+                ForEach(AudioCaptureMode.allCases) { option in
+                    Label(option.menuTitle, systemImage: option.icon).tag(option)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: mode.icon)
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(AppTheme.inkSecondary)
+                Text(mode.shortLabel)
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.4)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7.5, weight: .bold))
+                    .foregroundStyle(AppTheme.inkTertiary)
+            }
+            .foregroundStyle(AppTheme.ink)
+            .padding(.horizontal, 8)
+            .frame(height: height)
+        }
+        .menuStyle(.button)
+        .buttonStyle(HardwareKeyButtonStyle())
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Audio source: \(mode.description)")
+    }
+
     private var languageMenu: some View {
         let current = controller.selectedLanguage
         let showArrowEN = !current.isEnglish && controller.liveTranslateToEnglish && current.translationState.canTranslateToEnglish
@@ -1176,7 +1212,7 @@ struct MainWindowView: View {
             .transition(.move(edge: .top).combined(with: .opacity))
         }
 
-        if controller.phase == .recording(.liveCall) {
+        if controller.phase == .recording(.liveCall) && controller.isRemoteTapActive {
             CallAudioNotice(meters: controller.meters, horizontalPadding: pad)
         }
 
