@@ -1270,20 +1270,21 @@ struct ToastPill: View {
 struct DeckWindowAccessor: NSViewRepresentable {
     let isCompactMode: Bool
     let floatOnTop: Bool
+    let title: String
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
-            context.coordinator.attach(to: view.window, isCompact: isCompactMode, floatOnTop: floatOnTop)
+            context.coordinator.attach(to: view.window, isCompact: isCompactMode, floatOnTop: floatOnTop, title: title)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async {
-            context.coordinator.update(window: nsView.window, isCompact: isCompactMode, floatOnTop: floatOnTop)
+            context.coordinator.update(window: nsView.window, isCompact: isCompactMode, floatOnTop: floatOnTop, title: title)
         }
     }
 
@@ -1293,25 +1294,27 @@ struct DeckWindowAccessor: NSViewRepresentable {
         private var savedExpandedSize = NSSize(width: 960, height: 640)
         private var savedCompactSize = NSSize(width: 360, height: 540)
 
-        func attach(to window: NSWindow?, isCompact: Bool, floatOnTop: Bool) {
+        func attach(to window: NSWindow?, isCompact: Bool, floatOnTop: Bool, title: String) {
             guard let window else { return }
             let id = ObjectIdentifier(window)
             if configuredWindowID != id {
                 configuredWindowID = id
                 window.titlebarAppearsTransparent = true
-                window.titleVisibility = .hidden
+                window.titleVisibility = .visible
                 window.isMovableByWindowBackground = true
-                window.backgroundColor = NSColor(red: 0x0C / 255.0, green: 0x0E / 255.0, blue: 0x12 / 255.0, alpha: 1.0)
-                window.standardWindowButton(.closeButton)?.superview?.wantsLayer = true
+                window.backgroundColor = NSColor(red: 0x1A / 255.0, green: 0x1D / 255.0, blue: 0x24 / 255.0, alpha: 1.0)
                 applyConstraints(window: window, isCompact: isCompact)
                 lastCompact = isCompact
+            }
+            if window.title != title {
+                window.title = title
             }
             window.level = floatOnTop ? .floating : .normal
         }
 
-        func update(window: NSWindow?, isCompact: Bool, floatOnTop: Bool) {
+        func update(window: NSWindow?, isCompact: Bool, floatOnTop: Bool, title: String) {
             guard let window else { return }
-            attach(to: window, isCompact: isCompact, floatOnTop: floatOnTop)
+            attach(to: window, isCompact: isCompact, floatOnTop: floatOnTop, title: title)
             window.level = floatOnTop ? .floating : .normal
 
             guard lastCompact != isCompact else { return }
@@ -1344,10 +1347,10 @@ struct DeckWindowAccessor: NSViewRepresentable {
 
         private func applyConstraints(window: NSWindow, isCompact: Bool) {
             if isCompact {
-                window.minSize = NSSize(width: 332, height: 420)
+                window.minSize = NSSize(width: 344, height: 420)
                 window.maxSize = NSSize(width: 520, height: 1200)
             } else {
-                window.minSize = NSSize(width: 760, height: 480)
+                window.minSize = NSSize(width: 820, height: 480)
                 window.maxSize = NSSize(width: 4000, height: 3000)
             }
         }

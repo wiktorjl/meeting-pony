@@ -208,7 +208,8 @@ struct MainWindowView: View {
                 .zIndex(20)
             }
         }
-        .background(DeckWindowAccessor(isCompactMode: isCompactMode, floatOnTop: floatOnTop))
+        .navigationTitle(nativeWindowTitle)
+        .background(DeckWindowAccessor(isCompactMode: isCompactMode, floatOnTop: floatOnTop, title: nativeWindowTitle))
         .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.86), value: toast)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.errorBanner != nil)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.interruptionBanner != nil)
@@ -287,14 +288,9 @@ struct MainWindowView: View {
 
     private var compactCallStack: some View {
         VStack(spacing: 5) {
-            // MODULE 1: Head Deck (Winamp Grooved Titlebar + Recessed CRT LCD + Transport Keys)
+            // MODULE 1: Head Deck (Recessed CRT LCD + Transport Keys)
             DeckModule(cornerRadius: 4.5) {
                 VStack(spacing: 0) {
-                    windowTitleStrip(
-                        title: "MEETING PONY",
-                        isCompact: true
-                    )
-
                     CompactHeadOLED(
                         controller: controller,
                         meters: controller.meters,
@@ -454,7 +450,7 @@ struct MainWindowView: View {
 
     @ViewBuilder
     private var compactTransportStrip: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             switch controller.phase {
             case .recording, .paused:
                 let paused = controller.phase.isPaused
@@ -473,6 +469,7 @@ struct MainWindowView: View {
                     .frame(height: 25)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+                .fixedSize()
                 .help("Stop recording (⌘R)")
 
                 Button {
@@ -481,76 +478,83 @@ struct MainWindowView: View {
                     Image(systemName: paused ? "play.fill" : "pause.fill")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(paused ? AppTheme.ledAmber : AppTheme.ink)
-                        .frame(width: 28, height: 25)
+                        .frame(width: 26, height: 25)
                 }
                 .buttonStyle(HardwareKeyButtonStyle())
+                .fixedSize()
                 .help(paused ? "Resume recording (⇧⌘P)" : "Pause recording (⇧⌘P)")
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 3)
 
-                HStack(spacing: 5) {
-                    HardwareLED(color: paused ? AppTheme.ledAmber : AppTheme.ledMint, isOn: true, size: 5)
+                HStack(spacing: 4) {
+                    HardwareLED(color: paused ? AppTheme.ledAmber : AppTheme.ledMint, isOn: true, size: 4.5)
                     Text(controller.phase == .recording(.liveCall) || controller.phase == .paused(.liveCall)
                          ? controller.activeCaptureMode.shortLabel : "FILE")
-                        .font(AppTheme.monoLabel(9, weight: .bold))
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
                         .foregroundStyle(paused ? AppTheme.ledAmber : AppTheme.ledMint)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6.5)
                 .frame(height: 25)
-                .recessedWell(cornerRadius: 4)
+                .recessedWell(cornerRadius: 3)
+                .fixedSize()
 
             case .starting:
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("STARTING…")
-                        .font(AppTheme.monoLabel(9.5, weight: .semibold))
+                        .font(AppTheme.monoLabel(9, weight: .semibold))
                         .foregroundStyle(AppTheme.inkSecondary)
                 }
-                Spacer()
+                Spacer(minLength: 3)
                 if controller.canCancelStart {
                     Button {
                         controller.cancelStart()
                     } label: {
                         Text("CANCEL")
-                            .font(AppTheme.monoLabel(9.5, weight: .bold))
+                            .font(AppTheme.monoLabel(9, weight: .bold))
                             .foregroundStyle(AppTheme.ink)
-                            .padding(.horizontal, 9)
+                            .padding(.horizontal, 8)
                             .frame(height: 25)
                     }
                     .buttonStyle(HardwareKeyButtonStyle())
+                    .fixedSize()
                 }
 
             case .finalizing:
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("SAVING…")
-                        .font(AppTheme.monoLabel(9.5, weight: .semibold))
+                        .font(AppTheme.monoLabel(9, weight: .semibold))
                         .foregroundStyle(AppTheme.inkSecondary)
                 }
-                Spacer()
+                Spacer(minLength: 3)
 
             case .idle:
                 Button {
                     controller.startLiveConferenceCall()
                 } label: {
-                    HStack(spacing: 5) {
-                        Circle().fill(.white).frame(width: 6, height: 6)
+                    HStack(spacing: 4.5) {
+                        Circle().fill(.white).frame(width: 5.5, height: 5.5)
                         Text("REC")
                             .font(AppTheme.monoLabel(9.5, weight: .bold))
                             .tracking(0.6)
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .frame(height: 25)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
                 .fixedSize()
                 .help(controller.captureMode.recordHelpText)
 
-                Spacer(minLength: 4)
                 captureModeMenu(height: 25)
                 languageMenu
+                Spacer(minLength: 3)
             }
+
+            deckPinButton(height: 25)
+            deckModeToggleButton(isCompact: true, height: 25)
         }
     }
 
@@ -563,11 +567,6 @@ struct MainWindowView: View {
 
         return DeckModule(cornerRadius: 5) {
             VStack(spacing: 0) {
-                windowTitleStrip(
-                    title: expandedWindowTitle,
-                    isCompact: false
-                )
-
                 expandedControlDeck
 
                 EtchedSeam(axis: .horizontal)
@@ -591,13 +590,16 @@ struct MainWindowView: View {
         .onChange(of: selectedProfileID) { _, _ in historySearch = "" }
     }
 
-    private var expandedWindowTitle: String {
-        if showVoices { return "MEETING PONY · SAVED VOICES" }
+    private var nativeWindowTitle: String {
+        if isCompactMode {
+            return "Meeting Pony"
+        }
+        if showVoices { return "Meeting Pony — Saved Voices" }
         if let meeting = selectedMeeting {
             let dur = meeting.durationSeconds > 0 ? " · \(meeting.formattedDuration)" : ""
-            return "\(meeting.title.uppercased())\(dur)"
+            return "\(meeting.title)\(dur)"
         }
-        return "MEETING PONY"
+        return "Meeting Pony"
     }
 
     private var expandedControlDeck: some View {
@@ -692,7 +694,7 @@ struct MainWindowView: View {
 
             Spacer(minLength: 4)
 
-            // Right: Mode Rack Switches + Export Keycap
+            // Right: Mode Rack Switches + Export + Window Utility Keys (Pin & Mini)
             if !showVoices, let meeting = selectedMeeting {
                 HStack(spacing: 4) {
                     modeSwitchButton(.transcript, badge: nil)
@@ -701,7 +703,16 @@ struct MainWindowView: View {
                 }
 
                 exportMenu(for: meeting)
+
+                EtchedSeam(axis: .vertical)
+                    .frame(height: 18)
             }
+
+            HStack(spacing: 4) {
+                deckPinButton(height: 28)
+                deckModeToggleButton(isCompact: false, height: 28)
+            }
+            .fixedSize()
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -715,6 +726,47 @@ struct MainWindowView: View {
         .overlay(alignment: .top) {
             Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
         }
+    }
+
+    private func deckPinButton(height: CGFloat) -> some View {
+        Button {
+            floatOnTop.toggle()
+        } label: {
+            HStack(spacing: 3.5) {
+                HardwareLED(color: AppTheme.signalOrange, isOn: floatOnTop, size: 4.5)
+                Image(systemName: floatOnTop ? "pin.fill" : "pin")
+                    .font(.system(size: 8.5, weight: .bold))
+            }
+            .foregroundStyle(floatOnTop ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+            .padding(.horizontal, 7)
+            .frame(height: height)
+        }
+        .buttonStyle(HardwareKeyButtonStyle(variant: floatOnTop ? .active : .standard))
+        .fixedSize()
+        .help(floatOnTop ? "Unpin window from floating above other apps" : "Pin window to float above other apps")
+        .accessibilityLabel(floatOnTop ? "Unpin window from floating on top" : "Float window on top")
+    }
+
+    private func deckModeToggleButton(isCompact: Bool, height: CGFloat) -> some View {
+        Button {
+            animateIfAllowed(.easeOut(duration: 0.15)) {
+                isCompactMode.toggle()
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: isCompact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 8, weight: .bold))
+                Text(isCompact ? "FULL" : "MINI")
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                    .tracking(0.6)
+            }
+            .foregroundStyle(Color(hex: "#FFA263"))
+            .padding(.horizontal, 7)
+            .frame(height: height)
+        }
+        .buttonStyle(HardwareKeyButtonStyle(variant: .active))
+        .fixedSize()
+        .help(isCompact ? "Expand to full review mode (⇧⌘M)" : "Switch to compact call deck (⇧⌘M)")
     }
 
     private func modeSwitchButton(_ tab: DeckDetailTab, badge: String?) -> some View {
@@ -748,90 +800,6 @@ struct MainWindowView: View {
         .buttonStyle(HardwareKeyButtonStyle(variant: isActive ? .active : .standard))
         .lineLimit(1)
         .fixedSize()
-    }
-
-    // MARK: - Window Title Strip (Authentic Winamp 2.x Grooved Steel Titlebar)
-
-    private func windowTitleStrip(title: String, isCompact: Bool) -> some View {
-        let isLiveActive = controller.phase.isRecording
-        return HStack(spacing: 6) {
-            // Crisp clearance for native macOS traffic lights
-            Spacer()
-                .frame(width: 64)
-
-            WinampTitleGrooves(active: isLiveActive, stripeCount: 3)
-                .frame(minWidth: isCompact ? 10 : 28)
-
-            Text(title)
-                .font(AppTheme.monoLabel(9.5, weight: .bold))
-                .tracking(1.2)
-                .foregroundStyle(isLiveActive ? AppTheme.oledInk : Color(hex: "#C8D0DE"))
-                .shadow(color: .black.opacity(0.85), radius: 0, x: 0, y: 1)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
-
-            WinampTitleGrooves(active: isLiveActive, stripeCount: 3)
-                .frame(minWidth: isCompact ? 10 : 28)
-
-            HStack(spacing: 4) {
-                Button {
-                    floatOnTop.toggle()
-                } label: {
-                    HStack(spacing: 3.5) {
-                        HardwareLED(color: AppTheme.signalOrange, isOn: floatOnTop, size: 4.5)
-                        if isCompact {
-                            Image(systemName: floatOnTop ? "pin.fill" : "pin")
-                                .font(.system(size: 7.5, weight: .bold))
-                        } else {
-                            Text("PIN")
-                                .font(AppTheme.monoLabel(8, weight: .bold))
-                                .tracking(0.5)
-                        }
-                    }
-                    .foregroundStyle(floatOnTop ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
-                    .padding(.horizontal, isCompact ? 5 : 6)
-                    .frame(height: 18)
-                }
-                .buttonStyle(HardwareKeyButtonStyle(variant: floatOnTop ? .active : .standard, cornerRadius: 2.5))
-                .help(floatOnTop ? "Unpin window from floating on top" : "Float window above other apps")
-
-                Button {
-                    animateIfAllowed(.easeOut(duration: 0.15)) {
-                        isCompactMode.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: isCompact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
-                            .font(.system(size: 8, weight: .bold))
-                        Text(isCompact ? "FULL" : "MINI")
-                            .font(AppTheme.monoLabel(8, weight: .bold))
-                            .tracking(0.6)
-                    }
-                    .foregroundStyle(Color(hex: "#FFA263"))
-                    .padding(.horizontal, 6)
-                    .frame(height: 18)
-                }
-                .buttonStyle(HardwareKeyButtonStyle(variant: .active, cornerRadius: 2.5))
-                .help(isCompact ? "Expand to full review mode (⇧⌘M)" : "Switch to compact call deck (⇧⌘M)")
-            }
-            .fixedSize()
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 28)
-        .background(
-            LinearGradient(
-                colors: [AppTheme.moduleBarTop, AppTheme.moduleBarBottom],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.16)).frame(height: 1)
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(AppTheme.seam).frame(height: 1)
-        }
     }
 
     // MARK: - Left Archive & Voices Rail (Expanded Mode — Winamp Playlist Aesthetic)
