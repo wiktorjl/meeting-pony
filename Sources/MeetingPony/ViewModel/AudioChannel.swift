@@ -14,11 +14,97 @@ final class LiveInputGate: Sendable {
     }
 }
 
+/// Aligns live inputs (system audio and microphone) onto one shared recording timeline
+/// before buffers fan out to speech recognition and speaker attribution.
+///
+/// Handles late-starting devices, pauses/resumes (excluding paused time from the recording),
+/// and long (>60 s) input outages without truncating silence.
+final class RecordingClock: @unchecked Sendable {
+    let sampleRate: Double
+    /// Minimum shortfall (in frames) before inserting silence, avoiding spurious padding on
+    /// minor callback jitter or resampler filter delay (~20 ms at 16 kHz).
+    let minGapFrames: Int
+
+    private let lock = NSLock()
+    private var baseFrames: Int = 0
+    private var epoch: TimeInterval = 0
+    private var isOpen = false
+    private var frames: [AudioChannel.Kind: Int] = [:]
+
+    init(sampleRate: Double = 16_000, minGapFrames: Int = 320) {
+        self.sampleRate = sampleRate
+        self.minGapFrames = minGapFrames
+    }
+
+    /// Opens (or reopens after a pause) the shared timeline at `uptime`.
+    /// Time elapsed while paused is excluded; the timeline resumes from the furthest channel
+    /// position emitted so far.
+    func open(at uptime: TimeInterval) {
+        lock.withLock {
+            baseFrames = max(baseFrames, frames.values.max() ?? 0)
+            epoch = uptime
+            isOpen = true
+        }
+    }
+
+    /// Marks the clock paused, freezing the timeline base at the furthest channel position so
+    /// pause duration is never counted as elapsed audio time.
+    func pause() {
+        lock.withLock {
+            baseFrames = max(baseFrames, frames.values.max() ?? 0)
+            isOpen = false
+        }
+    }
+
+    /// Resets all timeline state for a new recording session.
+    func reset() {
+        lock.withLock {
+            baseFrames = 0
+            epoch = 0
+            isOpen = false
+            frames.removeAll()
+        }
+    }
+
+    /// Total frames accounted for on `channel` so far.
+    func frameCount(for channel: AudioChannel.Kind) -> Int {
+        lock.withLock { frames[channel, default: 0] }
+    }
+
+    /// Returns the number of silence frames `channel` needs before a buffer of `frameCount`
+    /// samples captured at `hostTime`, advancing `channel`'s timeline position by `gap + frameCount`.
+    func missing(for channel: AudioChannel.Kind, hostTime: TimeInterval, frameCount: Int) -> Int {
+        guard frameCount > 0 else { return 0 }
+        return lock.withLock {
+            let have = frames[channel, default: 0]
+            guard hostTime.isFinite else {
+                frames[channel] = have + frameCount
+                return 0
+            }
+            if !isOpen {
+                baseFrames = max(baseFrames, frames.values.max() ?? 0)
+                epoch = hostTime
+                isOpen = true
+            }
+            let want = baseFrames + Int(((hostTime - epoch) * sampleRate).rounded())
+            let shortfall = want - have
+            let gap = shortfall > minGapFrames ? shortfall : 0
+            frames[channel] = have + gap + frameCount
+            return gap
+        }
+    }
+
+    /// Convenience overload keyed by `mic: Bool`.
+    func missing(mic: Bool, hostTime: TimeInterval, count: Int) -> Int {
+        missing(for: mic ? .microphone : .call, hostTime: hostTime, frameCount: count)
+    }
+}
+
 /// One input of a recording (the call's audio or your microphone) and what processes it:
 /// speech recognition, speaker attribution, its level meter and its live caption row.
 @MainActor
 final class AudioChannel {
-    enum Kind { case call, microphone }
+    enum Kind: Hashable, Sendable { case call, microphone }
 
     let kind: Kind
     let diarizer = VoiceDiarizer()
@@ -66,12 +152,38 @@ final class AudioChannel {
         interruptionMessage = nil
     }
 
+    /// Flushes buffered speaker-activity audio when pausing so tail words of an interrupted
+    /// sentence are attributed accurately without advancing the shared recording timeline.
+    nonisolated func flushForPause() {
+        diarizer.flushForPause()
+    }
+
     /// Hands each captured buffer to the meter, the recognizer and the speaker model. It runs on
     /// the capture's delivery queue, so it only uses objects that are safe to use there.
-    nonisolated func sink(for transcriber: LiveTranscriber, echo: AcousticEchoDetector? = nil) -> @Sendable (CapturedAudio) -> Void {
-        let meter = meter, diarizer = diarizer, mic = kind == .microphone
+    nonisolated func sink(for transcriber: LiveTranscriber, echo: AcousticEchoDetector? = nil, clock: RecordingClock? = nil) -> @Sendable (CapturedAudio) -> Void {
+        let meter = meter, diarizer = diarizer, kind = kind, mic = kind == .microphone
         return { audio in
             meter.push(audio.level)
+            if let clock {
+                let sampleRate = audio.buffer.format.sampleRate > 0 ? audio.buffer.format.sampleRate : clock.sampleRate
+                let chunkCapacity = max(1, Int(sampleRate.rounded()))
+                var gap = clock.missing(for: kind, hostTime: audio.hostTime, frameCount: Int(audio.buffer.frameLength))
+                let from = audio.hostTime - Double(gap) / sampleRate
+                var sent = 0
+                while gap > 0 {
+                    let count = min(gap, chunkCapacity)
+                    guard let silence = AVAudioPCMBuffer(pcmFormat: audio.buffer.format, frameCapacity: AVAudioFrameCount(count)),
+                          let dst = silence.floatChannelData?[0] else { break }
+                    dst.update(repeating: 0, count: count)
+                    silence.frameLength = AVAudioFrameCount(count)
+                    transcriber.appendBuffer(silence, capturedAt: from + Double(sent) / sampleRate)
+                    diarizer.appendAudio(silence)
+                    gap -= count
+                    sent += count
+                }
+            }
+            // Only real captured audio goes to the echo detector so synthetic silence never
+            // perturbs acoustic delay matching.
             echo?.append(audio, microphone: mic)
             transcriber.appendBuffer(audio.buffer, capturedAt: audio.hostTime)
             diarizer.appendAudio(audio.buffer)

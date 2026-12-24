@@ -3,18 +3,79 @@ import AppKit
 import Foundation
 import SwiftUI
 
+private enum AppLifecycle {
+    static var instanceLock: InstanceLock?
+}
+
+@MainActor
+final class MeetingPonyAppDelegate: NSObject, NSApplicationDelegate {
+    weak var controller: MeetingController?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller else { return .terminateNow }
+
+        if controller.phase != .idle {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Stop recording and quit?"
+            alert.informativeText = "A recording or import is in progress. Meeting Pony will finish saving the last words before quitting."
+            alert.addButton(withTitle: "Finish & Quit")
+            alert.addButton(withTitle: "Cancel")
+
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                return .terminateCancel
+            }
+
+            Task { @MainActor in
+                let saveErrors = await controller.finishAndFlushForQuit(timeout: .seconds(8))
+                if !saveErrors.isEmpty || controller.hasPendingFailedSaves {
+                    let quitAnyway = Self.confirmQuitDespiteSaveErrors(controller.saveErrorBanner)
+                    sender.reply(toApplicationShouldTerminate: quitAnyway)
+                } else {
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
+            }
+            return .terminateLater
+        }
+
+        let errors = controller.flushPendingSavesForQuit()
+        if !errors.isEmpty || controller.hasPendingFailedSaves {
+            return Self.confirmQuitDespiteSaveErrors(controller.saveErrorBanner) ? .terminateNow : .terminateCancel
+        }
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        _ = controller?.flushPendingSavesForQuit()
+        AppLifecycle.instanceLock?.release()
+        AppLifecycle.instanceLock = nil
+    }
+
+    private static func confirmQuitDespiteSaveErrors(_ detail: String?) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Some changes couldn’t be saved"
+        alert.informativeText = detail ?? "Meeting Pony couldn’t save all pending changes to disk. Quitting now may lose unsaved changes."
+        alert.addButton(withTitle: "Quit Anyway")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
 struct MeetingPonyApp: App {
-    @StateObject private var controller = MeetingController(preferences: .standard)
+    @NSApplicationDelegateAdaptor(MeetingPonyAppDelegate.self) private var appDelegate
+    @StateObject private var controller = MeetingController(preferences: .standard, loadAsync: true)
     @AppStorage("deckCompactMode") private var isCompactMode = false
     @AppStorage("deckFloatOnTop") private var floatOnTop = false
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         WindowGroup("Meeting Pony", id: "main") {
-            MainWindowView(controller: controller)
+            MainWindowView(controller: boundController)
                 .preferredColorScheme(.dark)
                 .tint(AppTheme.signalOrange)
                 .onAppear {
+                    appDelegate.controller = controller
                     controller.prepareTranscriptionModel()
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
@@ -108,26 +169,33 @@ struct MeetingPonyApp: App {
             }
             Button("Quit Meeting Pony") { NSApp.terminate(nil) }
         } label: {
-            MenuBarStatusLabel(meters: controller.meters, phase: controller.phase)
+            MenuBarStatusLabel(clock: boundController.meters.clock, phase: boundController.phase)
         }
+    }
+
+    private var boundController: MeetingController {
+        if appDelegate.controller !== controller {
+            appDelegate.controller = controller
+        }
+        return controller
     }
 }
 
 private struct MenuBarStatusLabel: View {
-    @ObservedObject var meters: LiveMeters
+    @ObservedObject var clock: LiveClock
     let phase: RecordingPhase
 
     var body: some View {
         if phase.isRecording {
             HStack(spacing: 4) {
                 Image(systemName: "record.circle.fill")
-                Text(formatClock(meters.elapsedSeconds))
+                Text(formatClock(clock.wholeSeconds))
                     .monospacedDigit()
             }
         } else if phase.isPaused {
             HStack(spacing: 4) {
                 Image(systemName: "pause.circle.fill")
-                Text(formatClock(meters.elapsedSeconds))
+                Text(formatClock(clock.wholeSeconds))
                     .monospacedDigit()
             }
         } else {
@@ -135,8 +203,8 @@ private struct MenuBarStatusLabel: View {
         }
     }
 
-    private func formatClock(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
+    private func formatClock(_ totalSeconds: Int) -> String {
+        let total = max(0, totalSeconds)
         let m = total / 60
         let s = total % 60
         return String(format: "%02d:%02d", m, s)
@@ -326,5 +394,17 @@ if Diagnostics.isEnabled, let i = CommandLine.arguments.firstIndex(of: "--embed-
 } else if Diagnostics.isEnabled, CommandLine.arguments.contains("--verify-pipeline") {
     PipelineVerifier.runAndExit()
 } else {
+    if Diagnostics.environment("MEETINGPONY_DISABLE_INSTANCE_LOCK") != "1" {
+        let lockDirectory = MeetingStore.defaultRootDirectoryURL
+        if let lock = InstanceLock.acquire(in: lockDirectory) {
+            AppLifecycle.instanceLock = lock
+        } else {
+            if let pid = InstanceLock.holderPID(in: lockDirectory),
+               let running = NSRunningApplication(processIdentifier: pid) {
+                _ = running.activate()
+            }
+            exit(0)
+        }
+    }
     MeetingPonyApp.main()
 }

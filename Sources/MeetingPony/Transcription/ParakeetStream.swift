@@ -518,6 +518,15 @@ final class ParakeetStream: Sendable {
                 }
             }
 
+            /// Retry once on a transient decode glitch before failing over to Apple Speech.
+            func decodeGlobalWithRetry(_ samples: [Float], origin: Double) async throws -> [TimedWord] {
+                do {
+                    return try await decodeGlobal(samples, origin: origin)
+                } catch {
+                    return try await decodeGlobal(samples, origin: origin)
+                }
+            }
+
             /// Retries a speech-bearing blank gap using a shifted sub-window cut so
             /// Parakeet TDT's knife-edge blank cuts recover without losing seconds of speech.
             func recoverBlankGap(_ gap: Range<Double>, in window: SpeechWindows.Window) async throws -> [TimedWord] {
@@ -536,7 +545,7 @@ final class ParakeetStream: Sendable {
                     slice = [Float](repeating: 0, count: pad) + slice
                     origin -= Double(pad) / Double(SpeechWindows.sampleRate)
                 }
-                let recovered = try await decodeGlobal(slice, origin: origin)
+                let recovered = try await decodeGlobalWithRetry(slice, origin: origin)
                 return recovered.filter {
                     let mid = ($0.start + $0.end) / 2
                     return mid >= gap.lowerBound - 0.12 && mid <= gap.upperBound + 0.12
@@ -548,7 +557,7 @@ final class ParakeetStream: Sendable {
                 let uncommittedSlice = window.samples[min(uncommittedStartIdx, window.samples.count)...]
                 let silent = !uncommittedSlice.contains { abs($0) > 0.00001 }
                 do {
-                    var globalWords = silent ? [] : try await decodeGlobal(window.samples, origin: window.start)
+                    var globalWords = silent ? [] : try await decodeGlobalWithRetry(window.samples, origin: window.start)
                     let hasLeftOverlap = window.commitStartFrame > window.firstFrame
                     if hasLeftOverlap {
                         globalWords = ParakeetSeam.trimOverlap(
@@ -585,7 +594,7 @@ final class ParakeetStream: Sendable {
                         if !gaps.isEmpty {
                             var spliced = committed
                             for gap in gaps.prefix(2) {
-                                let recovered = try await recoverBlankGap(gap, in: window)
+                                let recovered = (try? await recoverBlankGap(gap, in: window)) ?? []
                                 if !recovered.isEmpty {
                                     spliced.append(contentsOf: recovered)
                                 } else {

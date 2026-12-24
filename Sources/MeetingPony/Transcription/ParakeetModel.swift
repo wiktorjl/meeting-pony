@@ -2,13 +2,24 @@ import FluidAudio
 import Foundation
 
 /// Share the compiled weights. Each input owns its own manager and decoder state.
+///
+/// Note (model pinning): Unlike `SpeakerActivityModelPin` for Nemotron 3, Parakeet Ultra
+/// does not have a verified Hugging Face commit/SHA-256 manifest in this repository yet.
+/// Do not add unverified hashes here, as mismatched checksums would invalidate valid user caches.
 actor ParakeetModel {
     static let shared = ParakeetModel()
     private static let version = AsrModelVersion.ultra
-    private static let directory = AsrModels.defaultCacheDirectory(for: version)
+    static let cacheDirectory = AsrModels.defaultCacheDirectory(for: version)
     private var loading: Task<AsrModels, Error>?
+    private var lastLoadFailed = false
 
-    static var installed: Bool { AsrModels.modelsExist(at: directory, version: version) }
+    static var installed: Bool { AsrModels.modelsExist(at: cacheDirectory, version: version) }
+
+    /// Deletes a damaged or partial cached model directory so a retry downloads clean weights.
+    static func removeCache(at directory: URL = ParakeetModel.cacheDirectory, fileManager: FileManager = .default) {
+        guard fileManager.fileExists(atPath: directory.path) else { return }
+        try? fileManager.removeItem(at: directory)
+    }
 
     // Ultra has the same 25 languages as Parakeet v3. FluidAudio's script
     // filter also accepts languages outside that set, so check both.
@@ -22,22 +33,46 @@ actor ParakeetModel {
 
     /// Only app setup and the opt-in benchmark may download weights. A live
     /// session never waits for the network or changes engines after a download.
+    ///
+    /// When `download` is true and a previous load failed (or `forceRedownload` is set),
+    /// any corrupted or truncated cached files are removed before re-downloading.
     @discardableResult
-    func prepare(download: Bool) async throws -> AsrModels {
+    func prepare(download: Bool, forceRedownload: Bool = false) async throws -> AsrModels {
         if let loading { return try await loading.value }
+        let shouldCleanCache = download && (forceRedownload || lastLoadFailed)
         let task = Task.detached(priority: .userInitiated) {
+            if shouldCleanCache {
+                Self.removeCache()
+            }
             if download && !Self.installed {
                 return try await AsrModels.downloadAndLoad(version: Self.version)
             }
-            return try AsrModels.loadLocal(from: Self.directory, version: Self.version)
+            do {
+                return try AsrModels.loadLocal(from: Self.cacheDirectory, version: Self.version)
+            } catch {
+                guard download else { throw error }
+                // Cached weights may be corrupted or truncated; wipe and re-download once.
+                Self.removeCache()
+                return try await AsrModels.downloadAndLoad(version: Self.version)
+            }
         }
         loading = task
         do {
-            return try await task.value
+            let models = try await task.value
+            lastLoadFailed = false
+            return models
         } catch {
             loading = nil
+            lastLoadFailed = true
             throw error
         }
+    }
+
+    /// Explicit recovery path for "Retry Parakeet Ultra Download": clears any corrupted
+    /// cached files and downloads a fresh copy.
+    @discardableResult
+    func retryDownload() async throws -> AsrModels {
+        try await prepare(download: true, forceRedownload: true)
     }
 
     func decoder(for language: Language) async throws -> ParakeetStream.Decoder {

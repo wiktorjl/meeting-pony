@@ -202,7 +202,30 @@ struct LiveMeetingQAView: View {
                     .font(.caption)
                     .foregroundStyle(AppTheme.ledAmber)
             }
-            MarkdownText(text: entry.answer, citations: entry.citations ?? [], onJump: onJump)
+            if Self.isAbstention(entry) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AppTheme.inkTertiary)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("NOT IN TRANSCRIPT")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(AppTheme.inkTertiary)
+                        Text(entry.answer)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(AppTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppTheme.hairlineSoft.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            } else {
+                MarkdownText(text: entry.answer, citations: entry.citations ?? [], onJump: onJump)
+            }
 
             HStack {
                 Spacer()
@@ -247,16 +270,21 @@ struct LiveMeetingQAView: View {
     }
 
     private func errorCard(_ message: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let badge = Self.errorBadge(for: message)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5.5)
-                Text("COULDN’T ANSWER")
+                Image(systemName: badge.icon)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(AppTheme.ledAmber)
+                Text(badge.title)
                     .font(AppTheme.monoLabel(9.5, weight: .bold))
                     .foregroundStyle(AppTheme.ledAmber)
             }
             Text(message)
                 .font(.caption)
                 .foregroundStyle(AppTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             HStack(spacing: 8) {
                 if !lastSubmittedQuestion.isEmpty {
@@ -282,6 +310,35 @@ struct LiveMeetingQAView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.ledAmber.opacity(0.11), in: RoundedRectangle(cornerRadius: 5))
         .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(AppTheme.ledAmber.opacity(0.38), lineWidth: 1))
+    }
+
+    nonisolated static func isAbstention(_ entry: MeetingQAEntry) -> Bool {
+        guard entry.citations?.isEmpty != false else { return false }
+        let trimmed = entry.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("Not mentioned in ")
+            || trimmed.hasPrefix("Not found in ")
+            || trimmed.hasPrefix("I couldn’t find ")
+            || trimmed.hasPrefix("I couldn't find ")
+    }
+
+    nonisolated static func errorBadge(for message: String) -> (icon: String, title: String) {
+        let lower = message.lowercased()
+        if lower.contains("safety filter") || lower.contains("guardrail") || lower.contains("declined") {
+            return ("hand.raised.fill", "SAFETY FILTER")
+        }
+        if lower.contains("language") {
+            return ("globe", "UNSUPPORTED LANGUAGE")
+        }
+        if lower.contains("context limit") || lower.contains("too long") {
+            return ("text.alignleft", "CONTEXT LIMIT")
+        }
+        if lower.contains("temporarily busy") || lower.contains("rate") {
+            return ("clock", "MODEL BUSY")
+        }
+        if lower.contains("model assets") || lower.contains("downloading") {
+            return ("arrow.down.circle", "MODEL UNAVAILABLE")
+        }
+        return ("exclamationmark.triangle.fill", "COULDN’T ANSWER")
     }
 
     private func unavailableCard(_ reason: String) -> some View {

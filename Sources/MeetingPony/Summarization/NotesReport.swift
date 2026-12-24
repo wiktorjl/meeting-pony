@@ -10,6 +10,9 @@ struct NoteCitation: Codable, Hashable, Sendable {
 struct NotesReport: Sendable {
     var lines: [String] = []
     var citations: [NoteCitation] = []
+    var isAbstention: Bool = false
+    var searchedLines: Int? = nil
+    var totalLines: Int? = nil
     var text: String { lines.joined(separator: "\n") }
 
     mutating func append(_ text: String, sources: [TranscriptSegment] = []) {
@@ -73,11 +76,24 @@ extension MeetingNote {
 extension MeetingRecord {
     var notesUseEnglish: Bool { translationTargetLanguage == "en" || hasTranslations }
 
+    var isNonEnglishLanguage: Bool {
+        guard let lang = languageIdentifier else { return false }
+        return !SupportedSpeechLanguage.isEnglishLocale(lang)
+    }
+
+    var untranslatedNonEnglishSegmentCount: Int {
+        guard isNonEnglishLanguage else { return 0 }
+        return segments.filter { !$0.hasTranslation && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+    }
+
     /// Fast paths operate on all confirmed items, independently of any model context window.
     func report(_ request: NotesRequest) -> NotesReport {
         let state = MeetingNotes.updating(liveNotes, from: self, english: notesUseEnglish)
         let byID = Dictionary(segments.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var report = NotesReport()
+        let untranslated = untranslatedNonEnglishSegmentCount
+        let langName = languageIdentifier.map { SupportedSpeechLanguage.shortDisplayName(for: $0) } ?? "non-English"
+        var mentionedUntranslated = false
 
         func append(_ item: MeetingNote) {
             let evidence = item.sourceIDs.compactMap { byID[$0] }
@@ -90,7 +106,15 @@ extension MeetingRecord {
         func section(_ title: String, _ items: [MeetingNote], showEmpty: Bool = false) {
             if !items.isEmpty || showEmpty {
                 report.append("## \(title)")
-                if items.isEmpty { report.append("None identified.") }
+                if items.isEmpty {
+                    if untranslated > 0 {
+                        mentionedUntranslated = true
+                        let noun = untranslated == 1 ? "line was" : "lines were"
+                        report.append("Not checked — \(untranslated) untranslated \(langName) \(noun) not analyzed by English note rules. Translate to English to extract \(title.lowercased()).")
+                    } else {
+                        report.append("None identified.")
+                    }
+                }
                 for item in items { append(item) }
             }
         }
@@ -126,6 +150,10 @@ extension MeetingRecord {
         if !pending.isEmpty, request != .email {
             let message = pending.count == 1 ? "1 sentence needs a wording check." : "\(pending.count) sentences need a wording check."
             report.append(message, sources: Array(pending.suffix(3)))
+        }
+        if untranslated > 0, !mentionedUntranslated, request != .email {
+            let noun = untranslated == 1 ? "line was" : "lines were"
+            report.append("\(untranslated) untranslated \(langName) \(noun) not checked by English note rules.")
         }
         if report.lines.isEmpty { report.append("No clear points yet.") }
         return report

@@ -25,13 +25,31 @@ enum CoreAudioTapError: LocalizedError {
     }
 }
 
-protocol SystemAudioTapping: AnyObject {
-    /// Starts capturing all system output. Audio and events arrive on a background queue.
+protocol AudioInputCapturing: AnyObject {
+    /// Starts capturing audio. Audio and events arrive on a background queue.
     func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
                onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws
     /// Stops capturing. Audio already captured is delivered before this returns.
     func stop()
+    /// Starts capturing off the caller's thread so Core Audio setup does not block the main thread.
+    func startAsync(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+                    onEvent: @escaping @Sendable (CaptureEvent) -> Void) async throws
+    /// Stops capturing off the caller's thread so Core Audio teardown does not block the main thread.
+    func stopAsync() async
 }
+
+extension AudioInputCapturing {
+    func startAsync(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+                    onEvent: @escaping @Sendable (CaptureEvent) -> Void) async throws {
+        try start(onAudio: onAudio, onEvent: onEvent)
+    }
+
+    func stopAsync() async {
+        stop()
+    }
+}
+
+protocol SystemAudioTapping: AudioInputCapturing {}
 
 /// Captures the system mix except Meeting Pony itself with a private Core Audio tap.
 ///
@@ -39,6 +57,9 @@ protocol SystemAudioTapping: AnyObject {
 /// queue converts and delivers them. If no audio arrives for a while (the tap's device went away,
 /// or coreaudiod restarted), the tap is recreated until audio flows again.
 final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
+    /// Progressive backoff delays (seconds) between stall-triggered tap recreations.
+    static let recoveryBackoffDelays: [TimeInterval] = [5, 10, 20]
+
     private let ring = CaptureRing()
     private let drain: CaptureDrain
     /// Setup, teardown and recovery all happen here, one at a time.
@@ -50,7 +71,9 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
     private var input: HALInputProc?
     private var session = 0
     private var onEvent: (@Sendable (CaptureEvent) -> Void)?
-    private var recovery: DispatchSourceTimer?
+    private var isStalled = false
+    private var recoveryWork: DispatchWorkItem?
+    private var recoveryAttempt = 0
     private var serviceRestart: PropertyListener?
 
     init() {
@@ -62,33 +85,79 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
     func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
                onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
         stop()
-        drain.start(onAudio: onAudio, onStall: { [weak self] stalled in self?.stallChanged(stalled) })
+        drain.start(onAudio: onAudio, onStall: { [weak self] stalled in self?.stallChanged(stalled) }, armStallTimer: false)
         do {
             try control.sync {
-                self.onEvent = onEvent
-                try createTap()
-                serviceRestart = PropertyListener(object: AudioDevices.system, selector: kAudioHardwarePropertyServiceRestarted,
-                                                  queue: control) { [weak self] in self?.recover() }
+                try startOnControlQueue(onEvent: onEvent)
             }
+            drain.armStallTimer()
         } catch {
             stop()
             throw error
         }
     }
 
+    func startAsync(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+                    onEvent: @escaping @Sendable (CaptureEvent) -> Void) async throws {
+        await stopAsync()
+        await drain.startAsync(onAudio: onAudio, onStall: { [weak self] stalled in self?.stallChanged(stalled) }, armStallTimer: false)
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                control.async {
+                    do {
+                        try self.startOnControlQueue(onEvent: onEvent)
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            drain.armStallTimer()
+        } catch {
+            await stopAsync()
+            throw error
+        }
+    }
+
     func stop() {
         control.sync {
-            recovery?.cancel()
-            recovery = nil
-            serviceRestart?.cancel()
-            serviceRestart = nil
-            teardownTap()
-            onEvent = nil
+            stopOnControlQueue()
         }
         drain.stop()
     }
 
+    func stopAsync() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            control.async {
+                self.stopOnControlQueue()
+                continuation.resume()
+            }
+        }
+        await drain.stopAsync()
+    }
+
     // MARK: - Tap and device (control queue)
+
+    private func startOnControlQueue(onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
+        self.onEvent = onEvent
+        self.isStalled = false
+        self.recoveryAttempt = 0
+        serviceRestart = PropertyListener(object: AudioDevices.system, selector: kAudioHardwarePropertyServiceRestarted,
+                                          queue: control) { [weak self] in
+            self?.cancelRecovery()
+            self?.recover()
+        }
+        try createTap()
+    }
+
+    private func stopOnControlQueue() {
+        isStalled = false
+        cancelRecovery()
+        serviceRestart?.cancel()
+        serviceRestart = nil
+        teardownTap()
+        onEvent = nil
+    }
 
     private func createTap() throws {
         let me = Self.processObjectID(forPID: ProcessInfo.processInfo.processIdentifier)
@@ -154,29 +223,44 @@ final class CoreAudioProcessTap: SystemAudioTapping, @unchecked Sendable {
     private func stallChanged(_ stalled: Bool) {
         control.async { [weak self] in
             guard let self, self.onEvent != nil else { return }
+            self.isStalled = stalled
             self.onEvent?(stalled ? .interrupted : .resumed)
             if stalled {
-                self.retryUntilAudioReturns()
+                self.scheduleRecovery()
             } else {
-                self.recovery?.cancel()
-                self.recovery = nil
+                self.cancelRecovery()
             }
         }
     }
 
-    private func retryUntilAudioReturns() {
-        guard recovery == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: control)
-        timer.schedule(deadline: .now(), repeating: 3)
-        timer.setEventHandler { [weak self] in self?.recover() }
-        timer.resume()
-        recovery = timer
+    private func scheduleRecovery() {
+        guard onEvent != nil, isStalled, recoveryWork == nil else { return }
+        let delay = Self.recoveryBackoffDelays[min(recoveryAttempt, Self.recoveryBackoffDelays.count - 1)]
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.onEvent != nil, self.isStalled else { return }
+            self.recoveryWork = nil
+            self.recoveryAttempt += 1
+            self.recover()
+            if self.onEvent != nil && self.isStalled {
+                self.scheduleRecovery()
+            }
+        }
+        recoveryWork = work
+        control.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelRecovery() {
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        recoveryAttempt = 0
     }
 
     /// Recreates the tap and its device: after coreaudiod restarts the old ones are gone.
     private func recover() {
         guard onEvent != nil else { return }
         PerfLog.shared.log("TAP_RECREATE")
+        drain.disarmStallTimer()
+        defer { drain.armStallTimer() }
         teardownTap()
         do {
             try createTap()

@@ -16,6 +16,53 @@ enum SpeakerLink: Codable, Hashable {
         case .linked(let id), .nameOnly(let id): return id
         }
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case unlinked
+        case linked
+        case nameOnly
+    }
+
+    private enum EmptyCodingKeys: CodingKey {}
+
+    private enum AssociatedValueKeys: String, CodingKey {
+        case _0
+    }
+
+    init(from decoder: Decoder) throws {
+        // Preserve compatibility with Swift's synthesized enum format:
+        // {"unlinked":{}}, {"linked":{"_0":"UUID"}}, {"nameOnly":{"_0":"UUID"}}
+        // Unknown cases or malformed values fall back to .unlinked rather than dropping the transcript.
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
+            self = .unlinked
+            return
+        }
+        if container.contains(.linked),
+           let nested = try? container.nestedContainer(keyedBy: AssociatedValueKeys.self, forKey: .linked),
+           let id = try? nested.decode(UUID.self, forKey: ._0) {
+            self = .linked(id)
+        } else if container.contains(.nameOnly),
+                  let nested = try? container.nestedContainer(keyedBy: AssociatedValueKeys.self, forKey: .nameOnly),
+                  let id = try? nested.decode(UUID.self, forKey: ._0) {
+            self = .nameOnly(id)
+        } else {
+            self = .unlinked
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .unlinked:
+            _ = container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .unlinked)
+        case .linked(let id):
+            var nested = container.nestedContainer(keyedBy: AssociatedValueKeys.self, forKey: .linked)
+            try nested.encode(id, forKey: ._0)
+        case .nameOnly(let id):
+            var nested = container.nestedContainer(keyedBy: AssociatedValueKeys.self, forKey: .nameOnly)
+            try nested.encode(id, forKey: ._0)
+        }
+    }
 }
 
 struct SpeakerProfile: Identifiable, Codable, Hashable {
@@ -80,6 +127,12 @@ enum AudioChannelSource: String, Codable, Hashable {
     case localMicrophone
     case importedAudio
     case liveDemo
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = AudioChannelSource(rawValue: raw) ?? .remoteCall
+    }
 }
 
 struct TranscriptSegment: Identifiable, Codable, Hashable {
@@ -162,8 +215,12 @@ struct TranscriptSegment: Identifiable, Codable, Hashable {
 
     private static func timecode(_ time: Double) -> String {
         let total = max(0, Int(time.rounded()))
-        let mins = total / 60
+        let hrs = total / 3600
+        let mins = (total % 3600) / 60
         let secs = total % 60
+        if hrs > 0 {
+            return String(format: "%d:%02d:%02d", hrs, mins, secs)
+        }
         return String(format: "%02d:%02d", mins, secs)
     }
 }
@@ -315,6 +372,8 @@ struct MeetingQAEntry: Identifiable, Codable, Hashable {
 // MARK: - Meeting Session
 
 struct MeetingRecord: Identifiable, Codable, Hashable {
+    static let currentSchemaVersion = 2
+
     let id: UUID
     var title: String
     var createdAt: Date
@@ -334,6 +393,15 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var translationTargetLanguage: String?
     /// Last time someone corrected the transcript (text, translation or speaker).
     var editedAt: Date?
+    var schemaVersion: Int = MeetingRecord.currentSchemaVersion
+    /// Declared total duration of an imported audio file, used to detect partial/cut-off imports.
+    var expectedDurationSeconds: TimeInterval? = nil
+    /// Non-nil when an audio import ended early due to a read error.
+    var importFailureMessage: String? = nil
+    /// Version of the startup playback-echo sweep already applied to this meeting.
+    var echoSweepVersion: Int? = nil
+    /// Locale identifier used for the local microphone when different from the call language.
+    var microphoneLanguageIdentifier: String? = nil
 
     init(
         id: UUID = UUID(),
@@ -349,7 +417,12 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         tags: [String] = [],
         languageIdentifier: String? = nil,
         translationTargetLanguage: String? = nil,
-        editedAt: Date? = nil
+        editedAt: Date? = nil,
+        schemaVersion: Int = MeetingRecord.currentSchemaVersion,
+        expectedDurationSeconds: TimeInterval? = nil,
+        importFailureMessage: String? = nil,
+        echoSweepVersion: Int? = nil,
+        microphoneLanguageIdentifier: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -365,11 +438,17 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         self.languageIdentifier = languageIdentifier
         self.translationTargetLanguage = translationTargetLanguage
         self.editedAt = editedAt
+        self.schemaVersion = schemaVersion
+        self.expectedDurationSeconds = expectedDurationSeconds
+        self.importFailureMessage = importFailureMessage
+        self.echoSweepVersion = echoSweepVersion
+        self.microphoneLanguageIdentifier = microphoneLanguageIdentifier
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory, tags
         case languageIdentifier, translationTargetLanguage, editedAt, liveNotes, topicSummary, microphoneEchoes
+        case schemaVersion, expectedDurationSeconds, importFailureMessage, echoSweepVersion, microphoneLanguageIdentifier
     }
 
     init(from decoder: Decoder) throws {
@@ -383,7 +462,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         speakers = try c.decode([SpeakerProfile].self, forKey: .speakers)
         segments = try c.decode([TranscriptSegment].self, forKey: .segments)
         summary = try c.decodeIfPresent(MeetingSummary.self, forKey: .summary)
-        microphoneEchoes = try c.decodeIfPresent(MicrophoneEchoes.self, forKey: .microphoneEchoes)
+        microphoneEchoes = try? c.decodeIfPresent(MicrophoneEchoes.self, forKey: .microphoneEchoes)
         if let notes = try? c.decode(MeetingNotes.self, forKey: .liveNotes), notes.isValid(for: segments) {
             liveNotes = notes
         }
@@ -395,10 +474,46 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         languageIdentifier = try c.decodeIfPresent(String.self, forKey: .languageIdentifier)
         translationTargetLanguage = try c.decodeIfPresent(String.self, forKey: .translationTargetLanguage)
         editedAt = try c.decodeIfPresent(Date.self, forKey: .editedAt)
+        schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        expectedDurationSeconds = try? c.decodeIfPresent(TimeInterval.self, forKey: .expectedDurationSeconds)
+        importFailureMessage = try? c.decodeIfPresent(String.self, forKey: .importFailureMessage)
+        echoSweepVersion = try? c.decodeIfPresent(Int.self, forKey: .echoSweepVersion)
+        microphoneLanguageIdentifier = try? c.decodeIfPresent(String.self, forKey: .microphoneLanguageIdentifier)
     }
 
     var hasTranslations: Bool {
         segments.contains(where: \.hasTranslation)
+    }
+
+    /// True when the recording never reached a clean stop (UI should exclude the currently active recording).
+    var isInterrupted: Bool {
+        endedAt == nil
+    }
+
+    /// True when an imported audio file failed mid-read or stopped noticeably short of its declared duration.
+    var isPartialImport: Bool {
+        if importFailureMessage != nil { return true }
+        if let expected = expectedDurationSeconds, expected > durationSeconds + 1.0 {
+            return true
+        }
+        return false
+    }
+
+    /// Human-readable status summary for a partial or failed audio import, or `nil` when complete.
+    var partialImportStatusText: String? {
+        guard isPartialImport else { return nil }
+        if let expected = expectedDurationSeconds, expected > 0 {
+            let readText = Self.formatDuration(durationSeconds)
+            let expectedText = Self.formatDuration(expected)
+            if importFailureMessage != nil {
+                return "Stopped at \(readText) of \(expectedText)"
+            }
+            return "Imported \(readText) of \(expectedText)"
+        }
+        if importFailureMessage != nil {
+            return "Import stopped early"
+        }
+        return "Partial import"
     }
 
     /// The summary was generated before the last correction, so it may still quote old wording.
@@ -413,8 +528,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         speakers.first { $0.id == id }
     }
 
-    var formattedDuration: String {
-        let total = max(0, Int(durationSeconds.rounded()))
+    static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
         let hrs = total / 3600
         let mins = (total % 3600) / 60
         let secs = total % 60
@@ -424,11 +539,27 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         return String(format: "%02d:%02d", mins, secs)
     }
 
+    var formattedDuration: String {
+        Self.formatDuration(durationSeconds)
+    }
+
+    private func shouldMarkUntranslated(_ seg: TranscriptSegment) -> Bool {
+        guard translationTargetLanguage != nil || hasTranslations else { return false }
+        guard !seg.hasTranslation else { return false }
+        if seg.source == .localMicrophone,
+           let micLang = microphoneLanguageIdentifier,
+           micLang.lowercased().hasPrefix("en") {
+            return false
+        }
+        return true
+    }
+
     func formattedTranscriptText(englishOnly: Bool = false) -> String {
         segments.map { seg in
             let name = speaker(for: seg.speakerId)?.label ?? "Speaker"
             if englishOnly {
-                return "[\(seg.formattedTime)] \(name): \(seg.displayText(englishOnly: true))"
+                let suffix = shouldMarkUntranslated(seg) ? " (untranslated)" : ""
+                return "[\(seg.formattedTime)] \(name): \(seg.displayText(englishOnly: true))\(suffix)"
             }
             if let translated = seg.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
                !translated.isEmpty, translated != seg.text {
@@ -450,6 +581,15 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         lines.append("- **Date:** \(df.string(from: createdAt))")
         lines.append("- **Duration:** \(formattedDuration)")
         lines.append("- **Source:** \(safe(sourceName))")
+        if let partialStatus = partialImportStatusText {
+            if let failure = importFailureMessage, !failure.isEmpty {
+                lines.append("- **Status:** \(partialStatus) — \(safe(failure))")
+            } else {
+                lines.append("- **Status:** \(partialStatus)")
+            }
+        } else if isInterrupted {
+            lines.append("- **Status:** Recording was interrupted before finishing.")
+        }
         if let langID = languageIdentifier {
             let langName = SupportedSpeechLanguage.fullDisplayName(for: langID)
             if translationTargetLanguage != nil || hasTranslations {
@@ -458,7 +598,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
                 lines.append("- **Language:** \(langName)")
             }
         }
-        let participants = speakers.filter { $0.isUnidentified != true }
+        let activeSpeakerIDs = Set(segments.map(\.speakerId))
+        let participants = speakers.filter { $0.isUnidentified != true && activeSpeakerIDs.contains($0.id) }
         if !participants.isEmpty {
             lines.append("- **Participants:** \(participants.map { safe($0.label) }.joined(separator: ", "))")
         }
@@ -487,7 +628,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         for seg in segments {
             let name = safe(speaker(for: seg.speakerId)?.label ?? "Speaker")
             if englishOnly {
-                lines.append("**[\(seg.formattedTime)] \(name):** \(safe(seg.displayText(englishOnly: true)))")
+                let suffix = shouldMarkUntranslated(seg) ? " (untranslated)" : ""
+                lines.append("**[\(seg.formattedTime)] \(name):** \(safe(seg.displayText(englishOnly: true)))\(suffix)")
             } else {
                 lines.append("**[\(seg.formattedTime)] \(name):** \(safe(seg.text))")
                 if let translated = seg.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -506,9 +648,17 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
 /// details to a server), render raw HTML, or show a link that hides its destination.
 enum MarkdownExport {
     static func inert(_ text: String) -> String {
-        text.replacingOccurrences(of: "<", with: "\\<")
+        let escaped = text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "<", with: "\\<")
             .replacingOccurrences(of: "![", with: "!\\[")
             .replacingOccurrences(of: "](", with: "]\\(")
+            .replacingOccurrences(of: "][", with: "]\\[")
+        return escaped.replacingOccurrences(
+            of: #"(?m)^([ \t>]*)\[([^\]\n]+)\]:"#,
+            with: #"$1\\[$2]:"#,
+            options: .regularExpression
+        )
     }
 }
 

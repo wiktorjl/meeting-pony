@@ -35,6 +35,7 @@ struct MainWindowView: View {
     @ObservedObject var controller: MeetingController
     @AppStorage("deckCompactMode") private var isCompactMode = false
     @AppStorage("deckFloatOnTop") private var floatOnTop = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var detailTab: DeckDetailTab = .transcript
     @State private var showVoices = false
@@ -45,6 +46,8 @@ struct MainWindowView: View {
     @State private var transcriptTarget: UUID?
     @State private var searchText = ""
     @State private var selectedTag: String? = nil
+    @State private var cachedFilteredIDs: [UUID]? = nil
+    @State private var searchDebounceTask: Task<Void, Never>? = nil
     @State private var renamingMeetingID: UUID?
     @State private var titleDraft = ""
     @State private var taggingMeetingID: UUID?
@@ -52,8 +55,11 @@ struct MainWindowView: View {
     @State private var archiveDate = Date.now
     @State private var pendingRemoval: TranscriptRemoval?
     @State private var recentlyDeleted: (meetings: [MeetingRecord], selection: UUID?)?
+    @State private var pendingUndoToast: ToastMessage?
+    @State private var undoExpireTask: Task<Void, Never>?
     @State private var toast: ToastMessage?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var voiceResetError: String?
 
     // Mini-mode inline Quick Ask state
     @State private var miniQuestionDraft = ""
@@ -69,6 +75,15 @@ struct MainWindowView: View {
     private var hasTranscriptFilter: Bool { selectedTag != nil || !transcriptQuery.isEmpty }
 
     private var filteredMeetings: [MeetingRecord] {
+        guard hasTranscriptFilter else { return controller.meetings }
+        if let ids = cachedFilteredIDs {
+            let byID = Dictionary(uniqueKeysWithValues: controller.meetings.map { ($0.id, $0) })
+            return ids.compactMap { byID[$0] }
+        }
+        return computeFilteredMeetings()
+    }
+
+    private func computeFilteredMeetings() -> [MeetingRecord] {
         let query = transcriptQuery
         let strippedQuery = query.hasPrefix("#") ? String(query.dropFirst()) : query
         return controller.meetings.filter { meeting in
@@ -87,6 +102,73 @@ struct MainWindowView: View {
             if meeting.segments.contains(where: { $0.matchesSearch(query) }) { return true }
             if let summary = meeting.summary?.text, summary.localizedCaseInsensitiveContains(query) { return true }
             return false
+        }
+    }
+
+    private func updateFilteredMeetingsCache(debounced: Bool) {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+
+        guard hasTranscriptFilter else {
+            cachedFilteredIDs = nil
+            return
+        }
+
+        if debounced {
+            searchDebounceTask = Task {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    cachedFilteredIDs = computeFilteredMeetings().map(\.id)
+                }
+            }
+        } else {
+            cachedFilteredIDs = computeFilteredMeetings().map(\.id)
+        }
+    }
+
+    private var sidebarSearchBinding: Binding<String> {
+        Binding(
+            get: { searchText },
+            set: { newValue in
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && cachedFilteredIDs == nil {
+                    // Snapshot current order before body re-evaluates so fast typing
+                    // never triggers synchronous full-archive scans during debounce.
+                    cachedFilteredIDs = controller.meetings.map(\.id)
+                }
+                searchText = newValue
+            }
+        )
+    }
+
+    private var unreadableMeetingsMessage: String? {
+        let count = controller.unreadableMeetingFiles.count
+        if let dirError = controller.storeDirectoryError {
+            if count > 0 {
+                return "\(dirError) \(count) recording\(count == 1 ? "" : "s") couldn’t be opened."
+            }
+            return dirError
+        }
+        guard count > 0 else { return nil }
+        return "\(count) recording\(count == 1 ? "" : "s") couldn’t be opened."
+    }
+
+    private var isDualInputLiveSession: Bool {
+        switch controller.phase {
+        case .recording(.liveCall), .paused(.liveCall):
+            return controller.activeCaptureMode.capturesSystemAudio
+                && controller.activeCaptureMode.capturesMicrophone
+        default:
+            return false
+        }
+    }
+
+    private func animateIfAllowed(_ animation: Animation?, _ body: () -> Void) {
+        if reduceMotion {
+            body()
+        } else {
+            withAnimation(animation, body)
         }
     }
 
@@ -116,19 +198,37 @@ struct MainWindowView: View {
                     onAction: toast.actionTitle != nil ? { undoLastDelete() } : nil
                 )
                 .padding(.bottom, isCompactMode ? 52 : 16)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                 .zIndex(20)
             }
         }
         .background(DeckWindowAccessor(isCompactMode: isCompactMode, floatOnTop: floatOnTop))
-        .animation(.spring(response: 0.25, dampingFraction: 0.86), value: toast)
-        .animation(.easeOut(duration: 0.18), value: controller.errorBanner != nil)
-        .animation(.easeOut(duration: 0.18), value: controller.translationPackNotice != nil)
+        .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.86), value: toast)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.errorBanner != nil)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.interruptionBanner != nil)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.saveErrorBanner != nil)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: unreadableMeetingsMessage != nil)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.translationPackNotice != nil)
         .translationTask(controller.translationDownloadConfig) { session in
             await controller.handleTranslationTaskSession(session)
         }
         .onChange(of: controller.selectedLanguageIdentifier) { _, _ in controller.prepareTranscriptionModel() }
         .onChange(of: controller.micUsesEnglish) { _, _ in controller.prepareTranscriptionModel() }
+        .onChange(of: searchText) { _, newValue in
+            let isCleared = newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            updateFilteredMeetingsCache(debounced: !isCleared)
+        }
+        .onChange(of: selectedTag) { _, _ in
+            updateFilteredMeetingsCache(debounced: false)
+        }
+        .onChange(of: controller.searchContentVersion) { _, _ in
+            updateFilteredMeetingsCache(debounced: false)
+        }
+        .onDisappear {
+            searchDebounceTask?.cancel()
+            toastDismissTask?.cancel()
+            undoExpireTask?.cancel()
+        }
         .sheet(isPresented: $showVocabulary) { VocabularyView(controller: controller) }
         .task(id: selectedMeeting?.id) {
             if let id = selectedMeeting?.id { controller.refreshNotes(for: id) }
@@ -278,6 +378,8 @@ struct MainWindowView: View {
                     alertBanners(compact: true)
 
                     if let meeting = selectedMeeting {
+                        meetingDetailStatusBar(for: meeting, compact: true)
+
                         if detailTab == .summary {
                             summary(for: meeting)
                         } else {
@@ -498,7 +600,11 @@ struct MainWindowView: View {
             switch controller.phase {
             case .recording, .paused:
                 let paused = controller.phase.isPaused
-                ExpandedLiveOLED(meters: controller.meters, paused: paused)
+                ExpandedLiveOLED(
+                    meters: controller.meters,
+                    paused: paused,
+                    isDualInput: isDualInputLiveSession
+                )
 
                 Button {
                     controller.stopRecording()
@@ -615,7 +721,7 @@ struct MainWindowView: View {
     private func modeSwitchButton(_ tab: DeckDetailTab, badge: String?) -> some View {
         let isActive = detailTab == tab
         return Button {
-            withAnimation(.easeOut(duration: 0.14)) {
+            animateIfAllowed(.easeOut(duration: 0.14)) {
                 detailTab = tab
             }
         } label: {
@@ -675,7 +781,7 @@ struct MainWindowView: View {
                 .help(floatOnTop ? "Unpin window from floating on top" : "Float window above other apps")
 
                 Button {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    animateIfAllowed(.easeOut(duration: 0.15)) {
                         isCompactMode.toggle()
                     }
                 } label: {
@@ -824,7 +930,7 @@ struct MainWindowView: View {
                                                 now: archiveDate)
         return VStack(spacing: 0) {
             if !controller.meetings.isEmpty {
-                SidebarSearchField(text: $searchText, prompt: "Search transcripts…")
+                SidebarSearchField(text: sidebarSearchBinding, prompt: "Search transcripts…")
                     .padding(.horizontal, 8)
                     .padding(.top, 8)
                     .padding(.bottom, 6)
@@ -836,18 +942,29 @@ struct MainWindowView: View {
             }
 
             if controller.meetings.isEmpty {
-                VStack(spacing: 6) {
-                    Text("NO TRANSCRIPTS YET")
-                        .font(AppTheme.monoLabel(9.5, weight: .bold))
-                        .tracking(0.9)
-                        .foregroundStyle(AppTheme.inkTertiary)
-                    Text("Press REC or click + to import audio.")
-                        .font(.caption)
-                        .foregroundStyle(AppTheme.inkSecondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 14)
+                if controller.isLoadingArchive {
+                    VStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("LOADING TRANSCRIPTS…")
+                            .font(AppTheme.monoLabel(9.5, weight: .bold))
+                            .tracking(0.9)
+                            .foregroundStyle(AppTheme.inkTertiary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 6) {
+                        Text("NO TRANSCRIPTS YET")
+                            .font(AppTheme.monoLabel(9.5, weight: .bold))
+                            .tracking(0.9)
+                            .foregroundStyle(AppTheme.inkTertiary)
+                        Text("Press REC or click + to import audio.")
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.inkSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 14)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if visible.isEmpty {
                 VStack(spacing: 8) {
                     Text("NO MATCHES")
@@ -878,6 +995,7 @@ struct MainWindowView: View {
                                 MeetingRow(
                                     meeting: meeting,
                                     activity: activity,
+                                    isActive: meeting.id == controller.activeMeetingID,
                                     isSelected: meeting.id == controller.selectedMeetingID,
                                     onSelect: {
                                         controller.selectedMeetingID = meeting.id
@@ -947,7 +1065,7 @@ struct MainWindowView: View {
         let saved = sections.filter { $0.id != .active }
         let noun = hasTranscriptFilter ? (count == 1 ? "match" : "matches") : (count == 1 ? "transcript" : "transcripts")
         return HStack {
-            Text(controller.meetings.isEmpty ? "Ready" : "\(count) \(noun)")
+            Text(controller.meetings.isEmpty ? (controller.isLoadingArchive ? "Loading…" : "Ready") : "\(count) \(noun)")
                 .font(AppTheme.monoLabel(9, weight: .medium))
                 .foregroundStyle(AppTheme.inkTertiary)
                 .lineLimit(1)
@@ -982,6 +1100,23 @@ struct MainWindowView: View {
             alertBanners(compact: false)
 
             if let history {
+                if let loadError = controller.recognition.loadError {
+                    VoiceLibraryRecoveryStrip(
+                        loadError: loadError,
+                        resetError: voiceResetError,
+                        onReset: {
+                            do {
+                                try controller.resetCorruptVoiceLibrary()
+                                voiceResetError = nil
+                            } catch {
+                                voiceResetError = error.localizedDescription
+                            }
+                        }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                }
+
                 SpeakerHistoryView(
                     controller: controller,
                     profile: profile,
@@ -990,6 +1125,8 @@ struct MainWindowView: View {
                     openTurn: openTurn
                 )
             } else if let meeting = selectedMeeting {
+                meetingDetailStatusBar(for: meeting, compact: false)
+
                 switch detailTab {
                 case .transcript:
                     VStack(spacing: 0) {
@@ -1130,7 +1267,7 @@ struct MainWindowView: View {
             } else if controller.preparingParakeet {
                 Text("Downloading Parakeet Ultra · Using Apple Speech")
             } else {
-                Button("Retry Parakeet Ultra Download (630 MB)") { controller.prepareTranscriptionModel() }
+                Button("Retry Parakeet Ultra Download (630 MB)") { controller.prepareTranscriptionModel(forceRedownload: true) }
             }
         } else {
             Text("Apple Speech · On device")
@@ -1233,19 +1370,66 @@ struct MainWindowView: View {
     @ViewBuilder
     private func alertBanners(compact: Bool) -> some View {
         let pad: CGFloat = compact ? 8 : 14
-        if let error = controller.errorBanner {
-            ErrorStrip(message: error) {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    controller.errorBanner = nil
-                }
-            }
+        let bannerTransition: AnyTransition = reduceMotion ? .identity : .move(edge: .top).combined(with: .opacity)
+
+        if let interruption = controller.interruptionBanner {
+            ErrorStrip(
+                message: interruption,
+                accentColor: AppTheme.signalOrange,
+                pulsingLED: true
+            )
             .padding(.horizontal, pad)
             .padding(.top, 8)
-            .transition(.move(edge: .top).combined(with: .opacity))
+            .transition(bannerTransition)
+        }
+
+        if let saveError = controller.saveErrorBanner {
+            ErrorStrip(
+                message: saveError,
+                accentColor: AppTheme.ledAmber
+            )
+            .padding(.horizontal, pad)
+            .padding(.top, 8)
+            .transition(bannerTransition)
+        }
+
+        if let unreadableMessage = unreadableMeetingsMessage {
+            ErrorStrip(
+                message: unreadableMessage,
+                accentColor: AppTheme.ledAmber,
+                actionTitle: "SHOW IN FINDER",
+                onAction: { controller.revealUnreadableMeetingsInFinder() },
+                onDismiss: {
+                    animateIfAllowed(.easeOut(duration: 0.18)) {
+                        controller.dismissUnreadableMeetingsNotice()
+                    }
+                }
+            )
+            .padding(.horizontal, pad)
+            .padding(.top, 8)
+            .transition(bannerTransition)
+        }
+
+        if let error = controller.errorBanner {
+            ErrorStrip(
+                message: error,
+                onDismiss: {
+                    animateIfAllowed(.easeOut(duration: 0.18)) {
+                        controller.errorBanner = nil
+                    }
+                }
+            )
+            .padding(.horizontal, pad)
+            .padding(.top, 8)
+            .transition(bannerTransition)
         }
 
         if controller.phase == .recording(.liveCall) && controller.isRemoteTapActive {
             CallAudioNotice(meters: controller.meters, horizontalPadding: pad)
+        }
+
+        if controller.phase == .recording(.liveCall) && controller.isMicCaptureActive {
+            MicAudioNotice(meters: controller.meters, horizontalPadding: pad)
         }
 
         if let notice = controller.translationPackNotice {
@@ -1254,14 +1438,54 @@ struct MainWindowView: View {
                 canDownload: controller.selectedLanguageNeedsTranslationDownload,
                 onDownload: { controller.requestTranslationPackDownload() },
                 onDismiss: {
-                    withAnimation(.easeOut(duration: 0.18)) {
+                    animateIfAllowed(.easeOut(duration: 0.18)) {
                         controller.translationPackNotice = nil
                     }
                 }
             )
             .padding(.horizontal, pad)
             .padding(.top, 8)
-            .transition(.move(edge: .top).combined(with: .opacity))
+            .transition(bannerTransition)
+        }
+    }
+
+    @ViewBuilder
+    private func meetingDetailStatusBar(for meeting: MeetingRecord, compact: Bool) -> some View {
+        if meeting.id != controller.activeMeetingID {
+            let pad: CGFloat = compact ? 8 : 14
+            if meeting.isPartialImport {
+                let label = meeting.partialImportStatusText ?? "Partial import"
+                HStack(spacing: 7) {
+                    MeetingStatusBadge(text: label)
+                    if let failure = meeting.importFailureMessage, !failure.isEmpty {
+                        Text(failure)
+                            .font(.system(size: 11))
+                            .foregroundStyle(AppTheme.inkSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, pad)
+                .padding(.top, 8)
+                .help(meeting.importFailureMessage ?? label)
+            } else if meeting.isInterrupted {
+                let tooltip = "Recording ended before Stop finished, so the last few seconds may be missing."
+                HStack(spacing: 7) {
+                    MeetingStatusBadge(text: "INTERRUPTED")
+                    if !compact {
+                        Text(tooltip)
+                            .font(.system(size: 11))
+                            .foregroundStyle(AppTheme.inkSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, pad)
+                .padding(.top, 8)
+                .help(tooltip)
+            }
         }
     }
 
@@ -1284,7 +1508,7 @@ struct MainWindowView: View {
     }
 
     private func toggleTagFilter(_ tag: String) {
-        withAnimation(.easeOut(duration: 0.15)) {
+        animateIfAllowed(.easeOut(duration: 0.15)) {
             if selectedTag?.caseInsensitiveCompare(tag) == .orderedSame {
                 selectedTag = nil
             } else {
@@ -1359,27 +1583,50 @@ struct MainWindowView: View {
         if controller.meetings.isEmpty { searchText = "" }
         let label = first.title.count > 24 ? String(first.title.prefix(23)) + "…" : first.title
         let message = removed.count == 1 ? "Removed “\(label)”" : "Removed \(removed.count) transcripts"
-        showToast(icon: "trash", text: message, actionTitle: "Undo", duration: 5.0)
+        let undoToast = ToastMessage(icon: "trash", text: message, actionTitle: "Undo")
+        pendingUndoToast = undoToast
+        undoExpireTask?.cancel()
+        undoExpireTask = Task {
+            try? await Task.sleep(for: .seconds(5.0))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                recentlyDeleted = nil
+                pendingUndoToast = nil
+                if toast?.id == undoToast.id {
+                    toast = nil
+                }
+            }
+        }
+        presentToast(undoToast, duration: 5.0)
     }
 
     private func undoLastDelete() {
         guard let deleted = recentlyDeleted else { return }
+        undoExpireTask?.cancel()
+        undoExpireTask = nil
+        recentlyDeleted = nil
+        pendingUndoToast = nil
         controller.restoreMeetings(deleted.meetings, selecting: deleted.selection)
         let count = deleted.meetings.count
         showToast(icon: "arrow.uturn.backward", text: count == 1 ? "Restored transcript" : "Restored \(count) transcripts")
     }
 
     private func showToast(icon: String, text: String, actionTitle: String? = nil, duration: TimeInterval = 1.8) {
+        presentToast(ToastMessage(icon: icon, text: text, actionTitle: actionTitle), duration: duration)
+    }
+
+    private func presentToast(_ message: ToastMessage, duration: TimeInterval) {
         toastDismissTask?.cancel()
-        if actionTitle == nil { recentlyDeleted = nil }
-        toast = ToastMessage(icon: icon, text: text, actionTitle: actionTitle)
+        toast = message
         toastDismissTask = Task {
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                toast = nil
-                if actionTitle != nil {
-                    recentlyDeleted = nil
+                guard toast?.id == message.id else { return }
+                if message.actionTitle == nil, recentlyDeleted != nil, let undoToast = pendingUndoToast {
+                    toast = undoToast
+                } else {
+                    toast = nil
                 }
             }
         }
@@ -1393,9 +1640,21 @@ private struct CompactHeadOLED: View {
     @ObservedObject var meters: LiveMeters
     let meeting: MeetingRecord?
     let isLive: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var paused: Bool { isLive && controller.phase.isPaused }
     private var recording: Bool { isLive && controller.phase.isRecording }
+
+    private var isDualInputLive: Bool {
+        guard isLive else { return false }
+        switch controller.phase {
+        case .recording(.liveCall), .paused(.liveCall):
+            return controller.activeCaptureMode.capturesSystemAudio
+                && controller.activeCaptureMode.capturesMicrophone
+        default:
+            return false
+        }
+    }
 
     private var clockText: String {
         if isLive && controller.phase.canStop {
@@ -1437,7 +1696,7 @@ private struct CompactHeadOLED: View {
                         Text(clockText)
                             .font(AppTheme.monoLabel(20, weight: .bold))
                             .foregroundStyle(AppTheme.oledInk)
-                            .contentTransition(.numericText())
+                            .contentTransition(reduceMotion ? .identity : .numericText())
                     }
 
                     Spacer(minLength: 6)
@@ -1448,7 +1707,16 @@ private struct CompactHeadOLED: View {
                         barCount: 9,
                         maxHeight: 17,
                         barWidth: 2.6,
-                        spacing: 2
+                        spacing: 2,
+                        showInputSplit: isDualInputLive
+                    )
+                }
+
+                if isDualInputLive {
+                    DualInputMeterStrip(
+                        meters: meters,
+                        isActive: recording,
+                        compact: false
                     )
                 }
 
@@ -1487,6 +1755,8 @@ private struct CompactHeadOLED: View {
 private struct ExpandedLiveOLED: View {
     @ObservedObject var meters: LiveMeters
     let paused: Bool
+    var isDualInput: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         RecessedOLEDWell(cornerRadius: 4) {
@@ -1500,16 +1770,24 @@ private struct ExpandedLiveOLED: View {
                 Text(meters.elapsedSeconds.deckClockString)
                     .font(AppTheme.monoLabel(12, weight: .bold))
                     .foregroundStyle(AppTheme.oledInk)
-                    .contentTransition(.numericText())
+                    .contentTransition(reduceMotion ? .identity : .numericText())
 
-                LiveSpectrumBars(
-                    meters: meters,
-                    isActive: !paused,
-                    barCount: 6,
-                    maxHeight: 12,
-                    barWidth: 2.2,
-                    spacing: 1.5
-                )
+                if isDualInput {
+                    DualInputMeterStrip(
+                        meters: meters,
+                        isActive: !paused,
+                        compact: true
+                    )
+                } else {
+                    LiveSpectrumBars(
+                        meters: meters,
+                        isActive: !paused,
+                        barCount: 6,
+                        maxHeight: 12,
+                        barWidth: 2.2,
+                        spacing: 1.5
+                    )
+                }
             }
             .padding(.horizontal, 9)
             .frame(height: 26)
@@ -1760,17 +2038,26 @@ struct SidebarSearchField: View {
 private struct SidebarTagFilterBar: View {
     let tags: [String]
     @Binding var selectedTag: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
                 tagPill(title: "All", isSelected: selectedTag == nil) {
-                    withAnimation(.easeOut(duration: 0.12)) { selectedTag = nil }
+                    if reduceMotion {
+                        selectedTag = nil
+                    } else {
+                        withAnimation(.easeOut(duration: 0.12)) { selectedTag = nil }
+                    }
                 }
                 ForEach(tags, id: \.self) { tag in
                     let isSelected = selectedTag?.caseInsensitiveCompare(tag) == .orderedSame
                     tagPill(title: "#\(tag)", isSelected: isSelected) {
-                        withAnimation(.easeOut(duration: 0.12)) { selectedTag = isSelected ? nil : tag }
+                        if reduceMotion {
+                            selectedTag = isSelected ? nil : tag
+                        } else {
+                            withAnimation(.easeOut(duration: 0.12)) { selectedTag = isSelected ? nil : tag }
+                        }
                     }
                 }
             }
@@ -1811,11 +2098,24 @@ private struct MeetingRow: View {
 
     let meeting: MeetingRecord
     let activity: Activity
+    let isActive: Bool
     let isSelected: Bool
     let onSelect: () -> Void
     var onDelete: (() -> Void)? = nil
 
     @State private var isHovered = false
+
+    private var statusBadgeInfo: (label: String, tooltip: String)? {
+        guard !isActive else { return nil }
+        if meeting.isPartialImport {
+            let label = meeting.partialImportStatusText ?? "Partial import"
+            return (label, meeting.importFailureMessage ?? label)
+        }
+        if meeting.isInterrupted {
+            return ("INTERRUPTED", "Recording ended before Stop finished, so the last few seconds may be missing.")
+        }
+        return nil
+    }
 
     var body: some View {
         Button(action: onSelect) {
@@ -1865,6 +2165,11 @@ private struct MeetingRow: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     SpeakerDotCluster(speakers: meeting.speakers)
+                }
+
+                if let badge = statusBadgeInfo {
+                    MeetingStatusBadge(text: badge.label, compact: true)
+                        .help(badge.tooltip)
                 }
             }
             .padding(.leading, 10)
@@ -1952,6 +2257,10 @@ private struct StudioEmptyView: View {
                         .font(.system(size: 12.5))
                         .foregroundStyle(AppTheme.oledDim)
 
+                    Text("Transcripts are saved on this Mac; raw audio is not kept.")
+                        .font(AppTheme.monoLabel(9.5, weight: .medium))
+                        .foregroundStyle(AppTheme.oledDim.opacity(0.85))
+
                     HStack(spacing: 8) {
                         Button(action: onRecord) {
                             HStack(spacing: 6) {
@@ -2013,6 +2322,10 @@ private struct CompactReadyView: View {
                 .font(AppTheme.monoLabel(9.5, weight: .medium))
                 .foregroundStyle(AppTheme.inkTertiary)
                 .multilineTextAlignment(.center)
+            Text("Transcripts are saved on this Mac; raw audio is not kept.")
+                .font(AppTheme.monoLabel(9, weight: .medium))
+                .foregroundStyle(AppTheme.inkTertiary.opacity(0.85))
+                .multilineTextAlignment(.center)
             HStack(spacing: 6) {
                 Button(action: onImport) {
                     Text("Import…")
@@ -2042,6 +2355,30 @@ private struct CompactReadyView: View {
 
 // MARK: - Compact Hardware Alert Strips
 
+private struct MeetingStatusBadge: View {
+    let text: String
+    var compact: Bool = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            HardwareLED(color: AppTheme.ledAmber, isOn: true, size: compact ? 4 : 4.5)
+            Text(text)
+                .font(AppTheme.monoLabel(compact ? 8 : 8.5, weight: .bold))
+                .tracking(0.4)
+                .foregroundStyle(AppTheme.ledAmber)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, compact ? 5 : 6)
+        .padding(.vertical, compact ? 2 : 2.5)
+        .background(AppTheme.ledAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .strokeBorder(AppTheme.ledAmber.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+}
+
 private struct CallAudioNotice: View {
     @ObservedObject var meters: LiveMeters
     var horizontalPadding: CGFloat = 14
@@ -2051,43 +2388,136 @@ private struct CallAudioNotice: View {
 
     var body: some View {
         if !dismissed && meters.waitingForRemoteAudio {
-            ErrorStrip(message: message) {
-                dismissed = true
-            }
+            ErrorStrip(
+                message: message,
+                onDismiss: {
+                    dismissed = true
+                }
+            )
             .padding(.horizontal, horizontalPadding)
             .padding(.top, 8)
         }
     }
 }
 
+private struct MicAudioNotice: View {
+    @ObservedObject var meters: LiveMeters
+    var horizontalPadding: CGFloat = 14
+    @State private var dismissed = false
+
+    private let message = "No microphone sound detected for 15 seconds. Check your microphone mute switch, selected input in System Settings → Sound, or microphone permission."
+
+    var body: some View {
+        Group {
+            if !dismissed && meters.isMicrophoneSilent {
+                ErrorStrip(
+                    message: message,
+                    onDismiss: {
+                        dismissed = true
+                    }
+                )
+                .padding(.horizontal, horizontalPadding)
+                .padding(.top, 8)
+            }
+        }
+        .onChange(of: meters.isMicrophoneSilent) { _, isSilent in
+            if !isSilent {
+                dismissed = false
+            }
+        }
+    }
+}
+
+private struct VoiceLibraryRecoveryStrip: View {
+    let loadError: String
+    let resetError: String?
+    let onReset: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5.5)
+                Text(loadError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(AppTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                Spacer(minLength: 6)
+                Button(action: onReset) {
+                    Text("Move Aside & Start Over")
+                        .font(AppTheme.monoLabel(9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+            }
+
+            Text("Backs up the unreadable voice file aside so voice features work again.")
+                .font(.caption)
+                .foregroundStyle(AppTheme.inkSecondary)
+
+            if let resetError {
+                Text(resetError)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.signalOrange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(AppTheme.ledAmber.opacity(0.13), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(AppTheme.ledAmber.opacity(0.42), lineWidth: 1)
+        )
+    }
+}
+
 private struct ErrorStrip: View {
     let message: String
-    let onDismiss: () -> Void
+    var accentColor: Color = AppTheme.ledAmber
+    var pulsingLED: Bool = false
+    var actionTitle: String? = nil
+    var onAction: (() -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 8) {
-            HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5.5)
+            HardwareLED(color: accentColor, isOn: true, size: 5.5, pulsing: pulsingLED)
             Text(message)
                 .font(.system(size: 11.5))
                 .foregroundStyle(AppTheme.ink)
                 .lineLimit(3)
                 .textSelection(.enabled)
             Spacer()
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(AppTheme.inkSecondary)
-                    .frame(width: 20, height: 20)
+            if let actionTitle, let onAction {
+                Button(action: onAction) {
+                    Text(actionTitle)
+                        .font(AppTheme.monoLabel(9, weight: .bold))
+                        .foregroundStyle(AppTheme.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(HardwareKeyButtonStyle())
             }
-            .buttonStyle(.plain)
-            .help("Dismiss")
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(AppTheme.ledAmber.opacity(0.13), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .background(accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(AppTheme.ledAmber.opacity(0.42), lineWidth: 1)
+                .strokeBorder(accentColor.opacity(0.42), lineWidth: 1)
         )
     }
 }

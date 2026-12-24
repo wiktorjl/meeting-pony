@@ -84,4 +84,14 @@ final class CaptureRing: @unchecked Sendable {
         }
         return index - start
     }
+
+    /// Consumer side: discards all stale packets currently waiting in the ring. Returns how many were discarded.
+    @discardableResult
+    func discardPending() -> Int {
+        let start = consumed.load(ordering: .relaxed)
+        let end = produced.load(ordering: .acquiring)
+        guard end > start else { return 0 }
+        consumed.store(end, ordering: .releasing)
+        return end - start
+    }
 }

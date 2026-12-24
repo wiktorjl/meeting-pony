@@ -1,6 +1,42 @@
 @preconcurrency import AVFoundation
 import Foundation
 
+enum AudioFileError: LocalizedError, Equatable {
+    case unreadable(fileName: String)
+    case emptyAudio(fileName: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .unreadable(fileName):
+            return "Meeting Pony can’t read “\(fileName)”. Make sure it’s a valid audio file (WAV, MP3, M4A, or AIFF)."
+        case let .emptyAudio(fileName):
+            return "“\(fileName)” contains no audio."
+        }
+    }
+}
+
+struct AudioFileStreamResult: Sendable, Equatable {
+    let framesRead: AVAudioFramePosition
+    let expectedFrames: AVAudioFramePosition
+    let durationRead: TimeInterval
+    let expectedDuration: TimeInterval
+    let error: String?
+    let wasCancelled: Bool
+
+    /// True if streaming ended due to a read error, was cancelled, or stopped noticeably short of the
+    /// file's declared length (allowing a small codec priming/padding tolerance).
+    var isIncomplete: Bool {
+        if error != nil || wasCancelled { return true }
+        guard expectedFrames > 0 else { return false }
+        if expectedDuration - durationRead > 0.5 { return true }
+        let sampleRate = expectedDuration > 0 ? Double(expectedFrames) / expectedDuration : 0
+        let toleranceFrames: AVAudioFramePosition = sampleRate > 0
+            ? max(1024, AVAudioFramePosition(sampleRate * 0.5))
+            : 1024
+        return framesRead + toleranceFrames < expectedFrames
+    }
+}
+
 /// Keeps a file that is read faster than real time close to what its consumers have processed.
 ///
 /// Reading ahead without a limit queues the whole file in memory, and the speaker buffers only keep
@@ -73,6 +109,36 @@ final class AudioFileStreamer {
         }
     }
 
+    /// Validates that `url` is a readable audio file with at least one audio frame and returns its
+    /// declared duration in seconds, throwing a user-friendly `AudioFileError` instead of raw CoreAudio codes.
+    static func validateReadableFile(at url: URL) throws -> TimeInterval {
+        let fileName = url.lastPathComponent
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value == 0 {
+            throw AudioFileError.emptyAudio(fileName: fileName)
+        }
+        let audioFile: AVAudioFile
+        do {
+            audioFile = try AVAudioFile(forReading: url)
+        } catch {
+            throw AudioFileError.unreadable(fileName: fileName)
+        }
+        let sampleRate = audioFile.processingFormat.sampleRate
+        guard audioFile.length > 0, sampleRate > 0 else {
+            throw AudioFileError.emptyAudio(fileName: fileName)
+        }
+        return Double(audioFile.length) / sampleRate
+    }
+
+    private static func friendlyReadError(_ error: Error, fileName: String) -> String {
+        let nsError = error as NSError
+        if nsError.domain == NSOSStatusErrorDomain {
+            return "Stopped reading “\(fileName)” because the audio file is damaged or truncated."
+        }
+        return "Stopped reading “\(fileName)”: \(error.localizedDescription)"
+    }
+
     func pause() {
         playback?.pause()
         audioPlayer?.pause()
@@ -101,13 +167,29 @@ final class AudioFileStreamer {
         readAhead: ReadAheadLimit? = nil,
         onAudio: @escaping @Sendable (CapturedAudio) -> Void,
         onProgress: @escaping @Sendable (TimeInterval, TimeInterval) -> Void,
-        onFinished: @escaping @Sendable () -> Void
+        onFinished: @escaping @Sendable () -> Void,
+        onComplete: (@Sendable (AudioFileStreamResult) -> Void)? = nil
     ) throws {
         stop()
 
-        let audioFile = try AVAudioFile(forReading: fileURL)
+        let fileName = fileURL.lastPathComponent
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value == 0 {
+            throw AudioFileError.emptyAudio(fileName: fileName)
+        }
+        let audioFile: AVAudioFile
+        do {
+            audioFile = try AVAudioFile(forReading: fileURL)
+        } catch {
+            throw AudioFileError.unreadable(fileName: fileName)
+        }
         let sourceFormat = audioFile.processingFormat
-        let totalDuration = Double(audioFile.length) / sourceFormat.sampleRate
+        let expectedFrames = audioFile.length
+        guard expectedFrames > 0, sourceFormat.sampleRate > 0 else {
+            throw AudioFileError.emptyAudio(fileName: fileName)
+        }
+        let totalDuration = Double(expectedFrames) / sourceFormat.sampleRate
         let resampler = StreamingAudioResampler()
         let playback = Playback()
         self.playback = playback
@@ -124,6 +206,8 @@ final class AudioFileStreamer {
         streamTask = Task.detached(priority: .userInitiated) {
             let chunkFrames: AVAudioFrameCount = AVAudioFrameCount(max(1600, Int(sourceFormat.sampleRate * 0.1)))
             var elapsedSeconds: TimeInterval = 0
+            var framesRead: AVAudioFramePosition = 0
+            var readError: String?
             var readAhead = readAhead
             // In real time, each chunk is due at a fixed point on a clock started at the first chunk
             // (and again after each pause), so processing time and sleep overshoot (about 7 ms per
@@ -135,13 +219,18 @@ final class AudioFileStreamer {
                     readAhead = nil
                 }
                 if await playback.waitIfPaused() { clock = nil }
-                if Task.isCancelled { return }
+                if Task.isCancelled { break }
+                if expectedFrames > 0 && audioFile.framePosition >= expectedFrames {
+                    break
+                }
                 guard let readBuf = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: chunkFrames) else {
+                    readError = "Couldn’t allocate an audio buffer while reading “\(fileName)”."
                     break
                 }
                 do {
                     try audioFile.read(into: readBuf, frameCount: chunkFrames)
                 } catch {
+                    readError = Self.friendlyReadError(error, fileName: fileName)
                     break
                 }
 
@@ -149,6 +238,7 @@ final class AudioFileStreamer {
                     break
                 }
 
+                framesRead += AVAudioFramePosition(readBuf.frameLength)
                 let chunkDuration = Double(readBuf.frameLength) / sourceFormat.sampleRate
                 if let converted = resampler.convertTo16kMono(readBuf) {
                     // A file has no capture time; stamp the chunk as if it had just been heard.
@@ -168,7 +258,17 @@ final class AudioFileStreamer {
                 }
             }
 
-            if !Task.isCancelled {
+            let cancelled = Task.isCancelled
+            let result = AudioFileStreamResult(
+                framesRead: framesRead,
+                expectedFrames: expectedFrames,
+                durationRead: elapsedSeconds,
+                expectedDuration: totalDuration,
+                error: readError,
+                wasCancelled: cancelled
+            )
+            onComplete?(result)
+            if !cancelled {
                 onFinished()
             }
         }

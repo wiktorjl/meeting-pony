@@ -9,13 +9,20 @@ final class NeuralSpeakerEmbedder: @unchecked Sendable {
 
     private let lock = NSLock()
     private var manager: DiarizerManager?
+    private var testReady = false
     private var loadTask: Task<Bool, Never>?
+    private var loadInFlight = false
+    private let testLoader: (@Sendable () async -> Bool)?
     /// Serializes CoreML inference (DiarizerManager is not thread-safe).
     private let inferenceLock = NSLock()
 
+    init(testLoader: (@Sendable () async -> Bool)? = nil) {
+        self.testLoader = testLoader
+    }
+
     var isReady: Bool {
         lock.lock(); defer { lock.unlock() }
-        return manager != nil
+        return manager != nil || testReady
     }
 
     /// Starts loading (downloading on first run) in the background. Safe to call repeatedly.
@@ -23,6 +30,20 @@ final class NeuralSpeakerEmbedder: @unchecked Sendable {
     func loadIfNeeded() -> Task<Bool, Never> {
         lock.lock(); defer { lock.unlock() }
         if let loadTask { return loadTask }
+        loadInFlight = true
+        if let testLoader {
+            let task = Task.detached(priority: .utility) { [weak self] () -> Bool in
+                let ok = await testLoader()
+                self?.lock.lock()
+                self?.testReady = ok
+                self?.loadInFlight = false
+                if !ok { self?.loadTask = nil }
+                self?.lock.unlock()
+                return ok
+            }
+            loadTask = task
+            return task
+        }
         let task = Task.detached(priority: .utility) { [weak self] () -> Bool in
             do {
                 let models = try await DiarizerModels.downloadIfNeeded()
@@ -30,12 +51,14 @@ final class NeuralSpeakerEmbedder: @unchecked Sendable {
                 mgr.initialize(models: models)
                 self?.lock.lock()
                 self?.manager = mgr
+                self?.loadInFlight = false
                 self?.lock.unlock()
                 return true
             } catch {
                 NSLog("MeetingPony: neural speaker model unavailable (\(error)); using MFCC voiceprints")
                 self?.lock.lock()
                 self?.loadTask = nil // allow retry later (e.g. when network comes back)
+                self?.loadInFlight = false
                 self?.lock.unlock()
                 return false
             }
@@ -44,20 +67,31 @@ final class NeuralSpeakerEmbedder: @unchecked Sendable {
         return task
     }
 
-    /// Waits up to `timeout` seconds for the model to become ready.
+    /// Waits up to `timeout` seconds for the model to become ready, returning promptly on
+    /// readiness, load failure, timeout, or task cancellation (never blocking on an uncancellable
+    /// download task inside a task group).
     func waitUntilReady(timeout: TimeInterval) async -> Bool {
         if isReady { return true }
-        let task = loadIfNeeded()
-        return await withTaskGroup(of: Bool.self) { group in
-            group.addTask { await task.value }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                return false
+        guard !Task.isCancelled, timeout > 0 else { return isReady }
+        _ = loadIfNeeded()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(timeout))
+        let pollStep: Duration = .milliseconds(50)
+        while !Task.isCancelled {
+            let (ready, loading): (Bool, Bool) = lock.withLock {
+                (manager != nil || testReady, loadInFlight)
             }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+            if ready { return true }
+            if !loading { return false }
+            let remaining = clock.now.duration(to: deadline)
+            if remaining <= .zero { return isReady }
+            do {
+                try await clock.sleep(for: min(remaining, pollStep))
+            } catch {
+                return isReady
+            }
         }
+        return isReady
     }
 
     /// L2-normalized 256-d embedding for 16 kHz mono audio of (ideally) one speaker.

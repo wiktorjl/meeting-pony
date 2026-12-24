@@ -6,6 +6,21 @@ struct VoiceProfileStore {
     let directoryURL: URL
     private var fileURL: URL { directoryURL.appendingPathComponent("wespeaker-v1.plist") }
 
+    /// Non-nil when the voice library on disk exists but cannot be read or validated.
+    var loadError: String? {
+        do {
+            _ = try load()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// True when the saved voice library file is unreadable or corrupt.
+    var isCorrupt: Bool {
+        loadError != nil
+    }
+
     func load() throws -> [RememberedSpeaker] {
         let data: Data
         do {
@@ -20,10 +35,34 @@ struct VoiceProfileStore {
         return profiles
     }
 
+    /// Moves an unreadable voice library file aside (e.g., `wespeaker-v1.corrupt-<timestamp>.plist`)
+    /// so voice features can start fresh without destroying the original file.
+    /// Returns the quarantined file URL, or `nil` if no corrupt library file exists.
+    @discardableResult
+    func quarantineCorruptLibrary() throws -> URL? {
+        let files = FileManager.default
+        guard files.fileExists(atPath: fileURL.path) else { return nil }
+        guard isCorrupt else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+        var backupURL = directoryURL.appendingPathComponent("wespeaker-v1.corrupt-\(stamp).plist")
+        if files.fileExists(atPath: backupURL.path) {
+            backupURL = directoryURL.appendingPathComponent("wespeaker-v1.corrupt-\(stamp)-\(UUID().uuidString.prefix(8)).plist")
+        }
+        try files.moveItem(at: fileURL, to: backupURL)
+        return backupURL
+    }
+
     func save(_ profiles: [RememberedSpeaker]) throws {
         let files = FileManager.default
         if profiles.isEmpty {
-            try files.removeItem(at: fileURL)
+            do {
+                try files.removeItem(at: fileURL)
+            } catch CocoaError.fileNoSuchFile {
+                // Already absent.
+            }
             return
         }
         try files.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
