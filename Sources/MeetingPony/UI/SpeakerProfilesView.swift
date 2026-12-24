@@ -33,12 +33,16 @@ struct SpeakerEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 7) {
-                RoundedRectangle(cornerRadius: 2).fill(speaker.color).frame(width: 9, height: 9)
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(speaker.color)
+                    .frame(width: 8, height: 8)
+                    .shadow(color: speaker.color.opacity(0.6), radius: 2)
                 Text("SPEAKER")
-                    .font(AppTheme.monoLabel(10, weight: .bold))
-                    .tracking(0.8)
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.9)
+                    .foregroundStyle(AppTheme.ink)
             }
 
             if let match, let profile = library.profile(match.profileID) {
@@ -46,51 +50,84 @@ struct SpeakerEditor: View {
             }
 
             TextField("Speaker name", text: $name)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .foregroundStyle(AppTheme.ink)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .recessedWell(cornerRadius: 3)
                 .onSubmit(save)
 
             if let loadError = library.loadError {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(loadError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Move Aside & Start Over") {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5)
+                        Text(loadError)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.ledAmber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Button {
                         do {
                             try controller.resetCorruptVoiceLibrary()
                             error = nil
                         } catch {
                             self.error = error.localizedDescription
                         }
+                    } label: {
+                        Text("MOVE ASIDE & START OVER")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .frame(height: 23)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 2.5))
                     Text("Backs up the unreadable voice file aside so you can save and recognize voices again.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppTheme.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(9)
+                .recessedWell(cornerRadius: 3, accentBorder: AppTheme.ledAmber.opacity(0.45))
             } else if canRemember || hasSample {
                 if canRemember {
-                    Toggle("Remember this voice", isOn: $remember)
+                    HardwareToggleRow(title: "Remember this voice", isOn: $remember, accentColor: AppTheme.ledMint)
                     Text(rememberCaption)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("Editing the name changes this recording only.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.inkSecondary)
                 }
                 if hasSample, match?.kind != .confirmed, library.profiles.contains(where: { $0.id != match?.profileID }) {
-                    Menu(match == nil ? "Confirm as a saved speaker…" : "Confirm as another speaker…") {
+                    Menu {
                         ForEach(library.profiles.filter { $0.id != match?.profileID }) { profile in
                             Button(profile.name) { confirm(profile.id) }
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(match == nil ? "CONFIRM AS SAVED SPEAKER…" : "CONFIRM AS ANOTHER SPEAKER…")
+                                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                .tracking(0.4)
+                            Spacer()
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 7.5, weight: .bold))
+                        }
+                        .foregroundStyle(AppTheme.ink)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
                     }
-                    .controlSize(.small)
+                    .menuStyle(.button)
+                    .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
+                    .menuIndicator(.hidden)
                     .help("Apply the saved name and update its voiceprint with this speaker’s voice.")
                 }
             } else {
                 Text(unavailableReason)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if controller.activeMeetingID != meetingID && !library.profiles.isEmpty {
                     historyLink
@@ -98,19 +135,42 @@ struct SpeakerEditor: View {
             }
 
             if let error {
-                Text(error).font(.caption).foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.signalOrange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
-            HStack {
+            HStack(spacing: 6) {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(willRemember ? "Save & Remember" : "Save Name", action: save)
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.signalOrange)
-                    .disabled(!canSave)
+                Button {
+                    dismiss()
+                } label: {
+                    Text("CANCEL")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 25)
+                }
+                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
+                .keyboardShortcut(.cancelAction)
+
+                Button(action: save) {
+                    Text(willRemember ? "SAVE & REMEMBER" : "SAVE NAME")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .frame(height: 25)
+                }
+                .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 2.5))
+                .disabled(!canSave)
+                .opacity(canSave ? 1 : 0.45)
             }
-            .controlSize(.small)
         }
         .onAppear {
             name = speaker.label
@@ -125,12 +185,16 @@ struct SpeakerEditor: View {
     }
 
     private var historyLink: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             if let id = speaker.profileLink?.profileID, let profile = library.profile(id) {
-                Text(speaker.profileLink == .nameOnly(id) ? "Name only · \(profile.name)" : "Linked to \(profile.name)")
-                    .font(.callout.weight(.medium))
+                HStack(spacing: 5) {
+                    HardwareLED(color: AppTheme.ledBlue, isOn: true, size: 4.5)
+                    Text(speaker.profileLink == .nameOnly(id) ? "Name only · \(profile.name)" : "Linked to \(profile.name)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(AppTheme.ink)
+                }
             }
-            Menu("Link to speaker history…") {
+            Menu {
                 ForEach(library.profiles) { profile in
                     Button(profile.name) {
                         controller.linkSpeaker(meetingID: meetingID, speakerID: speaker.id, to: profile.id)
@@ -144,10 +208,26 @@ struct SpeakerEditor: View {
                         dismiss()
                     }
                 }
+            } label: {
+                HStack(spacing: 5) {
+                    Text("LINK TO SPEAKER HISTORY…")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.4)
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                }
+                .foregroundStyle(AppTheme.ink)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
             }
-            .controlSize(.small)
+            .menuStyle(.button)
+            .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
+            .menuIndicator(.hidden)
+
             Text("Links these lines without changing the transcript or the saved voiceprint.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption)
+                .foregroundStyle(AppTheme.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -180,29 +260,56 @@ struct SpeakerEditor: View {
     @ViewBuilder
     private func matchDetails(_ match: SpeakerMatch, _ profile: RememberedSpeaker) -> some View {
         if match.kind == .confirmed {
-            Label("Saved as \(profile.name)", systemImage: "checkmark.circle.fill")
-                .font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                HardwareLED(color: AppTheme.ledMint, isOn: true, size: 5)
+                Text("SAVED AS \(profile.name.uppercased())")
+                    .font(AppTheme.monoLabel(9, weight: .bold))
+                    .foregroundStyle(AppTheme.ledMint)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .recessedWell(cornerRadius: 3, accentBorder: AppTheme.ledMint.opacity(0.35))
         } else {
             VStack(alignment: .leading, spacing: 7) {
-                Label(match.kind == .automatic ? "Recognized as \(profile.name)" : "Possibly \(profile.name)",
-                      systemImage: "waveform")
-                    .font(.callout.weight(.semibold))
+                HStack(spacing: 6) {
+                    HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5)
+                    Text(match.kind == .automatic ? "RECOGNIZED AS \(profile.name.uppercased())" : "POSSIBLY \(profile.name.uppercased())")
+                        .font(AppTheme.monoLabel(9, weight: .bold))
+                        .foregroundStyle(AppTheme.ledAmber)
+                }
                 Text("Confirm to use this name and improve the saved voiceprint.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button("Confirm") { confirm(profile.id) }
-                    Button(match.kind == .suggested ? "Dismiss" : "Wrong Speaker") {
+                HStack(spacing: 6) {
+                    Button {
+                        confirm(profile.id)
+                    } label: {
+                        Text("CONFIRM")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .frame(height: 22)
+                    }
+                    .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 2.5))
+
+                    Button {
                         controller.rejectSpeakerMatch(meetingID: meetingID, speakerID: speaker.id)
                         name = match.originalLabel
                         error = nil
+                    } label: {
+                        Text(match.kind == .suggested ? "DISMISS" : "WRONG SPEAKER")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(AppTheme.inkSecondary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
                     }
+                    .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                 }
-                .controlSize(.small)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(speaker.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            .recessedWell(cornerRadius: 3, accentBorder: AppTheme.ledAmber.opacity(0.4))
         }
     }
 
@@ -262,18 +369,18 @@ struct SpeakerProfileMenu: View {
         } label: {
             HStack(spacing: 4) {
                 Text("MANAGE")
-                    .font(AppTheme.monoLabel(9, weight: .bold))
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
                     .tracking(0.5)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 7.5, weight: .bold))
             }
             .foregroundStyle(AppTheme.ink)
             .padding(.horizontal, 8)
-            .frame(height: 24)
+            .frame(height: 22)
         }
         .menuIndicator(.hidden)
         .menuStyle(.button)
-        .buttonStyle(HardwareKeyButtonStyle())
+        .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
         .fixedSize()
         .accessibilityLabel("Manage \(profile.name)")
         .help("Rename, merge, or forget this speaker profile")

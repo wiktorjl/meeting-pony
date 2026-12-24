@@ -10,92 +10,142 @@ struct SpeakerDirectory: View {
         VStack(spacing: 0) {
             SidebarSearchField(text: $search, prompt: "Search voices…")
                 .padding(.horizontal, 8)
-                .padding(.top, 8)
+                .padding(.top, 7)
                 .padding(.bottom, 6)
 
-            if profiles.isEmpty {
-                VStack(spacing: 6) {
-                    Text(search.isEmpty ? "NO SAVED VOICES" : "NO MATCHES")
-                        .font(AppTheme.monoLabel(9.5, weight: .bold))
-                        .tracking(0.9)
-                        .foregroundStyle(AppTheme.inkTertiary)
-                    Text(search.isEmpty ? "Remember a speaker from any transcript." : "Try another name.")
-                        .font(.caption)
-                        .foregroundStyle(AppTheme.inkSecondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding()
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        Text("SAVED VOICES")
-                            .font(AppTheme.monoLabel(8, weight: .bold))
+            Group {
+                if profiles.isEmpty {
+                    VStack(spacing: 6) {
+                        HardwareLED(color: AppTheme.ledMint, isOn: !search.isEmpty, size: 5)
+                        Text(search.isEmpty ? "NO SAVED VOICES" : "NO MATCHES")
+                            .font(AppTheme.monoLabel(9.5, weight: .bold))
                             .tracking(0.9)
                             .foregroundStyle(AppTheme.inkTertiary)
-                            .padding(.horizontal, 10)
-                            .padding(.top, 6)
+                        Text(search.isEmpty ? "Remember a speaker from any transcript." : "Try another name.")
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.inkSecondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding()
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text("SAVED VOICES")
+                                    .font(AppTheme.monoLabel(8, weight: .bold))
+                                    .tracking(1.0)
+                                    .foregroundStyle(AppTheme.inkTertiary)
+                                Rectangle()
+                                    .fill(AppTheme.hairlineSoft)
+                                    .frame(height: 1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.top, 5)
                             .padding(.bottom, 3)
 
-                        ForEach(profiles) { profile in
-                            let count = history.recordings(for: profile.id).count
-                            let isSelected = selection == profile.id
-                            Button {
-                                selection = profile.id
-                            } label: {
-                                HStack(spacing: 9) {
-                                    SpeakerMonogram(profile: profile, size: 24)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(profile.name)
-                                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                                            .foregroundStyle(isSelected ? AppTheme.ink : AppTheme.inkSecondary)
-                                            .lineLimit(1)
-                                        Text("\(count) \(count == 1 ? "call" : "calls")")
-                                            .font(AppTheme.monoLabel(8.5, weight: .medium))
-                                            .foregroundStyle(AppTheme.inkTertiary)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.leading, 10)
-                                .padding(.trailing, 8)
-                                .padding(.vertical, 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(isSelected ? AppTheme.selectedRow : Color.clear)
+                            ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
+                                let count = history.recordings(for: profile.id).count
+                                SpeakerDirectoryRow(
+                                    index: index + 1,
+                                    profile: profile,
+                                    callCount: count,
+                                    isSelected: selection == profile.id,
+                                    onSelect: { selection = profile.id }
                                 )
-                                .overlay(alignment: .leading) {
-                                    if isSelected {
-                                        RoundedRectangle(cornerRadius: 1)
-                                            .fill(AppTheme.signalOrange)
-                                            .frame(width: 2.5)
-                                            .padding(.vertical, 4)
-                                    }
-                                }
-                                .padding(.horizontal, 6)
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                         }
+                        .padding(.vertical, 4)
                     }
-                    .padding(.bottom, 10)
                 }
             }
+            .recessedWell(cornerRadius: 3, fill: AppTheme.playlistWell)
+            .padding(.horizontal, 7)
+            .padding(.bottom, 7)
 
             HStack {
-                Text("\(profiles.count) \(profiles.count == 1 ? "voice" : "voices")")
-                    .font(AppTheme.monoLabel(9, weight: .medium))
-                    .foregroundStyle(AppTheme.inkTertiary)
+                let countStr = String(format: "%02d", profiles.count)
+                Text("\(countStr) \(profiles.count == 1 ? "VOICE" : "VOICES")")
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                    .foregroundStyle(AppTheme.oledGreen.opacity(0.85))
+                    .padding(.horizontal, 6)
+                    .frame(height: 20)
+                    .recessedWell(cornerRadius: 2.5, fill: AppTheme.oledTop)
                 Spacer()
+                WinampTelemetryBadge(text: "LOCAL", tint: AppTheme.oledDim, isLit: false)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(Color(hex: "#15181E"))
+            .padding(.horizontal, 7)
+            .frame(height: 30)
+            .background(
+                LinearGradient(
+                    colors: [AppTheme.subBarTop, AppTheme.subBarBottom],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
             .overlay(alignment: .top) {
-                Rectangle().fill(AppTheme.hairlineSoft).frame(height: 1)
+                Rectangle().fill(AppTheme.seam).frame(height: 1)
             }
         }
         .background(AppTheme.surfaceRail)
+    }
+}
+
+private struct SpeakerDirectoryRow: View {
+    let index: Int
+    let profile: RememberedSpeaker
+    let callCount: Int
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                Text(String(format: "%02d.", index))
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                    .foregroundStyle(isSelected ? AppTheme.signalOrange : AppTheme.inkTertiary.opacity(0.8))
+                    .fixedSize()
+
+                SpeakerMonogram(profile: profile, size: 22)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(profile.name)
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? AppTheme.oledInk : AppTheme.inkSecondary)
+                        .lineLimit(1)
+                    Text("\(callCount) \(callCount == 1 ? "CALL" : "CALLS")")
+                        .font(AppTheme.monoLabel(8, weight: .medium))
+                        .foregroundStyle(isSelected ? AppTheme.oledGreen.opacity(0.85) : AppTheme.inkTertiary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 7)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(isSelected ? AppTheme.selectedRow : (isHovered ? AppTheme.hoverRow : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .strokeBorder(isSelected ? AppTheme.signalOrange.opacity(0.35) : .clear, lineWidth: 0.75)
+            )
+            .overlay(alignment: .leading) {
+                if isSelected {
+                    Rectangle()
+                        .fill(AppTheme.signalOrange)
+                        .frame(width: 2.5)
+                        .padding(.vertical, 2)
+                }
+            }
+            .padding(.horizontal, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -110,7 +160,11 @@ private struct SpeakerMonogram: View {
             .font(AppTheme.monoLabel(size * 0.38, weight: .bold))
             .foregroundStyle(.white)
             .frame(width: size, height: size)
-            .background(color, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .background(color, in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.2), lineWidth: 0.75)
+            )
             .accessibilityHidden(true)
     }
 }
@@ -124,96 +178,127 @@ struct SpeakerHistoryView: View {
     @State private var editingSegmentID: UUID?
 
     var body: some View {
-        if let profile {
-            let recordings = history.recordings(for: profile.id, matching: search)
-            VStack(alignment: .leading, spacing: 12) {
-                // Recessed Profile Header
-                RecessedOLEDWell(cornerRadius: 5.5) {
-                    HStack(spacing: 12) {
-                        SpeakerMonogram(profile: profile, size: 38)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(profile.name)
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(AppTheme.oledInk)
-                                .lineLimit(2)
-                                .accessibilityAddTraits(.isHeader)
-                            Text(summary(for: recordings))
-                                .font(AppTheme.monoLabel(9.5, weight: .medium))
-                                .foregroundStyle(AppTheme.oledDim)
-                        }
-                        Spacer()
-                        SpeakerProfileMenu(controller: controller, profile: profile)
-                    }
-                    .padding(14)
+        VStack(spacing: 0) {
+            // Aligned 34px Sub-Toolbar matching Left Rail and Transcript/Summary/Ask views
+            DeckSubBar(height: AppTheme.subBarHeight, horizontalPadding: 14) {
+                HardwareLED(
+                    color: profile != nil ? AppTheme.ledMint : AppTheme.inkTertiary,
+                    isOn: profile != nil,
+                    size: 5
+                )
+                Text(profile.map { "VOICE · \($0.name.uppercased())" } ?? "VOICE BANK")
+                    .font(AppTheme.monoLabel(9, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(AppTheme.inkSecondary)
+                    .lineLimit(1)
+                WinampTelemetryBadge(text: "ON-DEVICE VOICEPRINTS", tint: AppTheme.oledDim, isLit: false)
+                Spacer(minLength: 4)
+                if let profile {
+                    SpeakerProfileMenu(controller: controller, profile: profile)
                 }
+            }
 
-                SidebarSearchField(text: $search, prompt: "Filter \(profile.name)’s words or call titles…")
-
-                if recordings.isEmpty {
-                    VStack(spacing: 6) {
-                        Text(search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "NO TRANSCRIPT LINES" : "NO MATCHING LINES")
-                            .font(AppTheme.monoLabel(9.5, weight: .bold))
-                            .tracking(0.8)
-                            .foregroundStyle(AppTheme.inkTertiary)
-                        Text(search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                             ? "New matches will appear here. You can also link a speaker from an older transcript."
-                             : "Try clearing the filter above.")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.inkSecondary)
-                            .multilineTextAlignment(.center)
+            if let profile {
+                let recordings = history.recordings(for: profile.id, matching: search)
+                VStack(alignment: .leading, spacing: 12) {
+                    // Recessed OLED Profile Header
+                    RecessedOLEDWell(cornerRadius: 3.5) {
+                        HStack(spacing: 12) {
+                            SpeakerMonogram(profile: profile, size: 38)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(profile.name)
+                                    .font(.system(size: 17.5, weight: .semibold))
+                                    .foregroundStyle(AppTheme.oledInk)
+                                    .lineLimit(2)
+                                    .accessibilityAddTraits(.isHeader)
+                                Text(summary(for: recordings).uppercased())
+                                    .font(AppTheme.monoLabel(9, weight: .medium))
+                                    .tracking(0.5)
+                                    .foregroundStyle(AppTheme.oledGreen.opacity(0.85))
+                            }
+                            Spacer()
+                            WinampTelemetryBadge(
+                                text: "\(profile.confirmations) \(profile.confirmations == 1 ? "SAMPLE" : "SAMPLES")",
+                                tint: AppTheme.signalOrange
+                            )
+                        }
+                        .padding(13)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(recordings) { recording in
-                                Section {
-                                    ForEach(recording.turns) { turn in
-                                        SpeakerHistoryTurn(controller: controller, meetingID: recording.id,
-                                                           turn: turn, query: search, editingSegmentID: $editingSegmentID) {
-                                            openTurn(recording.id, turn.id)
+
+                    SidebarSearchField(text: $search, prompt: "Filter \(profile.name)’s words or call titles…")
+
+                    if recordings.isEmpty {
+                        HardwareEmptyWell(
+                            title: search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? "NO TRANSCRIPT LINES"
+                                : "NO MATCHING LINES",
+                            message: search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? "New matches will appear here. You can also link a speaker from an older transcript."
+                                : "Try clearing the filter above."
+                        )
+                        Spacer()
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(recordings) { recording in
+                                    Section {
+                                        ForEach(recording.turns) { turn in
+                                            SpeakerHistoryTurn(controller: controller, meetingID: recording.id,
+                                                               turn: turn, query: search, editingSegmentID: $editingSegmentID) {
+                                                openTurn(recording.id, turn.id)
+                                            }
                                         }
+                                    } header: {
+                                        recordingHeader(recording, profileID: profile.id)
                                     }
-                                } header: {
-                                    recordingHeader(recording, profileID: profile.id)
                                 }
                             }
+                            .padding(.bottom, 18)
                         }
-                        .padding(.bottom, 18)
+                        .id(profile.id)
                     }
-                    .id(profile.id)
                 }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .frame(maxWidth: 760, maxHeight: .infinity, alignment: .topLeading)
-            .frame(maxWidth: .infinity)
-            .background(AppTheme.surfacePrimary)
-        } else if let error = controller.recognition.loadError {
-            ContentUnavailableView("Can’t Load Speakers", systemImage: "exclamationmark.triangle",
-                                   description: Text(error))
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .frame(maxWidth: 760, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity)
+            } else if let error = controller.recognition.loadError {
+                VStack {
+                    HardwareEmptyWell(
+                        title: "CAN’T LOAD SPEAKERS",
+                        message: error,
+                        ledColor: AppTheme.ledAmber,
+                        ledOn: true
+                    )
+                    .frame(maxWidth: 480)
+                }
+                .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(AppTheme.surfacePrimary)
-        } else if controller.recognition.profiles.isEmpty {
-            VStack(spacing: 8) {
-                Text("NO SAVED VOICES YET")
-                    .font(AppTheme.monoLabel(10, weight: .bold))
-                    .tracking(0.9)
-                    .foregroundStyle(AppTheme.inkTertiary)
-                Text("Click a speaker chip in any call and choose “Save & Remember” to recognize their voice across future meetings.")
-                    .font(.callout)
-                    .foregroundStyle(AppTheme.inkSecondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 360)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(AppTheme.surfacePrimary)
-        } else {
-            ContentUnavailableView("No matching voices", systemImage: "magnifyingglass",
-                                   description: Text("Try another name or clear the search."))
+            } else if controller.recognition.profiles.isEmpty {
+                VStack {
+                    HardwareEmptyWell(
+                        title: "NO SAVED VOICES YET",
+                        message: "Click a speaker chip in any call and choose “Save & Remember” to recognize their voice across future meetings.",
+                        ledColor: AppTheme.ledMint,
+                        ledOn: true
+                    )
+                    .frame(maxWidth: 480)
+                }
+                .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(AppTheme.surfacePrimary)
+            } else {
+                VStack {
+                    HardwareEmptyWell(
+                        title: "NO MATCHING VOICES",
+                        message: "Try another name or clear the search."
+                    )
+                    .frame(maxWidth: 440)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
+        .background(AppTheme.surfacePrimary)
     }
 
     private func summary(for recordings: [SpeakerHistory.Recording]) -> String {
@@ -225,7 +310,7 @@ struct SpeakerHistoryView: View {
 
     private func recordingHeader(_ recording: SpeakerHistory.Recording, profileID: UUID) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
+            EtchedSeam(axis: .horizontal)
             HStack(spacing: 7) {
                 if recording.id == controller.activeMeetingID {
                     HardwareLED(
@@ -241,12 +326,12 @@ struct SpeakerHistoryView: View {
                     .lineLimit(2)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
-                Text(recording.date.formatted(date: .abbreviated, time: .shortened))
-                    .font(AppTheme.monoLabel(9, weight: .medium))
+                Text(recording.date.formatted(date: .abbreviated, time: .shortened).uppercased())
+                    .font(AppTheme.monoLabel(8.5, weight: .medium))
                     .foregroundStyle(AppTheme.inkTertiary)
                     .fixedSize()
             }
-            .padding(.top, 7)
+            .padding(.top, 6)
 
             ForEach(recording.nameOnlySpeakers) { speaker in
                 if recording.turns.contains(where: { $0.speakerId == speaker.id }) {
@@ -257,22 +342,30 @@ struct SpeakerHistoryView: View {
                             .foregroundStyle(AppTheme.inkSecondary)
                             .lineLimit(1)
                         Spacer(minLength: 0)
-                        Button("Link") {
+                        Button {
                             controller.linkSpeaker(meetingID: recording.id, speakerID: speaker.id, to: profileID)
+                        } label: {
+                            Text("LINK")
+                                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .frame(height: 20)
                         }
-                        .font(AppTheme.monoLabel(9, weight: .bold))
-                        .foregroundStyle(AppTheme.signalOrange)
-                        .buttonStyle(.plain)
+                        .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 2.5))
 
-                        Button("Exclude") {
+                        Button {
                             controller.linkSpeaker(meetingID: recording.id, speakerID: speaker.id, to: nil)
+                        } label: {
+                            Text("EXCLUDE")
+                                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                .foregroundStyle(AppTheme.inkSecondary)
+                                .padding(.horizontal, 7)
+                                .frame(height: 20)
                         }
-                        .font(AppTheme.monoLabel(9, weight: .bold))
-                        .foregroundStyle(AppTheme.inkSecondary)
-                        .buttonStyle(.plain)
+                        .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                     }
                     .padding(8)
-                    .recessedWell(cornerRadius: 4)
+                    .recessedWell(cornerRadius: 3)
                 }
             }
         }
@@ -289,25 +382,18 @@ private struct SpeakerHistoryTurn: View {
     @Binding var editingSegmentID: UUID?
     let open: () -> Void
 
+    @State private var isHovered = false
+
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Button(action: open) {
-                Text(turn.formattedTime)
-                    .font(AppTheme.monoLabel(9.5, weight: .bold))
-                    .foregroundStyle(AppTheme.signalOrange)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(AppTheme.selectedTint, in: RoundedRectangle(cornerRadius: 3))
-                    .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(AppTheme.signalOrange.opacity(0.4), lineWidth: 0.75))
-            }
-            .buttonStyle(.plain)
-            .help("Show this line in the full transcript")
+            TranscriptJumpChip(time: turn.formattedTime, action: open)
+                .help("Show this line in the full transcript")
 
             VStack(alignment: .leading, spacing: 3) {
                 EditableTranscriptText(controller: controller, meetingID: meetingID, segment: turn,
                                        query: query, editingSegmentID: $editingSegmentID,
                                        englishOnly: controller.englishOnlyTranscript)
-                    .foregroundStyle(AppTheme.ink.opacity(0.9))
+                    .foregroundStyle(AppTheme.ink.opacity(0.92))
                 if !controller.englishOnlyTranscript,
                    let translated = turn.translatedText?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !translated.isEmpty,
@@ -328,14 +414,20 @@ private struct SpeakerHistoryTurn: View {
             Button(action: open) {
                 Image(systemName: "arrow.up.right")
                     .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(AppTheme.inkTertiary)
+                    .foregroundStyle(isHovered ? AppTheme.signalOrange : AppTheme.inkTertiary)
             }
             .buttonStyle(.plain)
             .help("Open in transcript")
         }
+        .padding(.horizontal, 6)
         .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .fill(isHovered ? AppTheme.hoverRow : Color.clear)
+        )
         .overlay(alignment: .bottom) {
             Rectangle().fill(AppTheme.hairlineSoft).frame(height: 1)
         }
+        .onHover { isHovered = $0 }
     }
 }

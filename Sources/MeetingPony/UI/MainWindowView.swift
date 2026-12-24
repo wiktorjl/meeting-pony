@@ -39,6 +39,12 @@ struct MainWindowView: View {
 
     @State private var detailTab: DeckDetailTab = .transcript
     @State private var showVoices = false
+
+    init(controller: MeetingController, initialTab: DeckDetailTab = .transcript, initialShowVoices: Bool = false) {
+        self.controller = controller
+        _detailTab = State(initialValue: initialTab)
+        _showVoices = State(initialValue: initialShowVoices)
+    }
     @State private var showVocabulary = false
     @State private var selectedProfileID: UUID?
     @State private var speakerSearch = ""
@@ -186,10 +192,10 @@ struct MainWindowView: View {
 
             if isCompactMode {
                 compactCallStack
-                    .padding(6)
+                    .padding(5)
             } else {
                 expandedReviewDeck
-                    .padding(5)
+                    .padding(4)
             }
 
             if let toast {
@@ -281,8 +287,8 @@ struct MainWindowView: View {
 
     private var compactCallStack: some View {
         VStack(spacing: 5) {
-            // MODULE 1: Head Deck (Title Strip + Recessed OLED + Transport Keys)
-            DeckModule(cornerRadius: 7) {
+            // MODULE 1: Head Deck (Winamp Grooved Titlebar + Recessed CRT LCD + Transport Keys)
+            DeckModule(cornerRadius: 4.5) {
                 VStack(spacing: 0) {
                     windowTitleStrip(
                         title: "MEETING PONY",
@@ -295,54 +301,56 @@ struct MainWindowView: View {
                         meeting: selectedMeeting,
                         isLive: selectedIsLive
                     )
-                    .padding(.horizontal, 8)
-                    .padding(.top, 8)
-                    .padding(.bottom, 7)
+                    .padding(.horizontal, 7)
+                    .padding(.top, 7)
+                    .padding(.bottom, 6)
 
                     compactTransportStrip
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
+                        .padding(.horizontal, 7)
+                        .padding(.bottom, 7)
                 }
             }
 
             // MODULE 2: Live Transcript Stream
-            DeckModule(cornerRadius: 7) {
+            DeckModule(cornerRadius: 4.5) {
                 VStack(spacing: 0) {
                     DeckModuleHeader(
                         title: compactStreamTitle,
-                        height: 22
+                        height: 24,
+                        active: selectedIsLive && controller.phase.isRecording
                     ) {
                         EmptyView()
                     } trailing: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             if selectedMeeting != nil {
-                                Button(detailTab == .summary ? "TRANSCRIPT" : "SUMMARY") {
-                                    detailTab = detailTab == .summary ? .transcript : .summary
+                                Button {
+                                    animateIfAllowed(.easeOut(duration: 0.12)) {
+                                        detailTab = detailTab == .summary ? .transcript : .summary
+                                    }
+                                } label: {
+                                    Text(detailTab == .summary ? "TRANSCRIPT" : "SUMMARY")
+                                        .font(AppTheme.monoLabel(8, weight: .bold))
+                                        .tracking(0.5)
+                                        .foregroundStyle(detailTab == .summary ? AppTheme.signalOrange : AppTheme.ledBlue)
+                                        .padding(.horizontal, 5.5)
+                                        .frame(height: 16)
                                 }
-                                .buttonStyle(.plain)
-                                .font(AppTheme.monoLabel(9, weight: .bold))
-                                .foregroundStyle(AppTheme.ledBlue)
+                                .buttonStyle(HardwareKeyButtonStyle(variant: detailTab == .summary ? .active : .standard, cornerRadius: 2.5))
                             }
                             if selectedIsLive && controller.phase == .finalizing {
-                                Text("SAVING…")
-                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                    .foregroundStyle(AppTheme.inkSecondary)
+                                WinampTelemetryBadge(text: "SAVING…", tint: AppTheme.inkSecondary)
                             } else if selectedIsLive && controller.phase == .starting {
-                                Text("STARTING…")
-                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                    .foregroundStyle(AppTheme.inkSecondary)
+                                WinampTelemetryBadge(text: "STARTING…", tint: AppTheme.ledAmber)
                             } else if selectedIsLive && controller.phase.isRecording {
-                                Text("LIVE")
-                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                    .foregroundStyle(AppTheme.ledMint)
+                                WinampTelemetryBadge(text: "LIVE", tint: AppTheme.ledMint)
                             } else if selectedIsLive && controller.phase.isPaused {
-                                Text("PAUSED")
-                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                                    .foregroundStyle(AppTheme.ledAmber)
+                                WinampTelemetryBadge(text: "PAUSED", tint: AppTheme.ledAmber)
                             } else if let meeting = selectedMeeting {
-                                Text(meeting.durationSeconds > 0 ? meeting.formattedDuration : "READY")
-                                    .font(AppTheme.monoLabel(8.5, weight: .semibold))
-                                    .foregroundStyle(AppTheme.inkTertiary)
+                                WinampTelemetryBadge(
+                                    text: meeting.durationSeconds > 0 ? meeting.formattedDuration : "READY",
+                                    tint: AppTheme.oledDim,
+                                    isLit: false
+                                )
                             }
 
                             if selectedMeeting != nil {
@@ -364,11 +372,12 @@ struct MainWindowView: View {
                                     }
                                 } label: {
                                     Image(systemName: "list.bullet")
-                                        .font(.system(size: 9.5, weight: .bold))
+                                        .font(.system(size: 8.5, weight: .bold))
                                         .foregroundStyle(AppTheme.inkSecondary)
+                                        .frame(width: 19, height: 16)
                                 }
                                 .menuStyle(.button)
-                                .buttonStyle(.plain)
+                                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                                 .menuIndicator(.hidden)
                                 .help("Switch recording")
                             }
@@ -414,7 +423,7 @@ struct MainWindowView: View {
 
             // MODULE 3: Quick Ask Strip (with collapsible live answer card)
             if let meeting = selectedMeeting {
-                DeckModule(cornerRadius: 7) {
+                DeckModule(cornerRadius: 4.5) {
                     CompactQuickAskModule(
                         controller: controller,
                         qaJob: controller.qaJob,
@@ -535,6 +544,7 @@ struct MainWindowView: View {
                     .frame(height: 25)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+                .fixedSize()
                 .help(controller.captureMode.recordHelpText)
 
                 Spacer(minLength: 4)
@@ -544,14 +554,14 @@ struct MainWindowView: View {
         }
     }
 
-    // MARK: - MODE B: EXPANDED REVIEW MODE (Cohesive 2-Pane Hardware Deck)
+    // MARK: - MODE B: EXPANDED REVIEW MODE (Cohesive 2-Pane Winamp Rack Deck)
 
     private var expandedReviewDeck: some View {
         let history = showVoices ? controller.speakerHistory : nil
         let profiles = showVoices ? visibleProfiles : []
         let profile = profiles.first { $0.id == selectedProfileID } ?? profiles.first
 
-        return DeckModule(cornerRadius: 8) {
+        return DeckModule(cornerRadius: 5) {
             VStack(spacing: 0) {
                 windowTitleStrip(
                     title: expandedWindowTitle,
@@ -560,18 +570,14 @@ struct MainWindowView: View {
 
                 expandedControlDeck
 
-                Rectangle()
-                    .fill(AppTheme.seam)
-                    .frame(height: 1)
+                EtchedSeam(axis: .horizontal)
 
-                // Clean 2-Pane Body (Left Archive/Voices Rail + Right Full-Width Main Well)
+                // Clean 2-Pane Body (Left Winamp Playlist/Voices Rail + Right Main Deck)
                 HStack(spacing: 0) {
                     leftRail(history: history, profiles: profiles)
-                        .frame(width: 224)
+                        .frame(width: 240)
 
-                    Rectangle()
-                        .fill(AppTheme.hairline)
-                        .frame(width: 1)
+                    EtchedSeam(axis: .vertical)
 
                     rightWorkspace(history: history, profile: profile)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -586,7 +592,7 @@ struct MainWindowView: View {
     }
 
     private var expandedWindowTitle: String {
-        if showVoices { return "SAVED VOICES" }
+        if showVoices { return "MEETING PONY · SAVED VOICES" }
         if let meeting = selectedMeeting {
             let dur = meeting.durationSeconds > 0 ? " · \(meeting.formattedDuration)" : ""
             return "\(meeting.title.uppercased())\(dur)"
@@ -596,16 +602,10 @@ struct MainWindowView: View {
 
     private var expandedControlDeck: some View {
         HStack(spacing: 8) {
-            // Left: Transport + Input Controls
+            // Left: Hardware Transport Keys
             switch controller.phase {
             case .recording, .paused:
                 let paused = controller.phase.isPaused
-                ExpandedLiveOLED(
-                    meters: controller.meters,
-                    paused: paused,
-                    isDualInput: isDualInputLiveSession
-                )
-
                 Button {
                     controller.stopRecording()
                 } label: {
@@ -618,9 +618,10 @@ struct MainWindowView: View {
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
-                    .frame(height: 26)
+                    .frame(height: 28)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+                .fixedSize()
                 .help("Stop recording (⌘R)")
 
                 Button {
@@ -635,22 +636,13 @@ struct MainWindowView: View {
                     }
                     .foregroundStyle(paused ? AppTheme.ledAmber : AppTheme.ink)
                     .padding(.horizontal, 9)
-                    .frame(height: 26)
+                    .frame(height: 28)
                 }
                 .buttonStyle(HardwareKeyButtonStyle())
+                .fixedSize()
                 .help(paused ? "Resume recording (⇧⌘P)" : "Pause recording (⇧⌘P)")
 
             case .starting:
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("STARTING…")
-                        .font(AppTheme.monoLabel(9.5, weight: .semibold))
-                        .foregroundStyle(AppTheme.inkSecondary)
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 26)
-                .recessedWell(cornerRadius: 4)
-
                 if controller.canCancelStart {
                     Button {
                         controller.cancelStart()
@@ -658,23 +650,15 @@ struct MainWindowView: View {
                         Text("CANCEL")
                             .font(AppTheme.monoLabel(9.5, weight: .bold))
                             .foregroundStyle(AppTheme.ink)
-                            .padding(.horizontal, 9)
-                            .frame(height: 26)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
                     }
                     .buttonStyle(HardwareKeyButtonStyle())
                     .help("Cancel before recording starts (⌘R)")
                 }
 
             case .finalizing:
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("SAVING…")
-                        .font(AppTheme.monoLabel(9.5, weight: .semibold))
-                        .foregroundStyle(AppTheme.inkSecondary)
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 26)
-                .recessedWell(cornerRadius: 4)
+                EmptyView()
 
             case .idle:
                 Button {
@@ -688,18 +672,27 @@ struct MainWindowView: View {
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 11)
-                    .frame(height: 26)
+                    .frame(height: 28)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+                .fixedSize()
                 .help(controller.captureMode.recordHelpText)
 
-                captureModeMenu(height: 26)
+                captureModeMenu(height: 28)
                 languageMenu
             }
 
-            Spacer(minLength: 8)
+            // Center-Left: Always-present Recessed Winamp Status LCD Deck
+            ExpandedDeckOLED(
+                controller: controller,
+                meters: controller.meters,
+                meeting: selectedMeeting,
+                isDualInput: isDualInputLiveSession
+            )
 
-            // Meeting views and export
+            Spacer(minLength: 4)
+
+            // Right: Mode Rack Switches + Export Keycap
             if !showVoices, let meeting = selectedMeeting {
                 HStack(spacing: 4) {
                     modeSwitchButton(.transcript, badge: nil)
@@ -710,11 +703,17 @@ struct MainWindowView: View {
                 exportMenu(for: meeting)
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(Color(hex: "#23262E"))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            LinearGradient(
+                colors: [Color(hex: "#282C36"), Color(hex: "#1F222A")],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1)
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
         }
     }
 
@@ -725,59 +724,76 @@ struct MainWindowView: View {
                 detailTab = tab
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
+                HardwareLED(color: AppTheme.signalOrange, isOn: isActive, size: 4)
                 Text(tab.label)
-                    .font(AppTheme.monoLabel(9.5, weight: .bold))
-                    .tracking(0.5)
+                    .font(AppTheme.monoLabel(9, weight: .bold))
+                    .tracking(0.6)
                 if let badge {
                     Text(badge)
-                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .font(AppTheme.monoLabel(8, weight: .bold))
                         .foregroundStyle(isActive ? AppTheme.signalOrange : AppTheme.inkTertiary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(
+                            isActive ? AppTheme.signalOrange.opacity(0.2) : AppTheme.wellFill,
+                            in: RoundedRectangle(cornerRadius: 2)
+                        )
                 }
             }
-            .foregroundStyle(isActive ? Color(hex: "#FF9957") : AppTheme.inkSecondary)
-            .padding(.horizontal, 9)
-            .frame(height: 26)
+            .foregroundStyle(isActive ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+            .padding(.horizontal, 8.5)
+            .frame(height: 28)
         }
         .buttonStyle(HardwareKeyButtonStyle(variant: isActive ? .active : .standard))
+        .lineLimit(1)
+        .fixedSize()
     }
 
-    // MARK: - Window Title Strip (Brushed Steel Winamp Header)
+    // MARK: - Window Title Strip (Authentic Winamp 2.x Grooved Steel Titlebar)
 
     private func windowTitleStrip(title: String, isCompact: Bool) -> some View {
-        HStack(spacing: 8) {
-            // Leave crisp clearance for native macOS traffic lights
+        let isLiveActive = controller.phase.isRecording
+        return HStack(spacing: 6) {
+            // Crisp clearance for native macOS traffic lights
             Spacer()
-                .frame(width: 66)
+                .frame(width: 64)
 
-            Spacer(minLength: 4)
+            WinampTitleGrooves(active: isLiveActive, stripeCount: 3)
+                .frame(minWidth: isCompact ? 10 : 28)
 
             Text(title)
                 .font(AppTheme.monoLabel(9.5, weight: .bold))
-                .tracking(1.1)
-                .foregroundStyle(Color(hex: "#B5BDCB"))
+                .tracking(1.2)
+                .foregroundStyle(isLiveActive ? AppTheme.oledInk : Color(hex: "#C8D0DE"))
+                .shadow(color: .black.opacity(0.85), radius: 0, x: 0, y: 1)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(1)
 
-            Spacer(minLength: 4)
+            WinampTitleGrooves(active: isLiveActive, stripeCount: 3)
+                .frame(minWidth: isCompact ? 10 : 28)
 
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Button {
                     floatOnTop.toggle()
                 } label: {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 3.5) {
                         HardwareLED(color: AppTheme.signalOrange, isOn: floatOnTop, size: 4.5)
-                        if !isCompact {
+                        if isCompact {
+                            Image(systemName: floatOnTop ? "pin.fill" : "pin")
+                                .font(.system(size: 7.5, weight: .bold))
+                        } else {
                             Text("PIN")
-                                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                .font(AppTheme.monoLabel(8, weight: .bold))
                                 .tracking(0.5)
                         }
                     }
-                    .foregroundStyle(floatOnTop ? AppTheme.signalOrange : AppTheme.inkTertiary)
-                    .padding(.horizontal, 5)
+                    .foregroundStyle(floatOnTop ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+                    .padding(.horizontal, isCompact ? 5 : 6)
                     .frame(height: 18)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HardwareKeyButtonStyle(variant: floatOnTop ? .active : .standard, cornerRadius: 2.5))
                 .help(floatOnTop ? "Unpin window from floating on top" : "Float window above other apps")
 
                 Button {
@@ -787,25 +803,21 @@ struct MainWindowView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: isCompact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 8, weight: .bold))
                         Text(isCompact ? "FULL" : "MINI")
-                            .font(AppTheme.monoLabel(8.5, weight: .bold))
-                            .tracking(0.5)
+                            .font(AppTheme.monoLabel(8, weight: .bold))
+                            .tracking(0.6)
                     }
-                    .foregroundStyle(AppTheme.signalOrange)
+                    .foregroundStyle(Color(hex: "#FFA263"))
                     .padding(.horizontal, 6)
                     .frame(height: 18)
-                    .background(AppTheme.signalOrange.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 3)
-                            .strokeBorder(AppTheme.signalOrange.opacity(0.35), lineWidth: 0.75)
-                    )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HardwareKeyButtonStyle(variant: .active, cornerRadius: 2.5))
                 .help(isCompact ? "Expand to full review mode (⇧⌘M)" : "Switch to compact call deck (⇧⌘M)")
             }
+            .fixedSize()
         }
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 8)
         .frame(height: 28)
         .background(
             LinearGradient(
@@ -815,44 +827,27 @@ struct MainWindowView: View {
             )
         )
         .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
+            Rectangle().fill(Color.white.opacity(0.16)).frame(height: 1)
         }
         .overlay(alignment: .bottom) {
             Rectangle().fill(AppTheme.seam).frame(height: 1)
         }
     }
 
-    // MARK: - Left Archive & Voices Rail (Expanded Mode)
+    // MARK: - Left Archive & Voices Rail (Expanded Mode — Winamp Playlist Aesthetic)
 
     private func leftRail(history: SpeakerHistory?, profiles: [RememberedSpeaker]) -> some View {
         VStack(spacing: 0) {
-            // Compact TRANSCRIPTS | VOICES rail header + Import menu
-            HStack(spacing: 6) {
-                Button {
-                    showVoices = false
-                } label: {
-                    Text("TRANSCRIPTS")
-                        .font(AppTheme.monoLabel(9, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(!showVoices ? AppTheme.ink : AppTheme.inkTertiary)
-                }
-                .buttonStyle(.plain)
-
-                Text("·")
-                    .font(AppTheme.monoLabel(9, weight: .bold))
-                    .foregroundStyle(AppTheme.inkTertiary)
-
-                Button {
-                    showVoices = true
-                } label: {
-                    Text("VOICES")
-                        .font(AppTheme.monoLabel(9, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(showVoices ? AppTheme.ink : AppTheme.inkTertiary)
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
+            // Aligned 34px Sub-Toolbar: TRANSCRIPTS | VOICES Hardware Rocker + Import Keycap
+            DeckSubBar(height: AppTheme.subBarHeight, horizontalPadding: 8) {
+                HardwareRockerSwitch(
+                    selection: $showVoices,
+                    options: [
+                        .init(value: false, label: "TRACKS"),
+                        .init(value: true, label: "VOICES")
+                    ],
+                    compact: true
+                )
 
                 Menu {
                     Button {
@@ -870,21 +865,15 @@ struct MainWindowView: View {
                     .disabled(controller.phase.isBusy)
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(AppTheme.inkSecondary)
-                        .frame(width: 20, height: 18)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(AppTheme.ink)
+                        .frame(width: 22, height: 22)
                 }
                 .menuStyle(.button)
-                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
+                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help("Import audio file or run demo call")
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(Color(hex: "#191C22"))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(AppTheme.hairlineSoft).frame(height: 1)
             }
 
             if let history {
@@ -928,11 +917,13 @@ struct MainWindowView: View {
                                                 paused: controller.phase.isPaused,
                                                 activeTitle: activeSectionTitle,
                                                 now: archiveDate)
+        let trackNumbers = Dictionary(uniqueKeysWithValues: visible.enumerated().map { ($0.element.id, $0.offset + 1) })
+        let totalRuntime = visible.reduce(0.0) { $0 + max(0, $1.durationSeconds) }
         return VStack(spacing: 0) {
             if !controller.meetings.isEmpty {
                 SidebarSearchField(text: sidebarSearchBinding, prompt: "Search transcripts…")
                     .padding(.horizontal, 8)
-                    .padding(.top, 8)
+                    .padding(.top, 7)
                     .padding(.bottom, 6)
 
                 if !controller.allTags.isEmpty {
@@ -941,76 +932,85 @@ struct MainWindowView: View {
                 }
             }
 
-            if controller.meetings.isEmpty {
-                if controller.isLoadingArchive {
+            // Winamp Playlist (PL) recessed CRT-black track well
+            Group {
+                if controller.meetings.isEmpty {
+                    if controller.isLoadingArchive {
+                        VStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("LOADING TRANSCRIPTS…")
+                                .font(AppTheme.monoLabel(9, weight: .bold))
+                                .tracking(0.9)
+                                .foregroundStyle(AppTheme.inkTertiary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(spacing: 6) {
+                            HardwareLED(color: AppTheme.ledMint, isOn: true, size: 5)
+                            Text("PLAYLIST EMPTY")
+                                .font(AppTheme.monoLabel(9.5, weight: .bold))
+                                .tracking(0.9)
+                                .foregroundStyle(AppTheme.inkTertiary)
+                            Text("Press REC or click + to import audio.")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.inkSecondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 14)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else if visible.isEmpty {
                     VStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("LOADING TRANSCRIPTS…")
+                        Text("NO MATCHES")
                             .font(AppTheme.monoLabel(9.5, weight: .bold))
-                            .tracking(0.9)
+                            .tracking(0.8)
                             .foregroundStyle(AppTheme.inkTertiary)
+                        Button {
+                            searchText = ""
+                            selectedTag = nil
+                        } label: {
+                            Text("CLEAR FILTER")
+                                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                .foregroundStyle(AppTheme.ink)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(HardwareKeyButtonStyle())
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    VStack(spacing: 6) {
-                        Text("NO TRANSCRIPTS YET")
-                            .font(AppTheme.monoLabel(9.5, weight: .bold))
-                            .tracking(0.9)
-                            .foregroundStyle(AppTheme.inkTertiary)
-                        Text("Press REC or click + to import audio.")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.inkSecondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 14)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else if visible.isEmpty {
-                VStack(spacing: 8) {
-                    Text("NO MATCHES")
-                        .font(AppTheme.monoLabel(9.5, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(AppTheme.inkTertiary)
-                    Button {
-                        searchText = ""
-                        selectedTag = nil
-                    } label: {
-                        Text("CLEAR FILTER")
-                            .font(AppTheme.monoLabel(9, weight: .bold))
-                            .foregroundStyle(AppTheme.ink)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                    }
-                    .buttonStyle(HardwareKeyButtonStyle())
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(sections) { section in
-                            transcriptSectionHeader(section)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(sections) { section in
+                                transcriptSectionHeader(section)
 
-                            ForEach(section.meetings) { meeting in
-                                let activity = rowActivity(for: meeting)
-                                MeetingRow(
-                                    meeting: meeting,
-                                    activity: activity,
-                                    isActive: meeting.id == controller.activeMeetingID,
-                                    isSelected: meeting.id == controller.selectedMeetingID,
-                                    onSelect: {
-                                        controller.selectedMeetingID = meeting.id
-                                    },
-                                    onDelete: activity != .saved ? nil : { removeTranscripts([meeting.id]) }
-                                )
-                                .contextMenu { contextMenu(for: meeting) }
+                                ForEach(section.meetings) { meeting in
+                                    let activity = rowActivity(for: meeting)
+                                    MeetingRow(
+                                        trackNumber: trackNumbers[meeting.id] ?? 1,
+                                        meeting: meeting,
+                                        activity: activity,
+                                        isActive: meeting.id == controller.activeMeetingID,
+                                        isSelected: meeting.id == controller.selectedMeetingID,
+                                        onSelect: {
+                                            controller.selectedMeetingID = meeting.id
+                                        },
+                                        onDelete: activity != .saved ? nil : { removeTranscripts([meeting.id]) }
+                                    )
+                                    .contextMenu { contextMenu(for: meeting) }
+                                }
                             }
                         }
+                        .padding(.vertical, 4)
                     }
-                    .padding(.bottom, 10)
                 }
             }
+            .recessedWell(cornerRadius: 3, fill: AppTheme.playlistWell)
+            .padding(.horizontal, 7)
+            .padding(.top, controller.meetings.isEmpty ? 7 : 0)
+            .padding(.bottom, 7)
 
-            transcriptFooter(count: visible.count, sections: sections)
+            transcriptFooter(count: visible.count, totalRuntime: totalRuntime, sections: sections)
         }
         .onAppear { archiveDate = .now }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in archiveDate = .now }
@@ -1028,16 +1028,17 @@ struct MainWindowView: View {
     private func transcriptSectionHeader(_ section: MeetingDateSection) -> some View {
         HStack(spacing: 5) {
             Text(section.title.uppercased())
-                .font(AppTheme.monoLabel(8.5, weight: .bold))
-                .tracking(0.9)
-                .foregroundStyle(AppTheme.inkSecondary)
-            Spacer(minLength: 0)
+                .font(AppTheme.monoLabel(8, weight: .bold))
+                .tracking(1.0)
+                .foregroundStyle(section.id == .active ? AppTheme.ledMint : AppTheme.inkTertiary)
+
+            Rectangle()
+                .fill(AppTheme.hairlineSoft)
+                .frame(height: 1)
+
             if section.id == .active {
                 if controller.phase.canStop {
-                    Text(controller.transcriptionEngineLabel)
-                        .font(AppTheme.monoLabel(8, weight: .bold))
-                        .foregroundStyle(AppTheme.ledMint)
-                        .lineLimit(1)
+                    WinampTelemetryBadge(text: controller.transcriptionEngineLabel.uppercased(), tint: AppTheme.ledMint)
                 }
             } else {
                 Button {
@@ -1045,9 +1046,9 @@ struct MainWindowView: View {
                                                        section: section.title, filtered: hasTranscriptFilter)
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(AppTheme.inkTertiary)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 18, height: 18)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1055,40 +1056,64 @@ struct MainWindowView: View {
                 .help("Remove \(hasTranscriptFilter ? "matching " : "")transcripts from \(section.title)…")
             }
         }
-        .frame(minHeight: 22)
-        .padding(.leading, 10)
-        .padding(.trailing, 8)
-        .padding(.top, 4)
+        .frame(minHeight: 20)
+        .padding(.leading, 8)
+        .padding(.trailing, 6)
+        .padding(.top, 5)
     }
 
-    private func transcriptFooter(count: Int, sections: [MeetingDateSection]) -> some View {
+    private func transcriptFooter(count: Int, totalRuntime: TimeInterval, sections: [MeetingDateSection]) -> some View {
         let saved = sections.filter { $0.id != .active }
-        let noun = hasTranscriptFilter ? (count == 1 ? "match" : "matches") : (count == 1 ? "transcript" : "transcripts")
-        return HStack {
-            Text(controller.meetings.isEmpty ? (controller.isLoadingArchive ? "Loading…" : "Ready") : "\(count) \(noun)")
-                .font(AppTheme.monoLabel(9, weight: .medium))
-                .foregroundStyle(AppTheme.inkTertiary)
+        let countText: String = {
+            if controller.meetings.isEmpty {
+                return controller.isLoadingArchive ? "LOADING…" : "00 TRKS"
+            }
+            let prefix = String(format: "%02d", count)
+            let unit = hasTranscriptFilter ? (count == 1 ? "MATCH" : "MATCHES") : (count == 1 ? "TRK" : "TRKS")
+            if totalRuntime >= 1 {
+                return "\(prefix) \(unit) · \(totalRuntime.deckClockString)"
+            }
+            return "\(prefix) \(unit)"
+        }()
+
+        return HStack(spacing: 6) {
+            Text(countText)
+                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                .foregroundStyle(AppTheme.oledGreen.opacity(0.85))
                 .lineLimit(1)
+                .padding(.horizontal, 6)
+                .frame(height: 20)
+                .recessedWell(cornerRadius: 2.5, fill: AppTheme.oledTop)
+
             Spacer(minLength: 4)
+
             if !saved.isEmpty {
                 Button {
                     let ids = Set(saved.flatMap { $0.meetings.map(\.id) })
                     pendingRemoval = TranscriptRemoval(ids: ids, section: nil, filtered: hasTranscriptFilter)
                 } label: {
-                    Label(hasTranscriptFilter ? "Remove Matches…" : "Remove All…", systemImage: "trash")
-                        .font(AppTheme.monoLabel(9, weight: .semibold))
+                    Text(hasTranscriptFilter ? "REM MATCHES" : "REM ALL")
+                        .font(AppTheme.monoLabel(8, weight: .bold))
+                        .tracking(0.5)
                         .foregroundStyle(AppTheme.inkSecondary)
-                        .lineLimit(1)
-                        .frame(height: 22)
+                        .padding(.horizontal, 6.5)
+                        .frame(height: 20)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
+                .help(hasTranscriptFilter ? "Remove matching saved transcripts…" : "Remove all saved transcripts…")
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 26)
-        .background(Color(hex: "#15181E"))
+        .padding(.horizontal, 7)
+        .frame(height: 30)
+        .background(
+            LinearGradient(
+                colors: [AppTheme.subBarTop, AppTheme.subBarBottom],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .overlay(alignment: .top) {
-            Rectangle().fill(AppTheme.hairlineSoft).frame(height: 1)
+            Rectangle().fill(AppTheme.seam).frame(height: 1)
         }
     }
 
@@ -1125,8 +1150,6 @@ struct MainWindowView: View {
                     openTurn: openTurn
                 )
             } else if let meeting = selectedMeeting {
-                meetingDetailStatusBar(for: meeting, compact: false)
-
                 switch detailTab {
                 case .transcript:
                     VStack(spacing: 0) {
@@ -1140,7 +1163,8 @@ struct MainWindowView: View {
                             searchQuery: searchText,
                             activeTagFilter: selectedTag,
                             onSelectTag: toggleTagFilter,
-                            onToast: { icon, text in showToast(icon: icon, text: text) }
+                            onToast: { icon, text in showToast(icon: icon, text: text) },
+                            statusBanner: AnyView(meetingDetailStatusBar(for: meeting, compact: false))
                         )
 
                         // Slim docked quick-ask bar at bottom of transcript (submitting opens Ask tab)
@@ -1154,7 +1178,7 @@ struct MainWindowView: View {
                         )
                     }
                 case .summary:
-                    summary(for: meeting)
+                    summary(for: meeting, statusBanner: AnyView(meetingDetailStatusBar(for: meeting, compact: false)))
                 case .ask:
                     LiveMeetingQAView(
                         controller: controller,
@@ -1163,12 +1187,14 @@ struct MainWindowView: View {
                         meeting: meeting,
                         isLive: selectedIsLive && controller.phase.isRecording,
                         unavailableReason: MeetingSummarizer.unavailableReason,
-                        onToast: { icon, text in showToast(icon: icon, text: text) }
+                        onToast: { icon, text in showToast(icon: icon, text: text) },
+                        statusBanner: AnyView(meetingDetailStatusBar(for: meeting, compact: false))
                     )
                 }
             } else {
                 StudioEmptyView(
                     scope: controller.captureScopeDescription,
+                    captureShortLabel: controller.captureMode.shortLabel,
                     isBusy: controller.phase.isBusy,
                     onRecord: { controller.startLiveConferenceCall() },
                     onImport: { controller.importAudioFile() },
@@ -1179,13 +1205,14 @@ struct MainWindowView: View {
         .background(AppTheme.surfacePrimary)
     }
 
-    private func summary(for meeting: MeetingRecord) -> some View {
+    private func summary(for meeting: MeetingRecord, statusBanner: AnyView? = nil) -> some View {
         LiveSummaryView(
             controller: controller,
             meeting: meeting,
             isLive: selectedIsLive,
             onJump: { openTurn(meetingID: meeting.id, segmentID: $0) },
-            onCopy: { showToast(icon: "doc.on.doc", text: "Copied summary") }
+            onCopy: { showToast(icon: "doc.on.doc", text: "Copied summary") },
+            statusBanner: statusBanner
         )
         .id(meeting.id)
     }
@@ -1249,7 +1276,7 @@ struct MainWindowView: View {
             }
             .foregroundStyle(AppTheme.ink)
             .padding(.horizontal, 8)
-            .frame(height: 26)
+            .frame(height: isCompactMode ? 25 : 28)
         }
         .menuStyle(.button)
         .buttonStyle(HardwareKeyButtonStyle())
@@ -1356,7 +1383,7 @@ struct MainWindowView: View {
             }
             .foregroundStyle(AppTheme.ink)
             .padding(.horizontal, 9)
-            .frame(height: 26)
+            .frame(height: 28)
         }
         .menuStyle(.button)
         .buttonStyle(HardwareKeyButtonStyle())
@@ -1633,14 +1660,13 @@ struct MainWindowView: View {
     }
 }
 
-// MARK: - Compact Head Deck Recessed OLED (20 Hz Isolated)
+// MARK: - Compact Head Deck Recessed Winamp LCD (20 Hz Isolated)
 
 private struct CompactHeadOLED: View {
     @ObservedObject var controller: MeetingController
     @ObservedObject var meters: LiveMeters
     let meeting: MeetingRecord?
     let isLive: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var paused: Bool { isLive && controller.phase.isPaused }
     private var recording: Bool { isLive && controller.phase.isRecording }
@@ -1666,51 +1692,119 @@ private struct CompactHeadOLED: View {
         return "00:00"
     }
 
-    private var leftMeta: String {
+    private var tickerText: String {
         if isLive, let meeting {
-            return meeting.sourceName.uppercased()
+            return meeting.title.uppercased()
         }
-        return controller.captureScopeDescription.uppercased()
+        if let meeting {
+            return meeting.title.uppercased()
+        }
+        return "*** MEETING PONY · READY ***"
     }
 
-    private var rightMeta: String {
-        let lang = Locale(identifier: controller.selectedLanguage.id).language.languageCode?.identifier.uppercased() ?? "EN"
+    private var langCode: String {
+        Locale(identifier: controller.selectedLanguage.id).language.languageCode?.identifier.uppercased() ?? "EN"
+    }
+
+    private var speakerBadge: String {
         if let meeting, !meeting.speakers.isEmpty {
-            let count = meeting.speakers.count
-            return "\(count) \(count == 1 ? "SPEAKER" : "SPEAKERS") · \(lang)"
+            return "\(meeting.speakers.count) SPK"
         }
-        return "READY · \(lang)"
+        return "STBY"
+    }
+
+    private var engineBadge: String {
+        if isLive && controller.phase.canStop {
+            return controller.transcriptionEngineLabel.uppercased()
+        }
+        return controller.captureMode.shortLabel
     }
 
     var body: some View {
-        RecessedOLEDWell(cornerRadius: 4.5) {
+        RecessedOLEDWell(cornerRadius: 3) {
             VStack(spacing: 6) {
+                // Row 1: Classic Winamp LCD Clock + Segmented LED Spectrum Analyzer
                 HStack(alignment: .center, spacing: 8) {
-                    HStack(spacing: 7) {
-                        HardwareLED(
-                            color: paused ? AppTheme.ledAmber : (recording ? AppTheme.signalOrange : AppTheme.ledMint),
-                            isOn: recording || paused || !controller.phase.isBusy,
-                            size: 6.5,
-                            pulsing: recording
-                        )
-                        Text(clockText)
-                            .font(AppTheme.monoLabel(20, weight: .bold))
-                            .foregroundStyle(AppTheme.oledInk)
-                            .contentTransition(reduceMotion ? .identity : .numericText())
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            HardwareLED(
+                                color: paused ? AppTheme.ledAmber : (recording ? AppTheme.signalOrange : AppTheme.ledMint),
+                                isOn: recording || paused || !controller.phase.isBusy,
+                                size: 6,
+                                pulsing: recording
+                            )
+                            LCDClockReadout(
+                                text: clockText,
+                                fontSize: 21,
+                                tint: recording ? AppTheme.oledGreen : (paused ? AppTheme.ledAmber : AppTheme.oledInk),
+                                glowColor: recording ? AppTheme.ledMint : (paused ? AppTheme.ledAmber : AppTheme.ledBlue),
+                                isLit: recording || paused || meeting != nil
+                            )
+                        }
+
+                        // Micro Winamp kbps/kHz-style telemetry badges
+                        HStack(spacing: 4) {
+                            WinampTelemetryBadge(
+                                text: engineBadge,
+                                tint: recording ? AppTheme.ledMint : AppTheme.oledDim,
+                                isLit: recording
+                            )
+                            WinampTelemetryBadge(
+                                text: speakerBadge,
+                                tint: recording ? AppTheme.signalOrange : AppTheme.ledBlue,
+                                isLit: (meeting?.speakers.isEmpty == false)
+                            )
+                            WinampTelemetryBadge(
+                                text: langCode,
+                                tint: AppTheme.ledAmber,
+                                isLit: true
+                            )
+                        }
                     }
 
                     Spacer(minLength: 6)
 
-                    LiveSpectrumBars(
-                        meters: meters,
-                        isActive: recording,
-                        barCount: 9,
-                        maxHeight: 17,
-                        barWidth: 2.6,
-                        spacing: 2,
-                        showInputSplit: isDualInputLive
-                    )
+                    if recording || paused {
+                        LiveSpectrumBars(
+                            meters: meters,
+                            isActive: recording,
+                            barCount: 10,
+                            maxHeight: 24,
+                            barWidth: 3.0,
+                            spacing: 2,
+                            showInputSplit: isDualInputLive
+                        )
+                    } else {
+                        VStack(alignment: .trailing, spacing: 3) {
+                            VectorPonyMascot(isTrotting: false, size: CGSize(width: 28, height: 18))
+                            Text("ON-DEV")
+                                .font(AppTheme.monoLabel(7, weight: .bold))
+                                .tracking(0.8)
+                                .foregroundStyle(AppTheme.oledGreen.opacity(0.65))
+                        }
+                    }
                 }
+
+                // Row 2: Recessed Winamp Track Marquee Strip
+                HStack(spacing: 6) {
+                    Text(recording ? "▶" : (paused ? "❚❚" : "■"))
+                        .font(AppTheme.monoLabel(7.5, weight: .bold))
+                        .foregroundStyle(recording ? AppTheme.ledMint : (paused ? AppTheme.ledAmber : AppTheme.oledDim))
+                    Text(tickerText)
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(recording ? AppTheme.oledGreen : AppTheme.oledInk.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3.5)
+                .background(Color(hex: "#040608"), in: RoundedRectangle(cornerRadius: 2))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 2)
+                        .strokeBorder(AppTheme.oledBorderLight.opacity(0.28), lineWidth: 0.75)
+                )
 
                 if isDualInputLive {
                     DualInputMeterStrip(
@@ -1720,57 +1814,93 @@ private struct CompactHeadOLED: View {
                     )
                 }
 
-                HStack(spacing: 6) {
-                    Text(leftMeta)
-                        .font(AppTheme.monoLabel(8.5, weight: .semibold))
-                        .foregroundStyle(AppTheme.oledDim)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(rightMeta)
-                        .font(AppTheme.monoLabel(8.5, weight: .bold))
-                        .foregroundStyle(recording ? Color(hex: "#FF8A3D") : AppTheme.oledDim)
-                        .lineLimit(1)
-                }
-
                 if isLive, let progress = meters.demoProgress {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 1).fill(Color(hex: "#1E2129"))
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill(AppTheme.signalOrange)
-                                .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, progress)))))
-                        }
-                    }
-                    .frame(height: 2.5)
+                    WinampProgressSlider(progress: progress, height: 9)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
         }
     }
 }
 
-// MARK: - Expanded Control Deck Compact Live OLED (20 Hz Isolated)
+// MARK: - Expanded Control Deck Always-On Winamp Status LCD (20 Hz Isolated)
 
-private struct ExpandedLiveOLED: View {
+private struct ExpandedDeckOLED: View {
+    @ObservedObject var controller: MeetingController
     @ObservedObject var meters: LiveMeters
-    let paused: Bool
+    let meeting: MeetingRecord?
     var isDualInput: Bool = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isLiveSession: Bool { controller.phase.canStop }
+    private var paused: Bool { controller.phase.isPaused }
+    private var recording: Bool { controller.phase.isRecording }
+
+    private var clockText: String {
+        if isLiveSession {
+            return meters.elapsedSeconds.deckClockString
+        }
+        if let meeting, meeting.durationSeconds > 0 {
+            return meeting.formattedDuration
+        }
+        return "00:00"
+    }
+
+    private var marqueeText: String {
+        if isLiveSession, let meeting {
+            return meeting.title.uppercased()
+        }
+        if let meeting {
+            return meeting.title.uppercased()
+        }
+        return "READY · \(controller.captureMode.shortLabel)"
+    }
 
     var body: some View {
-        RecessedOLEDWell(cornerRadius: 4) {
-            HStack(spacing: 8) {
+        RecessedOLEDWell(cornerRadius: 3) {
+            ViewThatFits(in: .horizontal) {
+                oledContent(showMarquee: true)
+                    .frame(minWidth: 245, maxWidth: 340)
+                oledContent(showMarquee: false)
+                    .fixedSize()
+            }
+            .frame(height: 28)
+        }
+        .layoutPriority(-1)
+    }
+
+    @ViewBuilder
+    private func oledContent(showMarquee: Bool) -> some View {
+        HStack(spacing: 8) {
+            switch controller.phase {
+            case .starting:
+                HardwareLED(color: AppTheme.ledAmber, isOn: true, size: 5.5, pulsing: true)
+                Text("STARTING…")
+                    .font(AppTheme.monoLabel(10, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(AppTheme.ledAmber)
+                    .fixedSize()
+            case .finalizing:
+                HardwareLED(color: AppTheme.ledBlue, isOn: true, size: 5.5, pulsing: true)
+                Text("SAVING…")
+                    .font(AppTheme.monoLabel(10, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(AppTheme.ledBlue)
+                    .fixedSize()
+            case .recording, .paused:
                 HardwareLED(
                     color: paused ? AppTheme.ledAmber : AppTheme.signalOrange,
                     isOn: true,
                     size: 5.5,
                     pulsing: !paused
                 )
-                Text(meters.elapsedSeconds.deckClockString)
-                    .font(AppTheme.monoLabel(12, weight: .bold))
-                    .foregroundStyle(AppTheme.oledInk)
-                    .contentTransition(reduceMotion ? .identity : .numericText())
+                LCDClockReadout(
+                    text: clockText,
+                    fontSize: 13.5,
+                    tint: paused ? AppTheme.ledAmber : AppTheme.oledGreen,
+                    glowColor: paused ? AppTheme.ledAmber : AppTheme.ledMint,
+                    isLit: true
+                )
 
                 if isDualInput {
                     DualInputMeterStrip(
@@ -1782,17 +1912,84 @@ private struct ExpandedLiveOLED: View {
                     LiveSpectrumBars(
                         meters: meters,
                         isActive: !paused,
-                        barCount: 6,
-                        maxHeight: 12,
-                        barWidth: 2.2,
+                        barCount: showMarquee ? 9 : 7,
+                        maxHeight: 16,
+                        barWidth: 2.5,
                         spacing: 1.5
                     )
                 }
+
+                if showMarquee {
+                    Rectangle()
+                        .fill(AppTheme.oledBorderLight.opacity(0.35))
+                        .frame(width: 1, height: 14)
+
+                    Text(marqueeText)
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(paused ? AppTheme.ledAmber : AppTheme.oledGreen.opacity(0.9))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 2)
+                }
+
+                WinampTelemetryBadge(
+                    text: paused ? "PAU" : "REC",
+                    tint: paused ? AppTheme.ledAmber : AppTheme.signalOrange
+                )
+            case .idle:
+                HardwareLED(
+                    color: AppTheme.ledMint,
+                    isOn: meeting != nil,
+                    size: 5
+                )
+                LCDClockReadout(
+                    text: clockText,
+                    fontSize: 13.5,
+                    tint: meeting != nil ? AppTheme.oledGreen.opacity(0.92) : AppTheme.oledDim,
+                    glowColor: AppTheme.ledMint,
+                    isLit: meeting != nil
+                )
+
+                LiveSpectrumBars(
+                    meters: meters,
+                    isActive: false,
+                    barCount: showMarquee ? 7 : 5,
+                    maxHeight: 15,
+                    barWidth: 2.5,
+                    spacing: 1.5
+                )
+
+                if showMarquee {
+                    Rectangle()
+                        .fill(AppTheme.oledBorderLight.opacity(0.35))
+                        .frame(width: 1, height: 14)
+
+                    Text(marqueeText)
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(meeting != nil ? AppTheme.oledInk.opacity(0.82) : AppTheme.oledDim)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 2)
+                }
+
+                if let meeting, !meeting.speakers.isEmpty {
+                    WinampTelemetryBadge(
+                        text: "\(meeting.speakers.count) SPK",
+                        tint: AppTheme.signalOrange
+                    )
+                } else {
+                    WinampTelemetryBadge(
+                        text: "STBY",
+                        tint: AppTheme.ledMint
+                    )
+                }
             }
-            .padding(.horizontal, 9)
-            .frame(height: 26)
         }
-        .fixedSize()
+        .padding(.horizontal, 9)
     }
 }
 
@@ -1830,7 +2027,7 @@ private struct CompactQuickAskModule: View {
                             .foregroundStyle(AppTheme.ink)
                             .lineLimit(1)
                         Spacer()
-                        Button("Open") { onExpandToAsk() }
+                        Button("OPEN") { onExpandToAsk() }
                             .buttonStyle(.plain)
                             .font(AppTheme.monoLabel(8.5, weight: .bold))
                             .foregroundStyle(AppTheme.signalOrange)
@@ -1847,11 +2044,20 @@ private struct CompactQuickAskModule: View {
                     ScrollView {
                         if isAskingHere {
                             HStack {
-                                Text("Reading transcript…")
-                                    .font(.caption)
+                                Text("READING TRANSCRIPT…")
+                                    .font(AppTheme.monoLabel(8.5, weight: .bold))
                                     .foregroundStyle(AppTheme.inkTertiary)
                                 Spacer()
-                                Button("Cancel") { controller.cancelQuestion() }.controlSize(.small)
+                                Button {
+                                    controller.cancelQuestion()
+                                } label: {
+                                    Text("CANCEL")
+                                        .font(AppTheme.monoLabel(8, weight: .bold))
+                                        .foregroundStyle(AppTheme.inkSecondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                }
+                                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                             }
                         } else if let error = qaJob.error, qaJob.meetingID == meeting.id {
                             Text(error)
@@ -1876,15 +2082,20 @@ private struct CompactQuickAskModule: View {
             }
 
             HStack(spacing: 5) {
-                TextField(isLive ? "Ask live call…" : "Ask about this call…", text: $questionDraft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(AppTheme.ink)
-                    .disabled(!canType)
-                    .onSubmit { submit(questionDraft) }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .recessedWell(cornerRadius: 4)
+                HStack(spacing: 5) {
+                    Text(">")
+                        .font(AppTheme.monoLabel(10, weight: .bold))
+                        .foregroundStyle(AppTheme.signalOrange)
+                    TextField(isLive ? "Ask live call…" : "Ask about this call…", text: $questionDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(AppTheme.ink)
+                        .disabled(!canType)
+                        .onSubmit { submit(questionDraft) }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .recessedWell(cornerRadius: 3)
 
                 let trimmed = questionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
@@ -1904,8 +2115,9 @@ private struct CompactQuickAskModule: View {
                                ? "Catch me up on what has been discussed so far, especially the last few minutes."
                                : "What are the top 3 takeaways from this meeting?")
                     } label: {
-                        Text(isLive ? "Catch up" : "Recap")
-                            .font(AppTheme.monoLabel(9, weight: .bold))
+                        Text(isLive ? "CATCH UP" : "RECAP")
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .tracking(0.5)
                             .foregroundStyle(AppTheme.ink)
                             .padding(.horizontal, 8)
                             .frame(height: 24)
@@ -1915,7 +2127,7 @@ private struct CompactQuickAskModule: View {
                     .opacity(canAsk ? 1 : 0.45)
                 }
             }
-            .padding(7)
+            .padding(6.5)
         }
     }
 
@@ -1940,20 +2152,22 @@ private struct ExpandedQuickAskDock: View {
     private var canSubmit: Bool { hasContent && !unavailable }
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "sparkle")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(AppTheme.signalOrange)
+        HStack(spacing: 7) {
+            HStack(spacing: 6) {
+                Text(">")
+                    .font(AppTheme.monoLabel(11, weight: .bold))
+                    .foregroundStyle(AppTheme.signalOrange)
 
-            TextField(isLive ? "Ask live call…" : "Ask a question about this transcript…", text: $draft)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(AppTheme.ink)
-                .disabled(!canSubmit)
-                .onSubmit { send(draft) }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .recessedWell(cornerRadius: 4)
+                TextField(isLive ? "Ask live call…" : "Ask a question about this transcript…", text: $draft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(AppTheme.ink)
+                    .disabled(!canSubmit)
+                    .onSubmit { send(draft) }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .recessedWell(cornerRadius: 3)
 
             if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button {
@@ -1963,9 +2177,10 @@ private struct ExpandedQuickAskDock: View {
                 } label: {
                     Text(isLive ? "CATCH UP" : "ACTIONS")
                         .font(AppTheme.monoLabel(9, weight: .bold))
+                        .tracking(0.5)
                         .foregroundStyle(AppTheme.ink)
                         .padding(.horizontal, 9)
-                        .frame(height: 26)
+                        .frame(height: 27)
                 }
                 .buttonStyle(HardwareKeyButtonStyle())
                 .disabled(!hasContent)
@@ -1976,19 +2191,26 @@ private struct ExpandedQuickAskDock: View {
                 } label: {
                     Text("ASK")
                         .font(AppTheme.monoLabel(9, weight: .bold))
+                        .tracking(0.6)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
-                        .frame(height: 26)
+                        .frame(height: 27)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
                 .disabled(!canSubmit)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color(hex: "#1C1F26"))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            LinearGradient(
+                colors: [AppTheme.subBarTop, AppTheme.subBarBottom],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .overlay(alignment: .top) {
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
+            Rectangle().fill(AppTheme.seam).frame(height: 1)
         }
     }
 
@@ -2043,7 +2265,7 @@ private struct SidebarTagFilterBar: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
-                tagPill(title: "All", isSelected: selectedTag == nil) {
+                tagPill(title: "ALL", isSelected: selectedTag == nil) {
                     if reduceMotion {
                         selectedTag = nil
                     } else {
@@ -2052,7 +2274,7 @@ private struct SidebarTagFilterBar: View {
                 }
                 ForEach(tags, id: \.self) { tag in
                     let isSelected = selectedTag?.caseInsensitiveCompare(tag) == .orderedSame
-                    tagPill(title: "#\(tag)", isSelected: isSelected) {
+                    tagPill(title: "#\(tag.uppercased())", isSelected: isSelected) {
                         if reduceMotion {
                             selectedTag = isSelected ? nil : tag
                         } else {
@@ -2061,31 +2283,32 @@ private struct SidebarTagFilterBar: View {
                     }
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
         }
     }
 
     private func tagPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(AppTheme.monoLabel(8.5, weight: .bold))
-                .foregroundStyle(isSelected ? AppTheme.signalOrange : AppTheme.inkSecondary)
+                .font(AppTheme.monoLabel(8, weight: .bold))
+                .tracking(0.4)
+                .foregroundStyle(isSelected ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
                 .background(
-                    isSelected ? AppTheme.signalOrange.opacity(0.16) : AppTheme.wellFill,
-                    in: RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    isSelected ? AppTheme.signalOrange.opacity(0.18) : AppTheme.wellFill,
+                    in: RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .strokeBorder(isSelected ? AppTheme.signalOrange.opacity(0.65) : AppTheme.hairline, lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .strokeBorder(isSelected ? AppTheme.signalOrange.opacity(0.75) : AppTheme.hairline, lineWidth: 0.8)
                 )
         }
         .buttonStyle(.plain)
     }
 }
 
-// MARK: - Clean Archive Row
+// MARK: - Winamp Playlist (PL) Archive Row
 
 private struct MeetingRow: View {
     enum Activity: Equatable {
@@ -2096,6 +2319,7 @@ private struct MeetingRow: View {
         case saving
     }
 
+    let trackNumber: Int
     let meeting: MeetingRecord
     let activity: Activity
     let isActive: Bool
@@ -2119,7 +2343,7 @@ private struct MeetingRow: View {
 
     var body: some View {
         Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 3.5) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     switch activity {
                     case .paused:
@@ -2129,12 +2353,15 @@ private struct MeetingRow: View {
                     case .starting, .saving:
                         HardwareLED(color: AppTheme.inkTertiary, isOn: true, size: 5)
                     case .saved:
-                        EmptyView()
+                        Text(String(format: "%02d.", trackNumber))
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(isSelected ? AppTheme.signalOrange : AppTheme.inkTertiary.opacity(0.8))
+                            .fixedSize()
                     }
 
                     Text(meeting.title)
                         .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? AppTheme.ink : AppTheme.inkSecondary)
+                        .foregroundStyle(isSelected ? AppTheme.oledInk : AppTheme.inkSecondary)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
@@ -2144,51 +2371,57 @@ private struct MeetingRow: View {
                             onDelete()
                         } label: {
                             Image(systemName: "trash")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(AppTheme.inkTertiary)
-                                .frame(width: 16, height: 15)
+                                .frame(width: 16, height: 14)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("Remove transcript")
                     } else if meeting.durationSeconds > 0 && activity == .saved {
                         Text(meeting.formattedDuration)
-                            .font(AppTheme.monoLabel(8.5, weight: .medium))
-                            .foregroundStyle(AppTheme.inkTertiary)
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(isSelected ? AppTheme.oledGreen : AppTheme.inkTertiary)
                     }
                 }
 
                 HStack(spacing: 5) {
                     Text(metaText)
-                        .font(AppTheme.monoLabel(8.5, weight: .medium))
+                        .font(AppTheme.monoLabel(8, weight: .medium))
                         .foregroundStyle(metaColor)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     SpeakerDotCluster(speakers: meeting.speakers)
                 }
+                .padding(.leading, activity == .saved ? 20 : 10)
 
                 if let badge = statusBadgeInfo {
                     MeetingStatusBadge(text: badge.label, compact: true)
+                        .padding(.leading, 20)
                         .help(badge.tooltip)
                 }
             }
-            .padding(.leading, 10)
-            .padding(.trailing, 8)
-            .padding(.vertical, 7)
+            .padding(.leading, 8)
+            .padding(.trailing, 7)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                     .fill(isSelected ? AppTheme.selectedRow : (isHovered ? AppTheme.hoverRow : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .strokeBorder(isSelected ? AppTheme.signalOrange.opacity(0.35) : .clear, lineWidth: 0.75)
             )
             .overlay(alignment: .leading) {
                 if isSelected {
-                    RoundedRectangle(cornerRadius: 1)
+                    Rectangle()
                         .fill(AppTheme.signalOrange)
                         .frame(width: 2.5)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 2)
                 }
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2228,80 +2461,95 @@ private struct MeetingRow: View {
 
 private struct StudioEmptyView: View {
     let scope: String
+    let captureShortLabel: String
     let isBusy: Bool
     let onRecord: () -> Void
     let onImport: () -> Void
     let onDemo: () -> Void
 
     var body: some View {
-        VStack(spacing: 16) {
-            RecessedOLEDWell(cornerRadius: 6) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        HStack(spacing: 6) {
-                            HardwareLED(color: AppTheme.ledMint, isOn: true, size: 6)
-                            Text("READY · ON-DEVICE")
-                                .font(AppTheme.monoLabel(9, weight: .bold))
-                                .tracking(0.9)
-                                .foregroundStyle(AppTheme.ledMint)
-                        }
-                        Spacer()
-                        VectorPonyMascot(isTrotting: false)
-                    }
-
-                    Text("Listen to any call")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(AppTheme.oledInk)
-
-                    Text("\(scope). Your microphone is recorded even when you’re muted in a call. Pause to stop both inputs.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(AppTheme.oledDim)
-
-                    Text("Transcripts are saved on this Mac; raw audio is not kept.")
-                        .font(AppTheme.monoLabel(9.5, weight: .medium))
-                        .foregroundStyle(AppTheme.oledDim.opacity(0.85))
-
-                    HStack(spacing: 8) {
-                        Button(action: onRecord) {
-                            HStack(spacing: 6) {
-                                Circle().fill(.white).frame(width: 6.5, height: 6.5)
-                                Text("START RECORDING  ⌘R")
-                                    .font(AppTheme.monoLabel(10, weight: .bold))
-                                    .tracking(0.5)
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 13)
-                            .frame(height: 30)
-                        }
-                        .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
-
-                        Button(action: onImport) {
-                            Text("IMPORT FILE…")
-                                .font(AppTheme.monoLabel(9.5, weight: .bold))
-                                .foregroundStyle(AppTheme.ink)
-                                .padding(.horizontal, 11)
-                                .frame(height: 30)
-                        }
-                        .buttonStyle(HardwareKeyButtonStyle())
-
-                        Button(action: onDemo) {
-                            Text("RUN DEMO")
-                                .font(AppTheme.monoLabel(9.5, weight: .bold))
-                                .foregroundStyle(AppTheme.inkSecondary)
-                                .padding(.horizontal, 11)
-                                .frame(height: 30)
-                        }
-                        .buttonStyle(HardwareKeyButtonStyle())
-                    }
-                    .padding(.top, 2)
-                }
-                .padding(20)
+        VStack(spacing: 0) {
+            // Aligned 34px Sub-Toolbar matching Left Rail
+            DeckSubBar(height: AppTheme.subBarHeight, horizontalPadding: 14) {
+                HardwareLED(color: AppTheme.ledMint, isOn: true, size: 5)
+                Text("DECK STANDBY")
+                    .font(AppTheme.monoLabel(9, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(AppTheme.inkSecondary)
+                WinampTelemetryBadge(text: captureShortLabel, tint: AppTheme.ledMint)
+                WinampTelemetryBadge(text: "ON-DEVICE", tint: AppTheme.oledDim, isLit: false)
+                Spacer()
             }
-            .frame(maxWidth: 500)
+
+            VStack(spacing: 16) {
+                RecessedOLEDWell(cornerRadius: 4) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            HStack(spacing: 6) {
+                                HardwareLED(color: AppTheme.ledMint, isOn: true, size: 6)
+                                Text("READY · ON-DEVICE")
+                                    .font(AppTheme.monoLabel(9, weight: .bold))
+                                    .tracking(0.9)
+                                    .foregroundStyle(AppTheme.ledMint)
+                            }
+                            Spacer()
+                            VectorPonyMascot(isTrotting: false)
+                        }
+
+                        Text("Listen to any call")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(AppTheme.oledInk)
+
+                        Text("\(scope). Your microphone is recorded even when you’re muted in a call. Pause to stop both inputs.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(AppTheme.oledDim)
+
+                        Text("Transcripts are saved on this Mac; raw audio is not kept.")
+                            .font(AppTheme.monoLabel(9.5, weight: .medium))
+                            .foregroundStyle(AppTheme.oledDim.opacity(0.85))
+
+                        HStack(spacing: 8) {
+                            Button(action: onRecord) {
+                                HStack(spacing: 6) {
+                                    Circle().fill(.white).frame(width: 6.5, height: 6.5)
+                                    Text("START RECORDING  ⌘R")
+                                        .font(AppTheme.monoLabel(10, weight: .bold))
+                                        .tracking(0.5)
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 13)
+                                .frame(height: 30)
+                            }
+                            .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
+
+                            Button(action: onImport) {
+                                Text("IMPORT FILE…")
+                                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                                    .foregroundStyle(AppTheme.ink)
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 30)
+                            }
+                            .buttonStyle(HardwareKeyButtonStyle())
+
+                            Button(action: onDemo) {
+                                Text("RUN DEMO")
+                                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                                    .foregroundStyle(AppTheme.inkSecondary)
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 30)
+                            }
+                            .buttonStyle(HardwareKeyButtonStyle())
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(20)
+                }
+                .frame(maxWidth: 500)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .disabled(isBusy)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .disabled(isBusy)
     }
 }
 
@@ -2328,8 +2576,9 @@ private struct CompactReadyView: View {
                 .multilineTextAlignment(.center)
             HStack(spacing: 6) {
                 Button(action: onImport) {
-                    Text("Import…")
-                        .font(AppTheme.monoLabel(9, weight: .bold))
+                    Text("IMPORT…")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.5)
                         .foregroundStyle(AppTheme.ink)
                         .padding(.horizontal, 9)
                         .frame(height: 24)
@@ -2337,8 +2586,9 @@ private struct CompactReadyView: View {
                 .buttonStyle(HardwareKeyButtonStyle())
 
                 Button(action: onDemo) {
-                    Text("Demo")
-                        .font(AppTheme.monoLabel(9, weight: .bold))
+                    Text("RUN DEMO")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.5)
                         .foregroundStyle(AppTheme.inkSecondary)
                         .padding(.horizontal, 9)
                         .frame(height: 24)
@@ -2444,8 +2694,9 @@ private struct VoiceLibraryRecoveryStrip: View {
                     .textSelection(.enabled)
                 Spacer(minLength: 6)
                 Button(action: onReset) {
-                    Text("Move Aside & Start Over")
-                        .font(AppTheme.monoLabel(9, weight: .bold))
+                    Text("MOVE ASIDE & RESET")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.5)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)

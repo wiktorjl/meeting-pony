@@ -1,68 +1,88 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Micro-Deck Companion Design Tokens (Matte Graphite + Anodized Orange + Mint LED)
+// MARK: - 90s Winamp / Micro-Deck Design Tokens (Gunmetal Rack + Anodized Orange + Phosphor Mint)
 
 enum AppTheme {
-    // MARK: Signal & LED Accents (harmonized with the Talkback Pony headset icon)
+    // MARK: Signal & Phosphor LED Accents (harmonized with Talkback Pony headset icon + Winamp CRT)
     static let signalOrange = Color(hex: "#FF6A1A")
-    static let signalOrangeTop = Color(hex: "#FF7B2F")
-    static let signalOrangeBottom = Color(hex: "#DF4B04")
-    static let signalOrangeBorder = Color(hex: "#7D2900")
+    static let signalOrangeTop = Color(hex: "#FF8238")
+    static let signalOrangeBottom = Color(hex: "#D94904")
+    static let signalOrangeBorder = Color(hex: "#702400")
     static let brandAccent = signalOrange
     static let recordingRed = signalOrange
 
-    static let ledMint = Color(hex: "#40D97B")
-    static let ledAmber = Color(hex: "#FFAB38")
-    static let ledBlue = Color(hex: "#6EB0FF")
+    static let ledMint = Color(hex: "#3CE37D")
+    static let ledPhosphor = Color(hex: "#52F28D")
+    static let ledAmber = Color(hex: "#FFB038")
+    static let ledBlue = Color(hex: "#6BB4FF")
     static let ledViolet = Color(hex: "#B88AFF")
 
-    // MARK: Molded Matte Graphite Chassis & Recessed Wells
-    static let windowBackdrop = Color(hex: "#101216")
-    static let moduleTop = Color(hex: "#2C2F37")
-    static let moduleBottom = Color(hex: "#1F2127")
-    static let moduleBarTop = Color(hex: "#363A44")
-    static let moduleBarBottom = Color(hex: "#272A32")
-    static let moduleBorder = Color(hex: "#101216")
-    static let moduleHighlight = Color.white.opacity(0.13)
-    static let moduleInnerShadow = Color.black.opacity(0.45)
+    // MARK: Gunmetal Brushed Steel Chassis & 3D Bevels
+    static let windowBackdrop = Color(hex: "#0C0E12")
+    static let moduleTop = Color(hex: "#30343E")
+    static let moduleMid = Color(hex: "#252831")
+    static let moduleBottom = Color(hex: "#1C1F26")
+    static let moduleBarTop = Color(hex: "#3E4350")
+    static let moduleBarBottom = Color(hex: "#272B35")
+    static let subBarTop = Color(hex: "#232730")
+    static let subBarBottom = Color(hex: "#1A1D25")
+    static let moduleBorder = Color(hex: "#090B0E")
+    static let bevelHighlightTop = Color.white.opacity(0.20)
+    static let bevelHighlightLeft = Color.white.opacity(0.11)
+    static let bevelShadowBottom = Color.black.opacity(0.68)
+    static let bevelShadowRight = Color.black.opacity(0.45)
+    static let moduleHighlight = bevelHighlightTop
+    static let moduleInnerShadow = bevelShadowBottom
 
-    static let surfacePrimary = Color(hex: "#16181D")
-    static let surfaceRail = Color(hex: "#121419")
-    static let wellFill = Color(hex: "#0D0F13")
-    static let wellBorderDark = Color(hex: "#07080B")
-    static let wellBorderLight = Color(hex: "#383D4A")
+    // Groove rails for Winamp titlebars
+    static let grooveLight = Color(hex: "#5A6173")
+    static let grooveDark = Color(hex: "#13161C")
+    static let grooveGoldLight = Color(hex: "#C7A66B")
+    static let grooveGoldDark = Color(hex: "#4A3A1E")
 
-    // MARK: Recessed OLED Display
-    static let oledTop = Color(hex: "#0A0B0E")
-    static let oledBottom = Color(hex: "#111318")
-    static let oledBorderDark = Color(hex: "#060709")
-    static let oledBorderLight = Color(hex: "#3F4450")
-    static let oledInk = Color(hex: "#F5F4F0")
-    static let oledDim = Color(hex: "#8E95A3")
+    static let surfacePrimary = Color(hex: "#15181E")
+    static let surfaceRail = Color(hex: "#11141A")
+    static let playlistWell = Color(hex: "#0B0D11")
+    static let wellFill = Color(hex: "#0C0E13")
+    static let wellBorderDark = Color(hex: "#050609")
+    static let wellBorderLight = Color(hex: "#3C4251")
 
-    // MARK: Hardware Keycap Surfaces
-    static let keyTop = Color(hex: "#3D414C")
-    static let keyBottom = Color(hex: "#2A2D35")
-    static let keyHoverTop = Color(hex: "#464B58")
-    static let keyHoverBottom = Color(hex: "#31353F")
-    static let keyPressedTop = Color(hex: "#22252C")
-    static let keyPressedBottom = Color(hex: "#2A2E36")
-    static let keyBorder = Color(hex: "#111318")
-    static let keyHighlight = Color.white.opacity(0.18)
+    // MARK: Recessed CRT / OLED Display Glass
+    static let oledTop = Color(hex: "#07090C")
+    static let oledBottom = Color(hex: "#0D1117")
+    static let oledBorderDark = Color(hex: "#040507")
+    static let oledBorderLight = Color(hex: "#464D5E")
+    static let oledInk = Color(hex: "#F2F4F0")
+    static let oledGreen = Color(hex: "#52F28D")
+    static let oledDim = Color(hex: "#7E8899")
+
+    // MARK: Chiseled Hardware Keycap Surfaces
+    static let keyTop = Color(hex: "#424755")
+    static let keyBottom = Color(hex: "#282C36")
+    static let keyHoverTop = Color(hex: "#4D5364")
+    static let keyHoverBottom = Color(hex: "#303541")
+    static let keyPressedTop = Color(hex: "#1E2129")
+    static let keyPressedBottom = Color(hex: "#2A2E38")
+    static let keyBorder = Color(hex: "#0D0F14")
+    static let keyHighlight = Color.white.opacity(0.22)
 
     // MARK: Structural Lines & Row States
-    static let seam = Color(hex: "#111318")
-    static let hairline = Color(hex: "#292D36")
-    static let hairlineSoft = Color(hex: "#20232B")
-    static let hoverRow = Color(hex: "#1D2027")
-    static let selectedRow = Color(hex: "#242831")
-    static let selectedTint = signalOrange.opacity(0.16)
+    static let seam = Color(hex: "#0B0D12")
+    static let seamLight = Color.white.opacity(0.08)
+    static let hairline = Color(hex: "#2A2E39")
+    static let hairlineSoft = Color(hex: "#1E222B")
+    static let hoverRow = Color(hex: "#1B1F28")
+    static let selectedRow = Color(hex: "#222938")
+    static let selectedTint = signalOrange.opacity(0.15)
 
     // MARK: Ink Hierarchy
-    static let ink = Color(hex: "#ECEEF2")
-    static let inkSecondary = Color(hex: "#B0B7C5")
-    static let inkTertiary = Color(hex: "#717887")
+    static let ink = Color(hex: "#ECEFF4")
+    static let inkSecondary = Color(hex: "#ABB3C2")
+    static let inkTertiary = Color(hex: "#6F7889")
+
+    // MARK: Layout Metrics
+    static let subBarHeight: CGFloat = 34
 
     // MARK: Backwards-Compatible Accessors (ColorScheme-agnostic dark graphite hardware)
     static func chassis(_ scheme: ColorScheme) -> Color { surfacePrimary }
@@ -96,18 +116,72 @@ enum AppTheme {
     }
 }
 
-// MARK: - Skeuomorphic Micro-Deck Surfaces
+// MARK: - Classic 90s Winamp Hardware Surfaces & Dividers
 
-/// Molded dark-graphite Winamp module container with crisp 1px top/left highlight and recessed rim.
+/// Classic 2px etched hardware groove divider (dark shadow line over light metallic catchlight).
+struct EtchedSeam: View {
+    var axis: Axis = .horizontal
+
+    var body: some View {
+        if axis == .horizontal {
+            VStack(spacing: 0) {
+                Rectangle().fill(AppTheme.seam).frame(height: 1)
+                Rectangle().fill(AppTheme.seamLight).frame(height: 1)
+            }
+            .frame(height: 2)
+        } else {
+            HStack(spacing: 0) {
+                Rectangle().fill(AppTheme.seam).frame(width: 1)
+                Rectangle().fill(AppTheme.seamLight).frame(width: 1)
+            }
+            .frame(width: 2)
+        }
+    }
+}
+
+/// Iconic Winamp 2.x horizontal grooved metallic titlebar rails flanking a centered titleplate.
+struct WinampTitleGrooves: View {
+    var active: Bool = false
+    var stripeCount: Int = 3
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(AppTheme.grooveDark.opacity(0.85))
+                .frame(width: 1)
+            VStack(spacing: 2) {
+                ForEach(0..<stripeCount, id: \.self) { index in
+                    let isCenterHighlight = active && index == stripeCount / 2
+                    VStack(spacing: 0) {
+                        Rectangle()
+                            .fill(isCenterHighlight ? AppTheme.signalOrange.opacity(0.82) : AppTheme.grooveLight.opacity(0.68))
+                            .frame(height: 1)
+                        Rectangle()
+                            .fill(isCenterHighlight ? AppTheme.signalOrangeBorder : AppTheme.grooveDark.opacity(0.92))
+                            .frame(height: 1)
+                    }
+                }
+            }
+            Rectangle()
+                .fill(AppTheme.grooveLight.opacity(0.32))
+                .frame(width: 1)
+        }
+        .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Molded dark-gunmetal Winamp module container with crisp 3D chiseled top/left highlight and recessed rim.
 struct DeckModule<Content: View>: View {
-    var cornerRadius: CGFloat = 7
+    var cornerRadius: CGFloat = 4.5
     @ViewBuilder let content: Content
 
     var body: some View {
         content
             .background(
                 LinearGradient(
-                    colors: [AppTheme.moduleTop, AppTheme.moduleBottom],
+                    colors: [AppTheme.moduleTop, AppTheme.moduleMid, AppTheme.moduleBottom],
                     startPoint: .top,
                     endPoint: .bottom
                 ),
@@ -117,7 +191,12 @@ struct DeckModule<Content: View>: View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [AppTheme.moduleHighlight, Color.clear, AppTheme.moduleInnerShadow],
+                            colors: [
+                                AppTheme.bevelHighlightTop,
+                                AppTheme.bevelHighlightLeft,
+                                AppTheme.bevelShadowRight,
+                                AppTheme.bevelShadowBottom
+                            ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
@@ -133,35 +212,52 @@ struct DeckModule<Content: View>: View {
     }
 }
 
-/// Brushed dark-steel Winamp module title strip with subtle top specular highlight and bottom seam.
+/// Brushed steel Winamp module title strip with classic horizontal groove rails and etched bottom seam.
 struct DeckModuleHeader<Leading: View, Trailing: View>: View {
     let title: String
     var height: CGFloat = 24
+    var showGrooves: Bool = true
+    var active: Bool = false
     @ViewBuilder let leading: Leading
     @ViewBuilder let trailing: Trailing
 
     init(
         title: String,
         height: CGFloat = 24,
+        showGrooves: Bool = true,
+        active: Bool = false,
         @ViewBuilder leading: () -> Leading = { EmptyView() },
         @ViewBuilder trailing: () -> Trailing = { EmptyView() }
     ) {
         self.title = title
         self.height = height
+        self.showGrooves = showGrooves
+        self.active = active
         self.leading = leading()
         self.trailing = trailing()
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             leading
             Text(title)
                 .font(AppTheme.monoLabel(9, weight: .bold))
                 .tracking(1.1)
-                .foregroundStyle(Color(hex: "#A9B1BF"))
+                .foregroundStyle(Color(hex: "#C2CAD8"))
+                .shadow(color: .black.opacity(0.8), radius: 0, x: 0, y: 1)
                 .lineLimit(1)
-            Spacer(minLength: 4)
+                .truncationMode(.tail)
+                .layoutPriority(1)
+
+            if showGrooves {
+                WinampTitleGrooves(active: active, stripeCount: 2)
+                    .frame(minWidth: 8)
+            } else {
+                Spacer(minLength: 4)
+            }
+
             trailing
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 9)
         .frame(height: height)
@@ -173,7 +269,7 @@ struct DeckModuleHeader<Leading: View, Trailing: View>: View {
             )
         )
         .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.11)).frame(height: 1)
+            Rectangle().fill(Color.white.opacity(0.14)).frame(height: 1)
         }
         .overlay(alignment: .bottom) {
             Rectangle().fill(AppTheme.seam).frame(height: 1)
@@ -181,48 +277,133 @@ struct DeckModuleHeader<Leading: View, Trailing: View>: View {
     }
 }
 
-/// Recessed OLED display glass well (inset dark rim + subtle bottom/right specular catchlight).
+/// Consistent metallic sub-toolbar strip (used at top of Left Rail, Transcript, Summary, Ask, and Voices).
+struct DeckSubBar<Content: View>: View {
+    var height: CGFloat = AppTheme.subBarHeight
+    var horizontalPadding: CGFloat = 12
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(spacing: 7) {
+            content
+        }
+        .padding(.horizontal, horizontalPadding)
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
+        .background(
+            LinearGradient(
+                colors: [AppTheme.subBarTop, AppTheme.subBarBottom],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(AppTheme.seam).frame(height: 1)
+        }
+    }
+}
+
+/// Ultra-subtle CRT / Winamp LCD horizontal scanline overlay (zero view hierarchy overhead).
+struct ScanlineOverlay: View {
+    var opacity: Double = 0.14
+    var step: CGFloat = 2.5
+
+    var body: some View {
+        Canvas { context, size in
+            var y: CGFloat = 1
+            while y < size.height {
+                context.fill(
+                    Path(CGRect(x: 0, y: y, width: size.width, height: 1)),
+                    with: .color(Color.black.opacity(opacity))
+                )
+                y += step
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Recessed CRT / OLED display glass well (deep inset top/left rim + specular bottom/right steel catchlight + scanlines).
 struct RecessedOLEDWell<Content: View>: View {
-    var cornerRadius: CGFloat = 4.5
+    var cornerRadius: CGFloat = 3
+    var scanlines: Bool = true
     @ViewBuilder let content: Content
 
     var body: some View {
         content
-            .background(
-                LinearGradient(
-                    colors: [AppTheme.oledTop, AppTheme.oledBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            )
+            .background {
+                ZStack {
+                    LinearGradient(
+                        colors: [AppTheme.oledTop, AppTheme.oledBottom],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    // Subtle top phosphor glass reflection
+                    LinearGradient(
+                        colors: [AppTheme.ledMint.opacity(0.035), .clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                    if scanlines {
+                        ScanlineOverlay(opacity: 0.16, step: 2.5)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.black.opacity(0.65))
+                    .frame(height: 1)
+                    .padding(.horizontal, 1)
+                    .padding(.top, 1)
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [AppTheme.oledBorderDark, AppTheme.oledBorderDark, AppTheme.oledBorderLight],
+                            colors: [
+                                AppTheme.oledBorderDark,
+                                AppTheme.oledBorderDark,
+                                AppTheme.oledBorderLight.opacity(0.7),
+                                AppTheme.oledBorderLight
+                            ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
                         lineWidth: 1
                     )
             )
-            .shadow(color: .black.opacity(0.45), radius: 1, y: 1)
     }
 }
 
-/// Recessed dark well for inputs, search bars, and cards.
+/// Recessed dark hardware well with sunken 3D bevel (dark top/left, bright catchlight bottom/right).
 struct RecessedWellBackground: ViewModifier {
-    var cornerRadius: CGFloat = 4
+    var cornerRadius: CGFloat = 3
     var accentBorder: Color? = nil
+    var fill: Color = AppTheme.wellFill
 
     func body(content: Content) -> some View {
         content
-            .background(AppTheme.wellFill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        accentBorder ?? AppTheme.wellBorderLight.opacity(0.65),
+                        accentBorder.map {
+                            LinearGradient(colors: [$0, $0.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        } ?? LinearGradient(
+                            colors: [
+                                AppTheme.wellBorderDark,
+                                AppTheme.wellBorderDark.opacity(0.9),
+                                AppTheme.wellBorderLight.opacity(0.62),
+                                AppTheme.wellBorderLight.opacity(0.85)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
                         lineWidth: accentBorder != nil ? 1.25 : 1
                     )
             )
@@ -230,14 +411,151 @@ struct RecessedWellBackground: ViewModifier {
 }
 
 extension View {
-    func recessedWell(cornerRadius: CGFloat = 4, accentBorder: Color? = nil) -> some View {
-        modifier(RecessedWellBackground(cornerRadius: cornerRadius, accentBorder: accentBorder))
+    func recessedWell(cornerRadius: CGFloat = 3, accentBorder: Color? = nil, fill: Color = AppTheme.wellFill) -> some View {
+        modifier(RecessedWellBackground(cornerRadius: cornerRadius, accentBorder: accentBorder, fill: fill))
+    }
+}
+
+// MARK: - Classic Winamp LCD Readouts & Scrubber
+
+/// Digital Winamp LCD clock with subtle ghosted `88:88` background digits and phosphor glow.
+struct LCDClockReadout: View {
+    let text: String
+    var fontSize: CGFloat = 20
+    var tint: Color = AppTheme.oledInk
+    var glowColor: Color = AppTheme.ledMint
+    var isLit: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var ghostMask: String {
+        String(text.map { $0.isNumber ? "8" : $0 })
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Text(ghostMask)
+                .font(AppTheme.monoLabel(fontSize, weight: .bold))
+                .foregroundStyle(Color(hex: "#25332C").opacity(0.45))
+                .lineLimit(1)
+                .accessibilityHidden(true)
+
+            Text(text)
+                .font(AppTheme.monoLabel(fontSize, weight: .bold))
+                .foregroundStyle(tint)
+                .shadow(color: isLit ? glowColor.opacity(0.32) : .clear, radius: 3.5)
+                .lineLimit(1)
+                .contentTransition(reduceMotion ? .identity : .numericText())
+        }
+        .fixedSize()
+    }
+}
+
+/// Tiny recessed Winamp LCD telemetry badge (e.g. `PARAKEET`, `SYS+MIC`, `EN`, `3 SPK`).
+struct WinampTelemetryBadge: View {
+    let text: String
+    var tint: Color = AppTheme.ledMint
+    var isLit: Bool = true
+
+    var body: some View {
+        Text(text)
+            .font(AppTheme.monoLabel(7.5, weight: .bold))
+            .tracking(0.5)
+            .foregroundStyle(isLit ? tint : AppTheme.oledDim.opacity(0.75))
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1.5)
+            .background(Color(hex: "#05070A"), in: RoundedRectangle(cornerRadius: 2))
+            .overlay(
+                RoundedRectangle(cornerRadius: 2)
+                    .strokeBorder(
+                        isLit ? tint.opacity(0.35) : AppTheme.oledBorderLight.opacity(0.35),
+                        lineWidth: 0.75
+                    )
+            )
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+/// Classic 90s Winamp grooved scrubber track with chiseled metallic slider thumb.
+struct WinampProgressSlider: View {
+    let progress: Double
+    var height: CGFloat = 9
+
+    var body: some View {
+        let clamped = CGFloat(min(1, max(0, progress)))
+        GeometryReader { geo in
+            let thumbW: CGFloat = 14
+            let trackW = max(1, geo.size.width)
+            let thumbX = clamped * max(0, trackW - thumbW)
+            ZStack(alignment: .leading) {
+                // Recessed grooved trough
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color(hex: "#090B0F"))
+                    .frame(height: 4.5)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [AppTheme.wellBorderDark, AppTheme.wellBorderLight.opacity(0.65)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.75
+                            )
+                    )
+
+                // Phosphor / Signal Orange progress fill
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(
+                        LinearGradient(
+                            colors: [AppTheme.ledMint, AppTheme.ledAmber, AppTheme.signalOrange],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: max(2, thumbX + thumbW * 0.5), height: 2.5)
+                    .padding(.leading, 1)
+
+                // Beveled metallic slider thumb with vertical grip notches
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#586070"), Color(hex: "#303540")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: thumbW, height: height)
+                    .overlay(
+                        HStack(spacing: 2) {
+                            Rectangle().fill(Color.black.opacity(0.55)).frame(width: 1, height: height - 4)
+                            Rectangle().fill(AppTheme.signalOrange).frame(width: 1.5, height: height - 3)
+                            Rectangle().fill(Color.black.opacity(0.55)).frame(width: 1, height: height - 4)
+                        }
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.32), Color.black.opacity(0.75)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.8
+                            )
+                    )
+                    .offset(x: thumbX)
+            }
+            .frame(maxHeight: .infinity, alignment: .center)
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
     }
 }
 
 // MARK: - Tactile Hardware Controls
 
-/// Pinhole glowing hardware LED indicator with optional stepped pulse.
+/// Pinhole glowing hardware LED indicator with subtle bezel housing and optional stepped pulse.
 struct HardwareLED: View {
     let color: Color
     var isOn: Bool = true
@@ -250,29 +568,54 @@ struct HardwareLED: View {
         if pulsing && isOn && !reduceMotion {
             TimelineView(.periodic(from: .now, by: 1.0 / 1.8)) { context in
                 let phase = Int(context.date.timeIntervalSinceReferenceDate * 1.8) % 2
-                ledDot(lit: phase == 0)
+                ledDot(lit: true, dimmed: phase == 1)
                     .transaction { $0.animation = nil }
             }
             .frame(width: size, height: size)
         } else {
-            ledDot(lit: isOn)
+            ledDot(lit: isOn, dimmed: false)
                 .frame(width: size, height: size)
         }
     }
 
-    private func ledDot(lit: Bool) -> some View {
-        Circle()
-            .fill(lit ? color : Color(hex: "#383D47"))
+    private func ledDot(lit: Bool, dimmed: Bool) -> some View {
+        let activeFill: RadialGradient = {
+            if !lit {
+                return RadialGradient(
+                    colors: [Color(hex: "#464C59"), Color(hex: "#282C35")],
+                    center: UnitPoint(x: 0.35, y: 0.3),
+                    startRadius: 0,
+                    endRadius: size * 0.7
+                )
+            }
+            if dimmed {
+                return RadialGradient(
+                    colors: [color.opacity(0.68), color.opacity(0.36)],
+                    center: UnitPoint(x: 0.35, y: 0.3),
+                    startRadius: 0,
+                    endRadius: size * 0.7
+                )
+            }
+            return RadialGradient(
+                colors: [Color.white.opacity(0.85), color, color.opacity(0.8)],
+                center: UnitPoint(x: 0.32, y: 0.3),
+                startRadius: 0,
+                endRadius: size * 0.7
+            )
+        }()
+
+        return Circle()
+            .fill(activeFill)
             .frame(width: size, height: size)
             .overlay(
                 Circle()
-                    .strokeBorder(Color.black.opacity(0.45), lineWidth: 0.5)
+                    .strokeBorder(Color.black.opacity(0.6), lineWidth: 0.6)
             )
-            .shadow(color: lit ? color.opacity(0.85) : .clear, radius: lit ? 3.2 : 0)
+            .shadow(color: lit ? color.opacity(dimmed ? 0.35 : 0.9) : .clear, radius: lit ? (dimmed ? 1.8 : 3.5) : 0)
     }
 }
 
-/// Tactile beveled Winamp/Micro-Deck keycap button style.
+/// Tactile 3D chiseled Winamp hardware keycap button style.
 struct HardwareKeyButtonStyle: ButtonStyle {
     enum Variant {
         case standard
@@ -282,7 +625,7 @@ struct HardwareKeyButtonStyle: ButtonStyle {
     }
 
     var variant: Variant = .standard
-    var cornerRadius: CGFloat = 4
+    var cornerRadius: CGFloat = 3
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -293,21 +636,26 @@ struct HardwareKeyButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(fillGradient(pressed: pressed))
             )
-            .overlay(alignment: .top) {
-                if !pressed {
-                    Rectangle()
-                        .fill(topHighlight)
-                        .frame(height: 1)
-                        .padding(.horizontal, max(2, cornerRadius - 1))
-                        .padding(.top, 1)
-                }
-            }
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: pressed
+                                ? [Color.black.opacity(0.65), Color.white.opacity(0.08)]
+                                : [topHighlight, topHighlight.opacity(0.45), Color.black.opacity(0.35), Color.black.opacity(0.55)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+                    .padding(1)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(borderColor, lineWidth: 1)
             )
             .shadow(
-                color: pressed ? .clear : Color.black.opacity(0.55),
+                color: pressed ? .clear : Color.black.opacity(0.6),
                 radius: 0,
                 x: 0,
                 y: pressed ? 0 : 1
@@ -323,15 +671,15 @@ struct HardwareKeyButtonStyle: ButtonStyle {
             if pressed {
                 return LinearGradient(colors: [AppTheme.signalOrangeBottom, AppTheme.signalOrange], startPoint: .top, endPoint: .bottom)
             }
-            let top = isHovered ? Color(hex: "#FF873D") : AppTheme.signalOrangeTop
+            let top = isHovered ? Color(hex: "#FF9048") : AppTheme.signalOrangeTop
             return LinearGradient(colors: [top, AppTheme.signalOrangeBottom], startPoint: .top, endPoint: .bottom)
         case .active:
-            let top = pressed ? Color(hex: "#29221E") : (isHovered ? Color(hex: "#392C25") : Color(hex: "#322722"))
-            let bot = pressed ? Color(hex: "#302722") : Color(hex: "#251E1B")
+            let top = pressed ? Color(hex: "#261E19") : (isHovered ? Color(hex: "#3B2D25") : Color(hex: "#332620"))
+            let bot = pressed ? Color(hex: "#2E241E") : Color(hex: "#221A16")
             return LinearGradient(colors: [top, bot], startPoint: .top, endPoint: .bottom)
         case .activeMint:
-            let top = pressed ? Color(hex: "#1E2B23") : (isHovered ? Color(hex: "#283B30") : Color(hex: "#23342A"))
-            let bot = pressed ? Color(hex: "#24352B") : Color(hex: "#1B2820")
+            let top = pressed ? Color(hex: "#19261E") : (isHovered ? Color(hex: "#263B2F") : Color(hex: "#1F3227"))
+            let bot = pressed ? Color(hex: "#203026") : Color(hex: "#17241D")
             return LinearGradient(colors: [top, bot], startPoint: .top, endPoint: .bottom)
         case .standard:
             if pressed {
@@ -349,23 +697,23 @@ struct HardwareKeyButtonStyle: ButtonStyle {
     private var borderColor: Color {
         switch variant {
         case .orange: return AppTheme.signalOrangeBorder
-        case .active: return AppTheme.signalOrange.opacity(0.9)
-        case .activeMint: return AppTheme.ledMint.opacity(0.65)
+        case .active: return AppTheme.signalOrange.opacity(0.88)
+        case .activeMint: return AppTheme.ledMint.opacity(0.68)
         case .standard: return AppTheme.keyBorder
         }
     }
 
     private var topHighlight: Color {
         switch variant {
-        case .orange: return Color.white.opacity(0.32)
-        case .active: return AppTheme.signalOrange.opacity(0.28)
-        case .activeMint: return AppTheme.ledMint.opacity(0.24)
+        case .orange: return Color.white.opacity(0.38)
+        case .active: return AppTheme.signalOrange.opacity(0.35)
+        case .activeMint: return AppTheme.ledMint.opacity(0.30)
         case .standard: return AppTheme.keyHighlight
         }
     }
 }
 
-/// Compact beveled segmented hardware switch.
+/// Compact beveled segmented hardware rocker switch (e.g. TRANSCRIPTS | VOICES bank selector).
 struct HardwareRockerSwitch<Value: Hashable>: View {
     struct Option: Identifiable {
         let value: Value
@@ -376,6 +724,7 @@ struct HardwareRockerSwitch<Value: Hashable>: View {
 
     @Binding var selection: Value
     let options: [Option]
+    var compact: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -392,14 +741,16 @@ struct HardwareRockerSwitch<Value: Hashable>: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
+                        HardwareLED(color: AppTheme.signalOrange, isOn: active, size: compact ? 3.5 : 4)
                         Text(option.label)
-                            .font(AppTheme.monoLabel(9, weight: .bold))
-                            .tracking(0.7)
+                            .font(AppTheme.monoLabel(compact ? 8.5 : 9, weight: .bold))
+                            .tracking(0.6)
+                            .lineLimit(1)
                         if let badge = option.badge {
                             Text(badge)
-                                .font(AppTheme.monoLabel(8, weight: .bold))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
+                                .font(AppTheme.monoLabel(7.5, weight: .bold))
+                                .padding(.horizontal, 3.5)
+                                .padding(.vertical, 0.5)
                                 .background(
                                     active ? AppTheme.signalOrange.opacity(0.24) : AppTheme.hairline,
                                     in: RoundedRectangle(cornerRadius: 2)
@@ -409,9 +760,10 @@ struct HardwareRockerSwitch<Value: Hashable>: View {
                     }
                     .foregroundStyle(active ? AppTheme.ink : AppTheme.inkTertiary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4.5)
+                    .padding(.horizontal, compact ? 5 : 6)
+                    .padding(.vertical, compact ? 3.5 : 4.5)
                     .background(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
                             .fill(
                                 active
                                     ? LinearGradient(colors: [AppTheme.keyTop, AppTheme.keyBottom], startPoint: .top, endPoint: .bottom)
@@ -419,28 +771,162 @@ struct HardwareRockerSwitch<Value: Hashable>: View {
                             )
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(active ? AppTheme.signalOrange.opacity(0.65) : .clear, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .strokeBorder(active ? AppTheme.signalOrange.opacity(0.6) : .clear, lineWidth: 0.85)
                     )
-                    .contentShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(2)
-        .recessedWell(cornerRadius: 4.5)
+        .recessedWell(cornerRadius: 3)
     }
 }
 
-// MARK: - Live Spectrum Analyzer & Waveform Bars (20 Hz Isolated)
+/// Hardware toggle switch row with glowing status LED (used in SpeakerEditor and dialogs).
+struct HardwareToggleRow: View {
+    let title: String
+    @Binding var isOn: Bool
+    var accentColor: Color = AppTheme.ledMint
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-/// Winamp-style mini green → amber → orange spectrum analyzer observing only `LiveMeters`.
+    var body: some View {
+        Button {
+            if reduceMotion {
+                isOn.toggle()
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { isOn.toggle() }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                HardwareLED(color: accentColor, isOn: isOn, size: 6)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(AppTheme.ink)
+                Spacer()
+                Text(isOn ? "ON" : "OFF")
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                    .tracking(0.6)
+                    .foregroundStyle(isOn ? accentColor : AppTheme.inkTertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        isOn ? accentColor.opacity(0.14) : AppTheme.wellFill,
+                        in: RoundedRectangle(cornerRadius: 2.5)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2.5)
+                            .strokeBorder(isOn ? accentColor.opacity(0.55) : AppTheme.hairline, lineWidth: 0.85)
+                    )
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .recessedWell(cornerRadius: 3.5, accentBorder: isOn ? accentColor.opacity(0.45) : nil)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Unified clickable transcript timestamp jump chip across Summary, Ask, and Speaker History.
+struct TranscriptJumpChip: View {
+    let time: String
+    var speakerLabel: String? = nil
+    var speakerColor: Color? = nil
+    var needsReview: Bool = false
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4.5) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 6.5, weight: .bold))
+                    .foregroundStyle(isHovered ? AppTheme.signalOrange : AppTheme.ledBlue)
+
+                Text(time)
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .foregroundStyle(isHovered ? AppTheme.ink : AppTheme.ledBlue)
+                    .monospacedDigit()
+
+                if let speakerLabel, !speakerLabel.isEmpty {
+                    if let speakerColor {
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(speakerColor)
+                            .frame(width: 4.5, height: 4.5)
+                    }
+                    Text(speakerLabel)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isHovered ? AppTheme.ink : AppTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+
+                if needsReview {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(AppTheme.ledAmber)
+                        .accessibilityLabel("Check wording")
+                }
+            }
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 3)
+            .background(
+                isHovered ? AppTheme.selectedRow : AppTheme.wellFill,
+                in: RoundedRectangle(cornerRadius: 3, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .strokeBorder(
+                        isHovered ? AppTheme.signalOrange.opacity(0.65) : AppTheme.hairline,
+                        lineWidth: 0.85
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Consistent recessed hardware empty-state screen.
+struct HardwareEmptyWell: View {
+    let title: String
+    let message: String
+    var ledColor: Color = AppTheme.inkTertiary
+    var ledOn: Bool = false
+
+    var body: some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 6) {
+                HardwareLED(color: ledColor, isOn: ledOn, size: 5)
+                Text(title)
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.9)
+                    .foregroundStyle(AppTheme.ink)
+            }
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(AppTheme.inkSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 30)
+        .padding(.horizontal, 18)
+        .recessedWell(cornerRadius: 4)
+    }
+}
+
+// MARK: - Live Winamp Segmented LED Spectrum Analyzer & VU Meters (20 Hz Isolated)
+
+/// Classic 90s Winamp stacked-brick LED spectrum analyzer observing only `LiveMeters`.
 struct LiveSpectrumBars: View {
     @ObservedObject var meters: LiveMeters
     let isActive: Bool
     var barCount: Int = 9
     var maxHeight: CGFloat = 18
-    var barWidth: CGFloat = 2.8
+    var barWidth: CGFloat = 3.2
     var spacing: CGFloat = 2
     var showInputSplit: Bool = false
 
@@ -470,42 +956,66 @@ struct LiveSpectrumBars: View {
             let micSilent = isActive && meters.isMicrophoneSilent
 
             HStack(alignment: .bottom, spacing: 4) {
-                barCluster(levels: remoteLevels, isActive: isActive)
+                segmentedCluster(levels: remoteLevels, isActive: isActive)
                 Rectangle()
-                    .fill(micSilent ? AppTheme.ledAmber.opacity(0.7) : AppTheme.oledBorderLight.opacity(0.45))
-                    .frame(width: 1, height: maxHeight * 0.72)
-                barCluster(levels: micLevels, isActive: isActive, mutedTint: micSilent)
+                    .fill(micSilent ? AppTheme.ledAmber.opacity(0.75) : AppTheme.oledBorderLight.opacity(0.55))
+                    .frame(width: 1, height: maxHeight * 0.78)
+                segmentedCluster(levels: micLevels, isActive: isActive, mutedTint: micSilent)
             }
             .frame(height: maxHeight, alignment: .bottom)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: remoteLevels)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: micLevels)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.06), value: remoteLevels)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.06), value: micLevels)
             .accessibilityHidden(true)
         } else {
             let levels = sampledLevels(from: meters.waveform, count: barCount)
-            barCluster(levels: levels, isActive: isActive)
+            segmentedCluster(levels: levels, isActive: isActive)
                 .frame(
                     width: CGFloat(max(1, barCount)) * barWidth + CGFloat(max(0, barCount - 1)) * spacing,
                     height: maxHeight,
                     alignment: .bottom
                 )
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: levels)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.06), value: levels)
                 .accessibilityHidden(true)
         }
     }
 
-    private func barCluster(levels: [CGFloat], isActive: Bool, mutedTint: Bool = false) -> some View {
-        HStack(alignment: .bottom, spacing: spacing) {
-            ForEach(0..<levels.count, id: \.self) { index in
-                let level: CGFloat = isActive ? levels[index] : 0.08
-                let height = max(2.5, level * maxHeight)
-                let fillColor: Color = mutedTint
-                    ? AppTheme.ledAmber.opacity(0.45)
-                    : Self.barColor(for: level, isActive: isActive)
-                RoundedRectangle(cornerRadius: 0.75)
-                    .fill(fillColor)
-                    .frame(width: barWidth, height: height)
+    /// Renders discrete stacked Winamp LED bricks (green -> amber -> signal orange + crisp white-hot peak cap).
+    private func segmentedCluster(levels: [CGFloat], isActive: Bool, mutedTint: Bool = false) -> some View {
+        let clusterWidth = CGFloat(max(1, levels.count)) * barWidth + CGFloat(max(0, levels.count - 1)) * spacing
+        return Canvas { context, size in
+            let segH: CGFloat = 2.0
+            let segGap: CGFloat = 1.0
+            let strideY = segH + segGap
+            let totalSegments = max(3, Int(floor((size.height + segGap) / strideY)))
+            let offColor = Color(hex: "#151921")
+
+            for (colIdx, rawLevel) in levels.enumerated() {
+                let x = CGFloat(colIdx) * (barWidth + spacing)
+                let level = isActive ? rawLevel : 0.0
+                let litCount = isActive ? max(1, Int((level * CGFloat(totalSegments)).rounded(.toNearestOrAwayFromZero))) : 0
+
+                for seg in 0..<totalSegments {
+                    let y = size.height - CGFloat(seg + 1) * segH - CGFloat(seg) * segGap
+                    let rect = CGRect(x: x, y: y, width: barWidth, height: segH)
+                    if seg < litCount {
+                        let segRatio = CGFloat(seg + 1) / CGFloat(totalSegments)
+                        let isPeakBrick = seg == litCount - 1 && litCount >= 3
+                        let color: Color
+                        if mutedTint {
+                            color = AppTheme.ledAmber.opacity(0.45)
+                        } else if isPeakBrick && segRatio >= 0.85 {
+                            color = Color(hex: "#FFE6C7") // Classic Winamp bright peak cap
+                        } else {
+                            color = Self.barColor(for: segRatio, isActive: true)
+                        }
+                        context.fill(Path(rect), with: .color(color))
+                    } else {
+                        context.fill(Path(rect), with: .color(offColor))
+                    }
+                }
             }
         }
+        .frame(width: clusterWidth, height: maxHeight)
     }
 
     private func sampledLevels(from wave: [Float], count: Int) -> [CGFloat] {
@@ -527,8 +1037,7 @@ struct LiveSpectrumBars: View {
     }
 }
 
-/// Compact dual-input CALL / MIC level strip so users in System + Mic mode can inspect both
-/// inputs independently and spot a muted or silent microphone immediately.
+/// Compact dual-input CALL / MIC segmented LED VU strip for System + Mic mode.
 struct DualInputMeterStrip: View {
     @ObservedObject var meters: LiveMeters
     let isActive: Bool
@@ -547,7 +1056,7 @@ struct DualInputMeterStrip: View {
                     meterRow(label: "CALL", level: remoteScaled, active: isActive, warning: false)
                     meterRow(label: "MIC", level: micScaled, active: isActive, warning: micSilent)
                 }
-                .frame(width: 74)
+                .frame(width: 78)
             } else {
                 HStack(spacing: 8) {
                     meterRow(label: "CALL", level: remoteScaled, active: isActive, warning: false)
@@ -569,19 +1078,27 @@ struct DualInputMeterStrip: View {
                 .lineLimit(1)
                 .fixedSize()
 
-            GeometryReader { geo in
-                let fillWidth = active ? max(2, geo.size.width * level) : 0
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(Color(hex: "#1E2129"))
-                    if fillWidth > 0 {
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(warning ? AppTheme.ledAmber.opacity(0.6) : LiveSpectrumBars.barColor(for: level, isActive: active))
-                            .frame(width: fillWidth)
+            Canvas { context, size in
+                let segW: CGFloat = compact ? 2.5 : 3.5
+                let gap: CGFloat = 1.0
+                let count = max(4, Int(floor((size.width + gap) / (segW + gap))))
+                let lit = active ? Int((level * CGFloat(count)).rounded(.toNearestOrAwayFromZero)) : 0
+                let off = Color(hex: "#181C24")
+                for i in 0..<count {
+                    let x = CGFloat(i) * (segW + gap)
+                    let rect = CGRect(x: x, y: 0, width: segW, height: size.height)
+                    if i < lit {
+                        let ratio = CGFloat(i + 1) / CGFloat(count)
+                        let color = warning
+                            ? AppTheme.ledAmber.opacity(0.65)
+                            : LiveSpectrumBars.barColor(for: ratio, isActive: active)
+                        context.fill(Path(rect), with: .color(color))
+                    } else {
+                        context.fill(Path(rect), with: .color(off))
                     }
                 }
             }
-            .frame(height: compact ? 3 : 3.5)
+            .frame(height: compact ? 3.5 : 4)
         }
     }
 }
@@ -591,7 +1108,7 @@ struct LiveWaveformBars: View {
     @ObservedObject var meters: LiveMeters
     var barCount: Int = 7
     var maxHeight: CGFloat = 16
-    var barWidth: CGFloat = 2.5
+    var barWidth: CGFloat = 2.8
     var spacing: CGFloat = 2
     var tint: Color = AppTheme.signalOrange
 
@@ -610,6 +1127,7 @@ struct LiveWaveformBars: View {
 /// Playful 1-bit pixel Pony glyph for the OLED idle screen.
 struct VectorPonyMascot: View {
     let isTrotting: Bool
+    var size: CGSize = CGSize(width: 30, height: 20)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -619,10 +1137,10 @@ struct VectorPonyMascot: View {
                 ponyDrawing(step: step)
                     .transaction { $0.animation = nil }
             }
-            .frame(width: 30, height: 20)
+            .frame(width: size.width, height: size.height)
         } else {
             ponyDrawing(step: 0)
-                .frame(width: 30, height: 20)
+                .frame(width: size.width, height: size.height)
         }
     }
 
@@ -662,8 +1180,8 @@ struct VectorPonyMascot: View {
 
             context.stroke(
                 outline,
-                with: .color(AppTheme.oledInk.opacity(0.88)),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .square, lineJoin: .miter)
+                with: .color(AppTheme.oledGreen.opacity(0.9)),
+                style: StrokeStyle(lineWidth: max(1.2, 1.5 * sx), lineCap: .square, lineJoin: .miter)
             )
 
             let eye = CGRect(x: 23.6 * sx, y: (6.7 + yOff) * sy, width: 1.8 * sx, height: 1.8 * sy)
@@ -719,32 +1237,31 @@ struct ToastPill: View {
     var onAction: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 8) {
-            HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5.5)
-            Text(toast.text)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(AppTheme.oledInk)
+        RecessedOLEDWell(cornerRadius: 3.5) {
+            HStack(spacing: 8) {
+                HardwareLED(color: AppTheme.ledMint, isOn: true, size: 5.5)
+                Text(toast.text.uppercased())
+                    .font(AppTheme.monoLabel(9.5, weight: .bold))
+                    .tracking(0.5)
+                    .foregroundStyle(AppTheme.oledInk)
 
-            if let actionTitle = toast.actionTitle, let onAction {
-                Button(actionTitle) {
-                    onAction()
+                if let actionTitle = toast.actionTitle, let onAction {
+                    Button {
+                        onAction()
+                    } label: {
+                        Text(actionTitle.uppercased())
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                    }
+                    .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 2.5))
                 }
-                .buttonStyle(.plain)
-                .font(AppTheme.monoLabel(9.5, weight: .bold))
-                .foregroundStyle(AppTheme.signalOrange)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(AppTheme.signalOrange.opacity(0.18), in: RoundedRectangle(cornerRadius: 3))
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(AppTheme.oledTop, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(AppTheme.oledBorderLight, lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+        .shadow(color: .black.opacity(0.65), radius: 10, y: 4)
     }
 }
 
@@ -784,7 +1301,7 @@ struct DeckWindowAccessor: NSViewRepresentable {
                 window.titlebarAppearsTransparent = true
                 window.titleVisibility = .hidden
                 window.isMovableByWindowBackground = true
-                window.backgroundColor = NSColor(red: 0x10 / 255.0, green: 0x12 / 255.0, blue: 0x16 / 255.0, alpha: 1.0)
+                window.backgroundColor = NSColor(red: 0x0C / 255.0, green: 0x0E / 255.0, blue: 0x12 / 255.0, alpha: 1.0)
                 window.standardWindowButton(.closeButton)?.superview?.wantsLayer = true
                 applyConstraints(window: window, isCompact: isCompact)
                 lastCompact = isCompact
@@ -830,7 +1347,7 @@ struct DeckWindowAccessor: NSViewRepresentable {
                 window.minSize = NSSize(width: 332, height: 420)
                 window.maxSize = NSSize(width: 520, height: 1200)
             } else {
-                window.minSize = NSSize(width: 720, height: 480)
+                window.minSize = NSSize(width: 760, height: 480)
                 window.maxSize = NSSize(width: 4000, height: 3000)
             }
         }

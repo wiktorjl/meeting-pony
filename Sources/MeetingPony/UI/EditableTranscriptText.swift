@@ -52,14 +52,15 @@ struct EditableTranscriptText: View {
                         }
                         .task { await focusEditor() }
                         .padding(7)
-                        .recessedWell(cornerRadius: 4, accentBorder: AppTheme.signalOrange)
+                        .recessedWell(cornerRadius: 3, accentBorder: AppTheme.signalOrange)
                         .padding(.horizontal, -7)
 
                     HStack(spacing: 8) {
                         Text(editingTranslatedText
-                             ? "Editing English translation · Original unchanged"
-                             : "Return to save · Esc to cancel")
-                            .font(AppTheme.monoLabel(8.5, weight: .medium))
+                             ? "EDITING ENGLISH TRANSLATION · ORIGINAL UNCHANGED"
+                             : "RETURN TO SAVE · ESC TO CANCEL")
+                            .font(AppTheme.monoLabel(8, weight: .bold))
+                            .tracking(0.5)
                             .foregroundStyle(AppTheme.inkTertiary)
                         Spacer()
                         Button {
@@ -71,7 +72,7 @@ struct EditableTranscriptText: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3.5)
                         }
-                        .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
+                        .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                         .help("Cancel edit (Esc)")
 
                         Button {
@@ -83,7 +84,7 @@ struct EditableTranscriptText: View {
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 3.5)
                         }
-                        .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 3))
+                        .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 2.5))
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .help("Save correction (Return)")
                     }

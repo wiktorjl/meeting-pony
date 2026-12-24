@@ -11,6 +11,7 @@ struct LiveMeetingQAView: View {
     let isLive: Bool
     let unavailableReason: String?
     var onToast: (String, String) -> Void
+    var statusBanner: AnyView? = nil
 
     @State private var questionDraft = ""
     @State private var lastSubmittedQuestion = ""
@@ -29,25 +30,25 @@ struct LiveMeetingQAView: View {
     private var quickPrompts: [(title: String, question: String)] {
         if isLive {
             return [
-                ("Catch me up", "Catch me up on what has been discussed so far, especially the last few minutes."),
-                ("Action items", "What action items, owners, or deadlines have come up so far?"),
-                ("Decisions", "What decisions have been made so far?"),
-                ("Open questions", "What open questions or unresolved points have come up so far?")
+                ("CATCH UP", "Catch me up on what has been discussed so far, especially the last few minutes."),
+                ("ACTIONS", "What action items, owners, or deadlines have come up so far?"),
+                ("DECISIONS", "What decisions have been made so far?"),
+                ("QUESTIONS", "What open questions or unresolved points have come up so far?")
             ]
         } else {
             return [
-                ("Decisions", "What were the key decisions made in this meeting?"),
-                ("Action items", "List every action item, who owns it, and any deadline mentioned."),
-                ("Open questions", "What questions or issues were left unresolved?"),
-                ("Top takeaways", "What are the top 3 takeaways from this meeting?")
+                ("DECISIONS", "What were the key decisions made in this meeting?"),
+                ("ACTION ITEMS", "List every action item, who owns it, and any deadline mentioned."),
+                ("OPEN QUESTIONS", "What questions or issues were left unresolved?"),
+                ("TOP TAKEAWAYS", "What are the top 3 takeaways from this meeting?")
             ]
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Compact Quick-Prompts Strip + Clear History
-            HStack(spacing: 6) {
+            // Aligned 34px Quick-Prompts Sub-Bar + Clear History
+            DeckSubBar(height: AppTheme.subBarHeight, horizontalPadding: 14) {
                 if hasTranscriptContent {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
@@ -56,19 +57,22 @@ struct LiveMeetingQAView: View {
                                     submit(prompt.question)
                                 } label: {
                                     Text(prompt.title)
-                                        .font(.system(size: 11, weight: .medium))
+                                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                                        .tracking(0.5)
                                         .foregroundStyle(AppTheme.ink)
-                                        .padding(.horizontal, 9)
-                                        .frame(height: 25)
+                                        .padding(.horizontal, 8)
+                                        .frame(height: 22)
                                 }
-                                .buttonStyle(HardwareKeyButtonStyle())
+                                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                                 .disabled(!canAsk)
                             }
                         }
                     }
                 } else {
+                    HardwareLED(color: isLive ? AppTheme.ledMint : AppTheme.inkTertiary, isOn: isLive, size: 5)
                     Text(isLive ? "ASK LIVE CALL" : "ASK TRANSCRIPT")
-                        .font(AppTheme.monoLabel(9.5, weight: .bold))
+                        .font(AppTheme.monoLabel(9, weight: .bold))
+                        .tracking(0.8)
                         .foregroundStyle(AppTheme.inkTertiary)
                 }
 
@@ -80,22 +84,20 @@ struct LiveMeetingQAView: View {
                     } label: {
                         Text("CLEAR")
                             .font(AppTheme.monoLabel(8.5, weight: .bold))
+                            .tracking(0.5)
                             .foregroundStyle(AppTheme.inkSecondary)
                             .padding(.horizontal, 8)
-                            .frame(height: 24)
+                            .frame(height: 22)
                     }
-                    .buttonStyle(HardwareKeyButtonStyle())
+                    .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                     .help("Clear Q&A history")
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(Color(hex: "#1A1D24"))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(AppTheme.hairline).frame(height: 1)
-            }
 
             // Scrollable Q&A Stream
+            if let statusBanner {
+                statusBanner
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -141,11 +143,17 @@ struct LiveMeetingQAView: View {
 
             if unavailableReason == nil {
                 composerBar
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(Color(hex: "#1A1D24"))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                        LinearGradient(
+                            colors: [AppTheme.subBarTop, AppTheme.subBarBottom],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
                     .overlay(alignment: .top) {
-                        Rectangle().fill(AppTheme.hairline).frame(height: 1)
+                        Rectangle().fill(AppTheme.seam).frame(height: 1)
                     }
             }
         }
@@ -156,27 +164,23 @@ struct LiveMeetingQAView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        VStack(spacing: 6) {
-            Text(hasTranscriptContent ? (isLive ? "ASK ABOUT THE LIVE CALL" : "ASK ANYTHING ABOUT THIS CALL") : "WAITING FOR SPEECH")
-                .font(AppTheme.monoLabel(9.5, weight: .bold))
-                .tracking(0.8)
-                .foregroundStyle(AppTheme.ink)
-            Text(hasTranscriptContent
-                 ? "Use a quick prompt above or type a question below. Answers run privately on-device."
-                 : "Questions become available after the first finalized sentence.")
-                .font(.callout)
-                .foregroundStyle(AppTheme.inkSecondary)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 32)
-        .padding(.horizontal, 16)
-        .recessedWell(cornerRadius: 5)
+        HardwareEmptyWell(
+            title: hasTranscriptContent ? (isLive ? "ASK ABOUT THE LIVE CALL" : "ASK ANYTHING ABOUT THIS CALL") : "WAITING FOR SPEECH",
+            message: hasTranscriptContent
+                ? "Use a quick prompt above or type a question below. Answers run privately on-device."
+                : "Questions become available after the first finalized sentence.",
+            ledColor: hasTranscriptContent ? AppTheme.signalOrange : AppTheme.inkTertiary,
+            ledOn: hasTranscriptContent
+        )
     }
 
     private func qaEntryCard(_ entry: MeetingQAEntry) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 8) {
+                Text(">")
+                    .font(AppTheme.monoLabel(11, weight: .bold))
+                    .foregroundStyle(AppTheme.signalOrange)
+                    .padding(.top, 1)
                 Text(entry.question)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(AppTheme.ink)
@@ -184,17 +188,12 @@ struct LiveMeetingQAView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if let timeLabel = entry.formattedTranscriptTime {
-                    Text("@\(timeLabel)")
-                        .font(AppTheme.monoLabel(8.5, weight: .bold))
-                        .foregroundStyle(AppTheme.signalOrange)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(AppTheme.selectedTint, in: RoundedRectangle(cornerRadius: 3))
+                    WinampTelemetryBadge(text: "@\(timeLabel)", tint: AppTheme.signalOrange)
                 }
             }
-            .padding(.bottom, 6)
+            .padding(.bottom, 7)
             .overlay(alignment: .bottom) {
-                Rectangle().fill(AppTheme.hairlineSoft).frame(height: 1)
+                EtchedSeam(axis: .horizontal)
             }
 
             if let edit = meeting.editedAt, edit > entry.askedAt {
@@ -261,12 +260,21 @@ struct LiveMeetingQAView: View {
                     .font(AppTheme.monoLabel(9, weight: .bold))
                     .foregroundStyle(AppTheme.signalOrange)
                 Spacer()
-                Button("Cancel") { controller.cancelQuestion() }.controlSize(.small)
+                Button {
+                    controller.cancelQuestion()
+                } label: {
+                    Text("CANCEL")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                }
+                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
             }
         }
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .recessedWell(cornerRadius: 5, accentBorder: AppTheme.signalOrange.opacity(0.5))
+        .recessedWell(cornerRadius: 3.5, accentBorder: AppTheme.signalOrange.opacity(0.5))
     }
 
     private func errorCard(_ message: String) -> some View {
@@ -286,30 +294,36 @@ struct LiveMeetingQAView: View {
                 .foregroundStyle(AppTheme.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if !lastSubmittedQuestion.isEmpty {
                     Button {
                         submit(lastSubmittedQuestion)
                     } label: {
                         Text("RETRY")
-                            .font(AppTheme.monoLabel(9, weight: .bold))
+                            .font(AppTheme.monoLabel(8.5, weight: .bold))
                             .foregroundStyle(AppTheme.ink)
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .frame(height: 22)
                     }
-                    .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
+                    .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
                     .disabled(!canAsk)
                 }
-                Button("Dismiss") { qaJob.dismissError() }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.inkSecondary)
+                Button {
+                    qaJob.dismissError()
+                } label: {
+                    Text("DISMISS")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                }
+                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppTheme.ledAmber.opacity(0.11), in: RoundedRectangle(cornerRadius: 5))
-        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(AppTheme.ledAmber.opacity(0.38), lineWidth: 1))
+        .background(AppTheme.ledAmber.opacity(0.11), in: RoundedRectangle(cornerRadius: 3.5))
+        .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(AppTheme.ledAmber.opacity(0.38), lineWidth: 1))
     }
 
     nonisolated static func isAbstention(_ entry: MeetingQAEntry) -> Bool {
@@ -360,20 +374,26 @@ struct LiveMeetingQAView: View {
         let sendDisabled = trimmed.isEmpty || !canAsk
 
         return HStack(spacing: 7) {
-            TextField(
-                isLive ? "Ask live call…" : "Ask a question about this call…",
-                text: $questionDraft,
-                axis: .vertical
-            )
-            .textFieldStyle(.plain)
-            .font(.system(size: 12.5))
-            .foregroundStyle(AppTheme.ink)
-            .lineLimit(1...4)
-            .disabled(!canAsk)
-            .onSubmit { submit(questionDraft) }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .recessedWell(cornerRadius: 4.5)
+            HStack(spacing: 6) {
+                Text(">")
+                    .font(AppTheme.monoLabel(11, weight: .bold))
+                    .foregroundStyle(AppTheme.signalOrange)
+
+                TextField(
+                    isLive ? "Ask live call…" : "Ask a question about this call…",
+                    text: $questionDraft,
+                    axis: .vertical
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .foregroundStyle(AppTheme.ink)
+                .lineLimit(1...4)
+                .disabled(!canAsk)
+                .onSubmit { submit(questionDraft) }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
+            .recessedWell(cornerRadius: 3)
 
             Button {
                 submit(questionDraft)
@@ -381,7 +401,7 @@ struct LiveMeetingQAView: View {
                 Image(systemName: isAskingHere ? "ellipsis" : "return")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 30, height: 28)
             }
             .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
             .disabled(sendDisabled)
@@ -427,17 +447,15 @@ struct MarkdownText: View {
             ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
                 lineView(line, isFirst: idx == 0)
                 if let links = references[idx] {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 66))], alignment: .leading, spacing: 4) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 72))], alignment: .leading, spacing: 5) {
                         ForEach(Array(links.enumerated()), id: \.offset) { _, link in
-                            Button { onJump(link.segmentID) } label: {
-                                Label(link.time, systemImage: "waveform")
-                                    .font(AppTheme.monoLabel(10, weight: .medium))
-                                    .foregroundStyle(AppTheme.ledBlue)
+                            TranscriptJumpChip(time: link.time) {
+                                onJump(link.segmentID)
                             }
-                            .buttonStyle(.plain)
                             .help("Jump to the supporting sentence")
                         }
                     }
+                    .padding(.leading, 11)
                 }
             }
         }
