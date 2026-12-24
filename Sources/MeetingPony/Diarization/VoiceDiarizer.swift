@@ -151,6 +151,13 @@ final class VoiceDiarizer: @unchecked Sendable {
         return stream?.coveredSeconds ?? .infinity
     }
 
+    /// Flushes buffered audio through the streaming speaker-activity model on pause so tail words
+    /// receive speaker predictions without advancing the shared recording timeline.
+    func flushForPause() {
+        lock.lock(); let stream = activity; lock.unlock()
+        stream?.flushForPause()
+    }
+
     /// Flushes buffered audio through the streaming model (call once capture has stopped).
     func finishInput() {
         lock.lock(); let stream = activity; lock.unlock()

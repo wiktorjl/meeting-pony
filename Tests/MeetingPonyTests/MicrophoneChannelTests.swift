@@ -188,7 +188,7 @@ struct MicrophoneChannelTests {
         #expect(turns.contains { $0.source == .remoteCall && $0.text.contains("Friday") })
     }
 
-    /// A capture that stops delivering says so in the banner, and the banner goes when audio returns.
+    /// A capture that stops delivering says so in the interruption banner, and the banner goes when audio returns.
     @Test(.enabled(if: modelsEnabled))
     func interruptedInputsAreReportedAndCleared() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -200,27 +200,50 @@ struct MicrophoneChannelTests {
         let micEvent = try #require(mic.onEvent)
         let callEvent = try #require(call.onEvent)
 
+        // Order 1: mic drops + call drops -> mic recovers -> call warning stays visible -> call recovers -> cleared.
         micEvent(.interrupted)
-        try await waitUntil { controller.errorBanner?.contains("microphone stopped") == true }
+        try await waitUntil { controller.interruptionBanner?.contains("microphone stopped") == true }
+        #expect(controller.errorBanner == nil)
         callEvent(.interrupted)
-        try await waitUntil { controller.errorBanner?.contains("System audio stopped") == true }
+        try await waitUntil {
+            controller.interruptionBanner?.contains("System audio and your microphone stopped") == true
+        }
         // The microphone recovering doesn't hide the call's problem.
         micEvent(.resumed)
-        try await Task.sleep(for: .milliseconds(200))
-        #expect(controller.errorBanner?.contains("System audio stopped") == true)
+        try await waitUntil { controller.interruptionBanner?.contains("System audio stopped") == true }
         callEvent(.resumed)
-        try await waitUntil { controller.errorBanner == nil }
+        try await waitUntil { controller.interruptionBanner == nil }
+
+        // Order 2: mic drops + call drops -> call recovers -> mic warning STILL stays visible -> mic recovers -> cleared.
+        micEvent(.interrupted)
+        try await waitUntil { controller.interruptionBanner?.contains("microphone stopped") == true }
+        callEvent(.interrupted)
+        try await waitUntil {
+            controller.interruptionBanner?.contains("System audio and your microphone stopped") == true
+        }
+        callEvent(.resumed)
+        try await waitUntil { controller.interruptionBanner?.contains("microphone stopped") == true }
+        micEvent(.resumed)
+        try await waitUntil { controller.interruptionBanner == nil }
 
         // Events from an input that has been closed are ignored.
         controller.pauseRecording()
         callEvent(.interrupted)
         try await Task.sleep(for: .milliseconds(200))
-        #expect(controller.errorBanner == nil)
+        #expect(controller.interruptionBanner == nil)
         controller.resumeRecording()
+        try await waitUntil { controller.phase.isRecording }
         callEvent(.interrupted) // Late notice from the input closed by Pause.
         try await Task.sleep(for: .milliseconds(100))
-        #expect(controller.phase.isRecording && controller.errorBanner == nil)
+        #expect(controller.phase.isRecording && controller.interruptionBanner == nil)
+
+        // Stopping during an active interruption clears the interruption banner immediately.
+        let resumedMicEvent = try #require(mic.onEvent)
+        resumedMicEvent(.interrupted)
+        try await waitUntil { controller.interruptionBanner?.contains("microphone stopped") == true }
         controller.stopRecording()
+        #expect(controller.interruptionBanner == nil)
         try await waitUntil { controller.phase == .idle }
+        #expect(controller.interruptionBanner == nil)
     }
 }

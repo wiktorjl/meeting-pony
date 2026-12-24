@@ -130,7 +130,9 @@ final class HALInputProc {
     /// Frames in this cycle: the shortest of the input buffers.
     static func frameCount(_ buffers: UnsafeMutableAudioBufferListPointer, bytesPerSample: Int) -> Int {
         var frames = Int.max
-        for buffer in buffers where buffer.mData != nil && buffer.mNumberChannels > 0 {
+        for i in 0..<buffers.count {
+            let buffer = buffers[i]
+            guard buffer.mData != nil && buffer.mNumberChannels > 0 else { continue }
             frames = min(frames, Int(buffer.mDataByteSize) / (Int(buffer.mNumberChannels) * bytesPerSample))
         }
         return frames == .max ? 0 : frames
@@ -142,7 +144,8 @@ final class HALInputProc {
                           from offset: Int, count: Int, into output: UnsafeMutablePointer<Float>) {
         output.update(repeating: 0, count: count)
         var channels = 0
-        for buffer in buffers {
+        for b in 0..<buffers.count {
+            let buffer = buffers[b]
             let width = Int(buffer.mNumberChannels)
             guard width > 0, let data = buffer.mData else { continue }
             channels += width
@@ -204,30 +207,86 @@ final class HALInputProc {
     }
 }
 
-/// A Core Audio property listener that removes itself when cancelled or released.
-final class PropertyListener {
+/// A Core Audio property listener that removes itself reliably when cancelled or released.
+///
+/// Uses the C function-pointer API (`AudioObjectAddPropertyListener` / `Remove`) rather than
+/// `AudioObjectAddPropertyListenerBlock`, because Swift closures bridged to Objective-C blocks
+/// can fail pointer-identity matching on removal. A heap-allocated `Box` is retained for the
+/// lifetime of the registration, invalidated before unregistering so no handler runs after
+/// `cancel()`, and released after a short grace window so in-flight HAL callbacks cannot
+/// dereference freed memory.
+final class PropertyListener: @unchecked Sendable {
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private let queue: DispatchQueue
+        private var handler: (() -> Void)?
+
+        init(queue: DispatchQueue, handler: @escaping () -> Void) {
+            self.queue = queue
+            self.handler = handler
+        }
+
+        func invalidate() {
+            lock.withLock { handler = nil }
+        }
+
+        func notify() {
+            let active = lock.withLock { handler != nil }
+            guard active else { return }
+            queue.async { [self] in
+                let fn = lock.withLock { handler }
+                fn?()
+            }
+        }
+    }
+
+    private static let proc: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+        guard let clientData else { return noErr }
+        let box = Unmanaged<Box>.fromOpaque(clientData).takeUnretainedValue()
+        box.notify()
+        return noErr
+    }
+
+    private let lock = NSLock()
     private let object: AudioObjectID
     private var address: AudioObjectPropertyAddress
-    private let queue: DispatchQueue
-    private let block: AudioObjectPropertyListenerBlock
-    private var isListening = false
+    private let box: Box
+    private var context: UnsafeMutableRawPointer?
 
     init?(object: AudioObjectID, selector: AudioObjectPropertySelector,
           scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
           queue: DispatchQueue, handler: @escaping () -> Void) {
         self.object = object
         self.address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
-        self.queue = queue
-        self.block = { _, _ in handler() }
-        guard AudioObjectAddPropertyListenerBlock(object, &address, queue, block) == noErr else { return nil }
-        isListening = true
+        let box = Box(queue: queue, handler: handler)
+        self.box = box
+        let retained = Unmanaged.passRetained(box).toOpaque()
+        guard AudioObjectAddPropertyListener(object, &address, Self.proc, retained) == noErr else {
+            Unmanaged<Box>.fromOpaque(retained).release()
+            return nil
+        }
+        self.context = retained
     }
 
     deinit { cancel() }
 
     func cancel() {
-        guard isListening else { return }
-        isListening = false
-        AudioObjectRemovePropertyListenerBlock(object, &address, queue, block)
+        let removed: UnsafeMutableRawPointer? = lock.withLock {
+            guard let existing = context else { return nil }
+            context = nil
+            return existing
+        }
+        guard let removed else { return }
+        box.invalidate()
+        var addr = address
+        _ = AudioObjectRemovePropertyListener(object, &addr, Self.proc, removed)
+        // Release the unmanaged reference after a short grace period so any HAL notification
+        // already in flight on Core Audio's internal queue cannot use-after-free.
+        let addressValue = UInt(bitPattern: removed)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+            if let ptr = UnsafeMutableRawPointer(bitPattern: addressValue) {
+                Unmanaged<Box>.fromOpaque(ptr).release()
+            }
+        }
     }
 }

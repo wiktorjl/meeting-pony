@@ -244,9 +244,11 @@ struct HardwareLED: View {
     var size: CGFloat = 5.5
     var pulsing: Bool = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        if pulsing && isOn {
-            TimelineView(.animation(minimumInterval: 1.0 / 12.0)) { context in
+        if pulsing && isOn && !reduceMotion {
+            TimelineView(.periodic(from: .now, by: 1.0 / 1.8)) { context in
                 let phase = Int(context.date.timeIntervalSinceReferenceDate * 1.8) % 2
                 ledDot(lit: phase == 0)
                     .transaction { $0.animation = nil }
@@ -282,6 +284,7 @@ struct HardwareKeyButtonStyle: ButtonStyle {
     var variant: Variant = .standard
     var cornerRadius: CGFloat = 4
     @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
@@ -311,7 +314,7 @@ struct HardwareKeyButtonStyle: ButtonStyle {
             )
             .offset(y: pressed ? 0.5 : 0)
             .onHover { isHovered = $0 }
-            .animation(.easeOut(duration: 0.08), value: isHovered)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: isHovered)
     }
 
     private func fillGradient(pressed: Bool) -> LinearGradient {
@@ -373,14 +376,19 @@ struct HardwareRockerSwitch<Value: Hashable>: View {
 
     @Binding var selection: Value
     let options: [Option]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options) { option in
                 let active = selection == option.value
                 Button {
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    if reduceMotion {
                         selection = option.value
+                    } else {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            selection = option.value
+                        }
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -434,51 +442,147 @@ struct LiveSpectrumBars: View {
     var maxHeight: CGFloat = 18
     var barWidth: CGFloat = 2.8
     var spacing: CGFloat = 2
+    var showInputSplit: Bool = false
 
-    var body: some View {
-        let levels = sampledLevels
-        HStack(alignment: .bottom, spacing: spacing) {
-            ForEach(0..<levels.count, id: \.self) { index in
-                let level = isActive ? levels[index] : 0.08
-                let height = max(2.5, CGFloat(level) * maxHeight)
-                RoundedRectangle(cornerRadius: 0.75)
-                    .fill(barColor(level: level, isActive: isActive))
-                    .frame(width: barWidth, height: height)
-            }
-        }
-        .frame(
-            width: CGFloat(max(1, barCount)) * barWidth + CGFloat(max(0, barCount - 1)) * spacing,
-            height: maxHeight,
-            alignment: .bottom
-        )
-        .animation(.easeOut(duration: 0.07), value: levels)
-        .accessibilityHidden(true)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Maps a normalized 0...1 perceptual level (-58...-8 dBFS) directly to bar height fraction,
+    /// avoiding any double-boost curve while preserving a 0.10 idle floor and 1.0 ceiling.
+    static func scaledLevel(for peak: Float) -> CGFloat {
+        guard peak.isFinite else { return 0.10 }
+        return max(0.10, min(1.0, CGFloat(peak)))
     }
 
-    private func barColor(level: Float, isActive: Bool) -> Color {
+    /// Calibrated color zones for -58...-8 dBFS normalized levels:
+    /// quiet (<0.55) -> mint, normal speech (0.55..<0.85) -> amber, loud peaks (>=0.85) -> orange.
+    static func barColor(for level: CGFloat, isActive: Bool) -> Color {
         guard isActive else { return Color(hex: "#272C36") }
-        if level >= 0.82 { return AppTheme.signalOrange }
-        if level >= 0.58 { return AppTheme.ledAmber }
+        if level >= 0.85 { return AppTheme.signalOrange }
+        if level >= 0.55 { return AppTheme.ledAmber }
         return AppTheme.ledMint
     }
 
-    private var sampledLevels: [Float] {
-        let wave = meters.waveform
-        guard !wave.isEmpty, barCount > 0 else {
-            return Array(repeating: 0.12, count: max(1, barCount))
+    var body: some View {
+        if showInputSplit {
+            let splitCount = max(2, barCount / 2)
+            let remoteLevels = sampledLevels(from: meters.remoteWaveform, count: splitCount)
+            let micLevels = sampledLevels(from: meters.micWaveform, count: splitCount)
+            let micSilent = isActive && meters.isMicrophoneSilent
+
+            HStack(alignment: .bottom, spacing: 4) {
+                barCluster(levels: remoteLevels, isActive: isActive)
+                Rectangle()
+                    .fill(micSilent ? AppTheme.ledAmber.opacity(0.7) : AppTheme.oledBorderLight.opacity(0.45))
+                    .frame(width: 1, height: maxHeight * 0.72)
+                barCluster(levels: micLevels, isActive: isActive, mutedTint: micSilent)
+            }
+            .frame(height: maxHeight, alignment: .bottom)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: remoteLevels)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: micLevels)
+            .accessibilityHidden(true)
+        } else {
+            let levels = sampledLevels(from: meters.waveform, count: barCount)
+            barCluster(levels: levels, isActive: isActive)
+                .frame(
+                    width: CGFloat(max(1, barCount)) * barWidth + CGFloat(max(0, barCount - 1)) * spacing,
+                    height: maxHeight,
+                    alignment: .bottom
+                )
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: levels)
+                .accessibilityHidden(true)
         }
-        let tail = Array(wave.suffix(barCount * 2))
-        var result: [Float] = []
-        result.reserveCapacity(barCount)
-        for i in 0..<barCount {
-            let start = (i * tail.count) / barCount
-            let end = max(start + 1, ((i + 1) * tail.count) / barCount)
+    }
+
+    private func barCluster(levels: [CGFloat], isActive: Bool, mutedTint: Bool = false) -> some View {
+        HStack(alignment: .bottom, spacing: spacing) {
+            ForEach(0..<levels.count, id: \.self) { index in
+                let level: CGFloat = isActive ? levels[index] : 0.08
+                let height = max(2.5, level * maxHeight)
+                let fillColor: Color = mutedTint
+                    ? AppTheme.ledAmber.opacity(0.45)
+                    : Self.barColor(for: level, isActive: isActive)
+                RoundedRectangle(cornerRadius: 0.75)
+                    .fill(fillColor)
+                    .frame(width: barWidth, height: height)
+            }
+        }
+    }
+
+    private func sampledLevels(from wave: [Float], count: Int) -> [CGFloat] {
+        let safeCount = max(1, count)
+        guard !wave.isEmpty else {
+            return Array(repeating: 0.10, count: safeCount)
+        }
+        let tail = Array(wave.suffix(safeCount * 2))
+        var result: [CGFloat] = []
+        result.reserveCapacity(safeCount)
+        for i in 0..<safeCount {
+            let start = (i * tail.count) / safeCount
+            let end = max(start + 1, ((i + 1) * tail.count) / safeCount)
             let slice = tail[start..<min(end, tail.count)]
-            let peak = slice.max() ?? 0.06
-            let boosted = min(1.0, max(0.10, pow(peak, 0.68) * 1.42))
-            result.append(boosted)
+            let peak = slice.max() ?? 0
+            result.append(Self.scaledLevel(for: peak))
         }
         return result
+    }
+}
+
+/// Compact dual-input CALL / MIC level strip so users in System + Mic mode can inspect both
+/// inputs independently and spot a muted or silent microphone immediately.
+struct DualInputMeterStrip: View {
+    @ObservedObject var meters: LiveMeters
+    let isActive: Bool
+    var compact: Bool = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let remoteScaled = isActive ? LiveSpectrumBars.scaledLevel(for: meters.remoteLevel) : 0
+        let micScaled = isActive ? LiveSpectrumBars.scaledLevel(for: meters.micLevel) : 0
+        let micSilent = isActive && meters.isMicrophoneSilent
+
+        Group {
+            if compact {
+                VStack(alignment: .leading, spacing: 2.5) {
+                    meterRow(label: "CALL", level: remoteScaled, active: isActive, warning: false)
+                    meterRow(label: "MIC", level: micScaled, active: isActive, warning: micSilent)
+                }
+                .frame(width: 74)
+            } else {
+                HStack(spacing: 8) {
+                    meterRow(label: "CALL", level: remoteScaled, active: isActive, warning: false)
+                    meterRow(label: micSilent ? "MIC · SILENT" : "MIC", level: micScaled, active: isActive, warning: micSilent)
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: remoteScaled)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: micScaled)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(micSilent ? "Call and microphone meters, microphone silent" : "Call and microphone audio meters")
+    }
+
+    private func meterRow(label: String, level: CGFloat, active: Bool, warning: Bool) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(AppTheme.monoLabel(compact ? 7 : 7.5, weight: .bold))
+                .foregroundStyle(warning ? AppTheme.ledAmber : AppTheme.oledDim)
+                .lineLimit(1)
+                .fixedSize()
+
+            GeometryReader { geo in
+                let fillWidth = active ? max(2, geo.size.width * level) : 0
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(Color(hex: "#1E2129"))
+                    if fillWidth > 0 {
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(warning ? AppTheme.ledAmber.opacity(0.6) : LiveSpectrumBars.barColor(for: level, isActive: active))
+                            .frame(width: fillWidth)
+                    }
+                }
+            }
+            .frame(height: compact ? 3 : 3.5)
+        }
     }
 }
 
@@ -506,10 +610,11 @@ struct LiveWaveformBars: View {
 /// Playful 1-bit pixel Pony glyph for the OLED idle screen.
 struct VectorPonyMascot: View {
     let isTrotting: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if isTrotting {
-            TimelineView(.animation(minimumInterval: 0.24)) { context in
+        if isTrotting && !reduceMotion {
+            TimelineView(.periodic(from: .now, by: 0.24)) { context in
                 let step = Int(context.date.timeIntervalSinceReferenceDate / 0.24) % 2
                 ponyDrawing(step: step)
                     .transaction { $0.animation = nil }
@@ -717,7 +822,7 @@ struct DeckWindowAccessor: NSViewRepresentable {
                 newOrigin.y = max(visible.minY + 8, min(newOrigin.y, visible.maxY - targetSize.height - 8))
             }
             let newFrame = NSRect(origin: newOrigin, size: targetSize)
-            window.setFrame(newFrame, display: true, animate: true)
+            window.setFrame(newFrame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         }
 
         private func applyConstraints(window: NSWindow, isCompact: Bool) {

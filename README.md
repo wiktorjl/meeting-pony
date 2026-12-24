@@ -2,7 +2,7 @@
 
 # Meeting Pony
 
-Meeting Pony is a native app for Apple Silicon Macs running macOS 26 or later. Record system audio, your microphone, or both. Follow a speaker-labeled transcript as it comes in, open the automatically updating **Summary**, or use **Ask** to find decisions and action items with links to the original sentences. Transcription, speaker recognition and summaries run on your Mac.
+Meeting Pony is a native app for Apple Silicon Macs running macOS 26 or later. Record system audio, your microphone, or both. Follow a speaker-labeled transcript as it comes in, open the automatically updating **Summary**, or use **Ask** to find decisions and action items with links to the original sentences. Transcription, speaker recognition and summaries run on your Mac. Meeting Pony stores transcripts locally and does not save audio recordings.
 
 ![Meeting Pony’s full workspace with a speaker-labeled transcript, audio source selector and dated transcript sections](assets/screenshot-workspace.png)
 

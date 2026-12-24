@@ -2,14 +2,9 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
-protocol MicrophoneCapturing: AnyObject {
+protocol MicrophoneCapturing: AudioInputCapturing {
     /// Asks for microphone access if it hasn't been decided yet.
     func requestPermission() async -> Bool
-    /// Starts capturing the microphone. Audio and events arrive on a background queue.
-    func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
-               onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws
-    /// Stops capturing. Audio already captured is delivered before this returns.
-    func stop()
 }
 
 enum MicrophoneCaptureError: LocalizedError {
@@ -35,6 +30,10 @@ enum MicrophoneCaptureError: LocalizedError {
 /// capture moves to it; when the device's format changes, it restarts on the same device. The gap
 /// becomes silence, so the microphone's timeline stays aligned with the call's.
 final class MicrophoneCapture: MicrophoneCapturing, @unchecked Sendable {
+    /// Progressive backoff delays (seconds) between stall-triggered recovery attempts, so slow-starting
+    /// devices (e.g. Bluetooth HFP headsets) are not torn down every 2–3 seconds while coming up.
+    static let recoveryBackoffDelays: [TimeInterval] = [5, 10, 20]
+
     private let ring = CaptureRing()
     private let drain: CaptureDrain
     /// Setup, teardown, device changes and recovery all happen here, one at a time.
@@ -42,13 +41,16 @@ final class MicrophoneCapture: MicrophoneCapturing, @unchecked Sendable {
 
     // Confined to `control`:
     private var isActive = false
+    private var isStalled = false
     private var input: HALInputProc?
     private var session = 0
     private var onEvent: (@Sendable (CaptureEvent) -> Void)?
     private var defaultInputListener: PropertyListener?
     private var deviceListeners: [PropertyListener] = []
     private var pendingReattach: DispatchWorkItem?
-    private var recovery: DispatchSourceTimer?
+    private var pendingReattachDeadline: TimeInterval?
+    private var recoveryWork: DispatchWorkItem?
+    private var recoveryAttempt = 0
 
     init() {
         drain = CaptureDrain(ring: ring, label: "com.meetingpony.mic.drain")
@@ -70,47 +72,89 @@ final class MicrophoneCapture: MicrophoneCapturing, @unchecked Sendable {
     func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
                onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
         stop()
-        drain.start(onAudio: onAudio, onStall: { [weak self] stalled in self?.stallChanged(stalled) })
+        // Start drain with stall timer disarmed so slow AudioDeviceStart does not trigger a false stall.
+        drain.start(onAudio: onAudio, onStall: { [weak self] stalled in self?.stallChanged(stalled) }, armStallTimer: false)
         do {
             try control.sync {
-                isActive = true
-                self.onEvent = onEvent
-                guard let device = AudioDevices.defaultInput() else { throw MicrophoneCaptureError.noInputDevice }
-                try attach(device)
-                // Coalesce the bursts of changes while a Bluetooth headset connects.
-                defaultInputListener = PropertyListener(object: AudioDevices.system, selector: kAudioHardwarePropertyDefaultInputDevice,
-                                                        queue: control) { [weak self] in self?.scheduleReattach(after: 0.5) }
+                try startOnControlQueue(onEvent: onEvent)
             }
+            drain.armStallTimer()
         } catch {
             stop()
             throw error
         }
     }
 
+    func startAsync(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+                    onEvent: @escaping @Sendable (CaptureEvent) -> Void) async throws {
+        await stopAsync()
+        await drain.startAsync(onAudio: onAudio, onStall: { [weak self] stalled in self?.stallChanged(stalled) }, armStallTimer: false)
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                control.async {
+                    do {
+                        try self.startOnControlQueue(onEvent: onEvent)
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            drain.armStallTimer()
+        } catch {
+            await stopAsync()
+            throw error
+        }
+    }
+
     func stop() {
         control.sync {
-            isActive = false
-            pendingReattach?.cancel()
-            pendingReattach = nil
-            recovery?.cancel()
-            recovery = nil
-            defaultInputListener?.cancel()
-            defaultInputListener = nil
-            detach()
-            onEvent = nil
+            stopOnControlQueue()
         }
         drain.stop()
     }
 
+    func stopAsync() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            control.async {
+                self.stopOnControlQueue()
+                continuation.resume()
+            }
+        }
+        await drain.stopAsync()
+    }
+
     // MARK: - Device (control queue)
+
+    private func startOnControlQueue(onEvent: @escaping @Sendable (CaptureEvent) -> Void) throws {
+        isActive = true
+        isStalled = false
+        recoveryAttempt = 0
+        self.onEvent = onEvent
+        // Register default-input listener BEFORE opening the device so changes during startup aren't missed.
+        defaultInputListener = PropertyListener(object: AudioDevices.system, selector: kAudioHardwarePropertyDefaultInputDevice,
+                                                queue: control) { [weak self] in self?.scheduleReattach(after: 0.5) }
+        guard let device = AudioDevices.defaultInput() else { throw MicrophoneCaptureError.noInputDevice }
+        try attach(device)
+    }
+
+    private func stopOnControlQueue() {
+        isActive = false
+        isStalled = false
+        pendingReattach?.cancel()
+        pendingReattach = nil
+        pendingReattachDeadline = nil
+        cancelRecovery()
+        defaultInputListener?.cancel()
+        defaultInputListener = nil
+        detach()
+        onEvent = nil
+    }
 
     private func attach(_ device: AudioObjectID) throws {
         detach()
         guard let format = InputFormat.of(device: device) else { throw MicrophoneCaptureError.noInputDevice }
-        session += 1
-        let proc = try HALInputProc(device: device, format: format, ring: ring, session: session)
-        try proc.start()
-        input = proc
+        // Register device listeners BEFORE AudioDeviceStart so format/death changes during startup aren't missed.
         // Until the new format is read, the running IOProc labels audio with the old rate, so
         // reattach quickly after a format change. A disappearing device gets a moment to settle.
         let formatChanged: () -> Void = { [weak self] in self?.scheduleReattach(after: 0.05) }
@@ -121,6 +165,22 @@ final class MicrophoneCapture: MicrophoneCapturing, @unchecked Sendable {
             PropertyListener(object: device, selector: kAudioDevicePropertyStreamConfiguration,
                              scope: kAudioObjectPropertyScopeInput, queue: control, handler: formatChanged),
         ].compactMap { $0 }
+
+        session += 1
+        do {
+            let proc = try HALInputProc(device: device, format: format, ring: ring, session: session)
+            try proc.start()
+            input = proc
+        } catch {
+            detach()
+            throw error
+        }
+
+        // Re-verify device liveness, format, and system default after AudioDeviceStart returns
+        // in case any of them changed while the device was starting up.
+        if !AudioDevices.isAlive(device) || InputFormat.of(device: device) != format || AudioDevices.defaultInput() != device {
+            scheduleReattach(after: 0.05)
+        }
     }
 
     private func detach() {
@@ -132,9 +192,16 @@ final class MicrophoneCapture: MicrophoneCapturing, @unchecked Sendable {
 
     private func scheduleReattach(after delay: TimeInterval) {
         guard isActive else { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + delay
+        // Never let a slower coalesce (e.g. 500 ms default-input change) push back an already-scheduled
+        // urgent reattach (e.g. 50 ms format change).
+        if pendingReattach != nil, let existingDeadline = pendingReattachDeadline, existingDeadline <= deadline {
+            return
+        }
         pendingReattach?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.reattach(force: false) }
         pendingReattach = work
+        pendingReattachDeadline = deadline
         control.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
@@ -142,7 +209,13 @@ final class MicrophoneCapture: MicrophoneCapturing, @unchecked Sendable {
     /// device if its format changed (or `force`, when audio stopped arriving).
     private func reattach(force: Bool) {
         guard isActive else { return }
+        pendingReattach?.cancel()
         pendingReattach = nil
+        pendingReattachDeadline = nil
+        if !force {
+            // Immediate reconfiguration from a property listener gets a fresh backoff window.
+            cancelRecovery()
+        }
         let previous = input?.device
         guard let device = AudioDevices.defaultInput() else {
             // Nothing to capture. The default-input listener brings the microphone back.
@@ -152,6 +225,8 @@ final class MicrophoneCapture: MicrophoneCapturing, @unchecked Sendable {
         if !force, device == previous, let input, AudioDevices.isAlive(device), InputFormat.of(device: device) == input.format {
             return
         }
+        drain.disarmStallTimer()
+        defer { drain.armStallTimer() }
         do {
             try attach(device)
             if device != previous { onEvent?(.switchedDevice(AudioDevices.name(of: device))) }
@@ -165,18 +240,35 @@ final class MicrophoneCapture: MicrophoneCapturing, @unchecked Sendable {
     private func stallChanged(_ stalled: Bool) {
         control.async { [weak self] in
             guard let self, self.isActive else { return }
+            self.isStalled = stalled
             self.onEvent?(stalled ? .interrupted : .resumed)
             if stalled {
-                guard self.recovery == nil else { return }
-                let timer = DispatchSource.makeTimerSource(queue: self.control)
-                timer.schedule(deadline: .now(), repeating: 3)
-                timer.setEventHandler { [weak self] in self?.reattach(force: true) }
-                timer.resume()
-                self.recovery = timer
+                self.scheduleRecovery()
             } else {
-                self.recovery?.cancel()
-                self.recovery = nil
+                self.cancelRecovery()
             }
         }
+    }
+
+    private func scheduleRecovery() {
+        guard isActive, isStalled, recoveryWork == nil else { return }
+        let delay = Self.recoveryBackoffDelays[min(recoveryAttempt, Self.recoveryBackoffDelays.count - 1)]
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isActive, self.isStalled else { return }
+            self.recoveryWork = nil
+            self.recoveryAttempt += 1
+            self.reattach(force: true)
+            if self.isActive && self.isStalled {
+                self.scheduleRecovery()
+            }
+        }
+        recoveryWork = work
+        control.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelRecovery() {
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        recoveryAttempt = 0
     }
 }

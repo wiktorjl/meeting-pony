@@ -19,11 +19,17 @@ struct LiveSummaryView: View {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     if let summary = meeting.topicSummary, !summary.topics.isEmpty {
                         overview(summary)
+                        if meeting.untranslatedNonEnglishSegmentCount > 0 {
+                            untranslatedNotice(count: meeting.untranslatedNonEnglishSegmentCount)
+                        }
                         heading("Main topics and key points")
                         ForEach(Array(summary.topics.enumerated()), id: \.element.id) { index, topic in
                             topicSection(topic, number: index + 1, sources: sources)
                         }
                     } else {
+                        if meeting.untranslatedNonEnglishSegmentCount > 0 {
+                            untranslatedNotice(count: meeting.untranslatedNonEnglishSegmentCount)
+                        }
                         emptyState
                     }
                     if !pending.isEmpty { reviewQueue(pending) }
@@ -64,6 +70,9 @@ struct LiveSummaryView: View {
             Text(status)
                 .font(AppTheme.monoLabel(9.5, weight: .bold))
                 .foregroundStyle(AppTheme.inkSecondary)
+            if let summary = meeting.topicSummary, !summary.topics.isEmpty, let summarySource = summary.source {
+                sourceBadge(summarySource)
+            }
             if let source {
                 Button { onJump(source.id) } label: {
                     Text("THROUGH \(source.formattedEndTime)")
@@ -94,6 +103,53 @@ struct LiveSummaryView: View {
         .frame(height: 39)
         .background(Color(hex: "#1A1D24"))
         .overlay(alignment: .bottom) { Rectangle().fill(AppTheme.hairline).frame(height: 1) }
+    }
+
+    @ViewBuilder
+    private func sourceBadge(_ source: RecordingSummary.Source) -> some View {
+        switch source {
+        case .appleIntelligence:
+            HStack(spacing: 4) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 8.5, weight: .bold))
+                Text("APPLE INTELLIGENCE")
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+            }
+            .foregroundStyle(AppTheme.ledViolet)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(AppTheme.ledViolet.opacity(0.14), in: RoundedRectangle(cornerRadius: 3))
+            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(AppTheme.ledViolet.opacity(0.35), lineWidth: 1))
+            .help("Organized on-device by Apple Intelligence using confirmed transcript evidence")
+        case .local:
+            Text("LOCAL NOTES")
+                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                .foregroundStyle(AppTheme.inkSecondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(AppTheme.hairline.opacity(0.7), in: RoundedRectangle(cornerRadius: 3))
+                .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(AppTheme.wellBorderLight.opacity(0.45), lineWidth: 1))
+                .help("Built locally from transcript rules without Apple Intelligence")
+        }
+    }
+
+    private func untranslatedNotice(count: Int) -> some View {
+        let langName = meeting.languageIdentifier.map { SupportedSpeechLanguage.shortDisplayName(for: $0) } ?? "non-English"
+        let noun = count == 1 ? "line was" : "lines were"
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "globe")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(AppTheme.ledAmber)
+                .padding(.top, 1)
+            Text("\(count) untranslated \(langName) \(noun) not analyzed by English decision and action-item rules. Translate the transcript to English for full extraction.")
+                .font(.caption)
+                .foregroundStyle(AppTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.ledAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(AppTheme.ledAmber.opacity(0.30), lineWidth: 1))
     }
 
     private func overview(_ summary: RecordingSummary) -> some View {

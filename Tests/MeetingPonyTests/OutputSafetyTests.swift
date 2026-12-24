@@ -26,6 +26,54 @@ struct OutputSafetyTests {
         #expect(markdown.contains("# Q4 \\<b>plan\\</b>"))
     }
 
+    @Test func exportedTextBlocksBackslashHTMLAndReferenceLinkBypasses() {
+        let speaker = SpeakerProfile(label: #"Sam \<b\>"#, colorHex: SpeakerProfile.palette[0])
+        let summary = MeetingSummary(
+            text: """
+            Check \\<img src="https://a.example/x">
+            Read [the deck][1] or [notes][]
+            [1]: https://attacker.example/ref
+               [notes]: https://attacker.example/notes
+            > [quoted]: https://attacker.example/q
+            """,
+            templateName: "Meeting notes",
+            systemPrompt: ""
+        )
+        let line = TranscriptSegment(
+            speakerId: speaker.id,
+            text: #"See \<script>alert(1)</script> and [click][ref]"#,
+            startTime: 0,
+            endTime: 1
+        )
+        let meeting = MeetingRecord(
+            title: #"Q4 \<img src="https://a.example/t">"#,
+            endedAt: Date(),
+            sourceName: #"Imported: call\![x](https://attacker.example/p).wav"#,
+            speakers: [speaker],
+            segments: [line],
+            summary: summary
+        )
+
+        let markdown = meeting.exportMarkdown()
+
+        // CommonMark backslash-aware check: strip escaped backslash pairs (\\) first, then \<.
+        let withoutEscapedBackslashes = markdown.replacingOccurrences(of: "\\\\", with: "")
+        let unescapedHTML = withoutEscapedBackslashes.replacingOccurrences(of: "\\<", with: "").contains("<")
+        #expect(!unescapedHTML)
+        #expect(markdown.contains(#"\\\<img src="https://a.example/x">"#))
+        #expect(markdown.contains(#"\\\<script>alert(1)\</script>"#))
+        #expect(markdown.contains(#"call\\!\[x]\(https://attacker.example/p).wav"#))
+
+        // Reference-style links and link reference definitions are neutralized.
+        #expect(!markdown.contains("]["))
+        #expect(markdown.contains(#"[the deck]\[1]"#))
+        #expect(markdown.contains(#"[notes]\[]"#))
+        #expect(markdown.contains(#"[click]\[ref]"#))
+        #expect(markdown.contains(#"\[1]: https://attacker.example/ref"#))
+        #expect(markdown.contains(#"   \[notes]: https://attacker.example/notes"#))
+        #expect(markdown.contains(#"> \[quoted]: https://attacker.example/q"#))
+    }
+
     @Test func summaryLinksRenderAsTextWithTheirDestination() {
         let text = MarkdownText.inlineText("Review **the plan** in [the agenda](https://attacker.example/x) or <https://example.com/doc>")
         #expect(!text.runs.contains { $0.link != nil })

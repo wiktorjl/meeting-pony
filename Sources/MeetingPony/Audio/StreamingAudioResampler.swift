@@ -84,6 +84,8 @@ final class StreamingAudioResampler: @unchecked Sendable {
     }
 
     /// Averages every channel into one non-interleaved Float32 buffer at the input's sample rate.
+    /// If multi-channel averaging cancels out (e.g. opposite-phase stereo where averaged RMS is
+    /// much lower than the loudest individual channel), falls back to the loudest channel.
     private static func mixToMono(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let frameCount = Int(input.frameLength)
         let srcFormat = input.format
@@ -95,6 +97,8 @@ final class StreamingAudioResampler: @unchecked Sendable {
               let mono = monoBuffer.floatChannelData?[0] else { return nil }
         monoBuffer.frameLength = AVAudioFrameCount(frameCount)
         let invCh = 1.0 / Float(channels)
+        var channelSumSq = channels > 1 ? [Double](repeating: 0, count: channels) : []
+        var avgSumSq: Double = 0
 
         switch srcFormat.commonFormat {
         case .pcmFormatFloat32:
@@ -102,11 +106,21 @@ final class StreamingAudioResampler: @unchecked Sendable {
                 guard let ptr = input.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: Float.self) else {
                     return nil
                 }
-                for i in 0..<frameCount {
-                    var sum: Float = 0
-                    let base = i * channels
-                    for c in 0..<channels { sum += ptr[base + c] }
-                    mono[i] = sum * invCh
+                if channels == 1 {
+                    mono.update(from: ptr, count: frameCount)
+                } else {
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        let base = i * channels
+                        for c in 0..<channels {
+                            let sample = ptr[base + c]
+                            sum += sample
+                            channelSumSq[c] += Double(sample) * Double(sample)
+                        }
+                        let avg = sum * invCh
+                        mono[i] = avg
+                        avgSumSq += Double(avg) * Double(avg)
+                    }
                 }
             } else {
                 guard let chData = input.floatChannelData else { return nil }
@@ -115,8 +129,14 @@ final class StreamingAudioResampler: @unchecked Sendable {
                 } else {
                     for i in 0..<frameCount {
                         var sum: Float = 0
-                        for c in 0..<channels { sum += chData[c][i] }
-                        mono[i] = sum * invCh
+                        for c in 0..<channels {
+                            let sample = chData[c][i]
+                            sum += sample
+                            channelSumSq[c] += Double(sample) * Double(sample)
+                        }
+                        let avg = sum * invCh
+                        mono[i] = avg
+                        avgSumSq += Double(avg) * Double(avg)
                     }
                 }
             }
@@ -127,18 +147,38 @@ final class StreamingAudioResampler: @unchecked Sendable {
                 guard let ptr = input.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: Int16.self) else {
                     return nil
                 }
-                for i in 0..<frameCount {
-                    var sum: Float = 0
-                    let base = i * channels
-                    for c in 0..<channels { sum += Float(ptr[base + c]) * scale }
-                    mono[i] = sum * invCh
+                if channels == 1 {
+                    for i in 0..<frameCount { mono[i] = Float(ptr[i]) * scale }
+                } else {
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        let base = i * channels
+                        for c in 0..<channels {
+                            let sample = Float(ptr[base + c]) * scale
+                            sum += sample
+                            channelSumSq[c] += Double(sample) * Double(sample)
+                        }
+                        let avg = sum * invCh
+                        mono[i] = avg
+                        avgSumSq += Double(avg) * Double(avg)
+                    }
                 }
             } else {
                 guard let chData = input.int16ChannelData else { return nil }
-                for i in 0..<frameCount {
-                    var sum: Float = 0
-                    for c in 0..<channels { sum += Float(chData[c][i]) * scale }
-                    mono[i] = sum * invCh
+                if channels == 1 {
+                    for i in 0..<frameCount { mono[i] = Float(chData[0][i]) * scale }
+                } else {
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        for c in 0..<channels {
+                            let sample = Float(chData[c][i]) * scale
+                            sum += sample
+                            channelSumSq[c] += Double(sample) * Double(sample)
+                        }
+                        let avg = sum * invCh
+                        mono[i] = avg
+                        avgSumSq += Double(avg) * Double(avg)
+                    }
                 }
             }
 
@@ -148,25 +188,85 @@ final class StreamingAudioResampler: @unchecked Sendable {
                 guard let ptr = input.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: Int32.self) else {
                     return nil
                 }
-                for i in 0..<frameCount {
-                    var sum: Float = 0
-                    let base = i * channels
-                    for c in 0..<channels { sum += Float(ptr[base + c]) * scale }
-                    mono[i] = sum * invCh
+                if channels == 1 {
+                    for i in 0..<frameCount { mono[i] = Float(ptr[i]) * scale }
+                } else {
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        let base = i * channels
+                        for c in 0..<channels {
+                            let sample = Float(ptr[base + c]) * scale
+                            sum += sample
+                            channelSumSq[c] += Double(sample) * Double(sample)
+                        }
+                        let avg = sum * invCh
+                        mono[i] = avg
+                        avgSumSq += Double(avg) * Double(avg)
+                    }
                 }
             } else {
                 guard let chData = input.int32ChannelData else { return nil }
-                for i in 0..<frameCount {
-                    var sum: Float = 0
-                    for c in 0..<channels { sum += Float(chData[c][i]) * scale }
-                    mono[i] = sum * invCh
+                if channels == 1 {
+                    for i in 0..<frameCount { mono[i] = Float(chData[0][i]) * scale }
+                } else {
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        for c in 0..<channels {
+                            let sample = Float(chData[c][i]) * scale
+                            sum += sample
+                            channelSumSq[c] += Double(sample) * Double(sample)
+                        }
+                        let avg = sum * invCh
+                        mono[i] = avg
+                        avgSumSq += Double(avg) * Double(avg)
+                    }
                 }
             }
 
         default:
             return nil
         }
+
+        if channels > 1, let bestChannel = channelSumSq.indices.max(by: { channelSumSq[$0] < channelSumSq[$1] }) {
+            let maxChannelRMS = sqrt(channelSumSq[bestChannel] / Double(frameCount))
+            let avgRMS = sqrt(avgSumSq / Double(frameCount))
+            if maxChannelRMS > 1e-4 && avgRMS < 0.2 * maxChannelRMS {
+                copyChannel(bestChannel, from: input, into: mono, frameCount: frameCount, channels: channels)
+            }
+        }
         return monoBuffer
+    }
+
+    private static func copyChannel(_ channel: Int, from input: AVAudioPCMBuffer, into mono: UnsafeMutablePointer<Float>,
+                                    frameCount: Int, channels: Int) {
+        let srcFormat = input.format
+        switch srcFormat.commonFormat {
+        case .pcmFormatFloat32:
+            if srcFormat.isInterleaved {
+                guard let ptr = input.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: Float.self) else { return }
+                for i in 0..<frameCount { mono[i] = ptr[i * channels + channel] }
+            } else if let chData = input.floatChannelData {
+                mono.update(from: chData[channel], count: frameCount)
+            }
+        case .pcmFormatInt16:
+            let scale: Float = 1.0 / 32768.0
+            if srcFormat.isInterleaved {
+                guard let ptr = input.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: Int16.self) else { return }
+                for i in 0..<frameCount { mono[i] = Float(ptr[i * channels + channel]) * scale }
+            } else if let chData = input.int16ChannelData {
+                for i in 0..<frameCount { mono[i] = Float(chData[channel][i]) * scale }
+            }
+        case .pcmFormatInt32:
+            let scale: Float = 1.0 / 2147483648.0
+            if srcFormat.isInterleaved {
+                guard let ptr = input.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: Int32.self) else { return }
+                for i in 0..<frameCount { mono[i] = Float(ptr[i * channels + channel]) * scale }
+            } else if let chData = input.int32ChannelData {
+                for i in 0..<frameCount { mono[i] = Float(chData[channel][i]) * scale }
+            }
+        default:
+            break
+        }
     }
 
     /// Maps RMS amplitude to a natural perceptual 0.0...1.0 meter scale (-58 dB floor to -8 dB ceiling).

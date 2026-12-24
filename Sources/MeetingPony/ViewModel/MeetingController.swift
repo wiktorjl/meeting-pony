@@ -95,9 +95,31 @@ final class MeetingController: ObservableObject {
     // MARK: - Published State
 
     @Published var meetings: [MeetingRecord] = [] {
-        didSet { cachedSpeakerHistory = nil }
+        didSet {
+            cachedSpeakerHistory = nil
+            searchContentVersion &+= 1
+        }
     }
-    @Published var selectedMeetingID: UUID?
+    @Published var selectedMeetingID: UUID? {
+        didSet {
+            guard selectedMeetingID != oldValue, let id = selectedMeetingID else { return }
+            guard id != activeMeetingID,
+                  useOnDeviceSummaryModel,
+                  summaryRefinerOverride != nil || MeetingSummarizer.unavailableReason == nil,
+                  let meeting = meetings.first(where: { $0.id == id }),
+                  !meeting.segments.isEmpty,
+                  meeting.topicSummary?.isLocalOnly == true else { return }
+            refreshSummary(for: id)
+        }
+    }
+    @Published private(set) var searchContentVersion: Int = 0
+    @Published private(set) var isLoadingArchive: Bool = false
+    @Published private(set) var interruptionBanner: String? = nil
+    @Published private(set) var saveErrorBanner: String? = nil
+    @Published private(set) var unreadableMeetingFiles: [URL] = []
+    @Published private(set) var storeDirectoryError: String? = nil
+
+    static let currentEchoSweepVersion = 1
     @Published var captureMode: AudioCaptureMode {
         didSet {
             guard captureMode != oldValue else { return }
@@ -117,14 +139,17 @@ final class MeetingController: ObservableObject {
 
     /// Warm up cached weights, or fetch them in the background on first use.
     /// Starting a meeting during a download uses Apple for that entire session.
-    func prepareTranscriptionModel() {
+    func prepareTranscriptionModel(forceRedownload: Bool = false) {
+        if forceRedownload {
+            preparedParakeet = false
+        }
         guard !preparedParakeet, !preparingParakeet,
-              ParakeetModel.language(for: selectedLanguageIdentifier) != nil || micUsesEnglish else { return }
+              forceRedownload || ParakeetModel.language(for: selectedLanguageIdentifier) != nil || micUsesEnglish else { return }
         preparingParakeet = true
         Task {
             defer { preparingParakeet = false }
             do {
-                try await ParakeetModel.shared.prepare(download: true)
+                try await ParakeetModel.shared.prepare(download: true, forceRedownload: forceRedownload)
                 parakeetInstalled = true
                 preparedParakeet = true
             } catch {
@@ -195,12 +220,17 @@ final class MeetingController: ObservableObject {
     /// The call's (or a file's) audio, and your microphone.
     private let callChannel: AudioChannel
     private let micChannel: AudioChannel
+    private var recordingClock = RecordingClock()
     private var echoDetector: AcousticEchoDetector?
     private var playback = LivePlayback()
     private var pendingMic: [(event: LiveTranscriptionEvent, possibleEcho: Bool)] = []
     private var possibleAcousticEchoes: Set<UUID> = []
     private var committedSystemTime = 0.0
     private var activeGate: LiveInputGate?
+    private var pauseTeardownTask: Task<Void, Never>?
+    private var resumeTask: Task<Void, Never>?
+    private var stopTask: Task<Void, Never>?
+    private var terminateObserver: NSObjectProtocol?
 
     @Published var errorBanner: String? = nil
     @Published private(set) var recognition: SpeakerRecognition
@@ -231,7 +261,8 @@ final class MeetingController: ObservableObject {
     init(store: MeetingStore = MeetingStore(), preferences: UserDefaults? = nil,
          systemTap: any SystemAudioTapping = CoreAudioProcessTap(),
          microphone: any MicrophoneCapturing = MicrophoneCapture(),
-         translator: any LiveTextTranslating = AppleLiveTranslator()) {
+         translator: any LiveTextTranslating = AppleLiveTranslator(),
+         loadAsync: Bool = false) {
         let meters = LiveMeters()
         self.meters = meters
         callChannel = AudioChannel(kind: .call, meter: meters.remoteAccumulator)
@@ -257,36 +288,159 @@ final class MeetingController: ObservableObject {
         micUsesEnglish = preferences?.bool(forKey: "micUsesEnglish") ?? false
         recognition = SpeakerRecognition(store: store.voiceProfileStore)
         errorBanner = recognition.loadError
+        saveErrorBanner = store.lastSaveError
         PerfLog.shared.startMainThreadHeartbeat()
         // Download (first run only) / compile the neural speaker-recognition model in the background
         NeuralSpeakerEmbedder.shared.loadIfNeeded()
         SpeakerActivityModelStore.shared.loadIfNeeded()
-        let storeRef = store
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
-            storeRef.flushNow()
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { [weak store] _ in
+            store?.flushNow()
         }
-        store.onWriteFailure { [weak self] message in
-            self?.errorBanner = message
+        store.onErrorStateChanged { [weak self] message in
+            self?.saveErrorBanner = message
         }
         let profiles = recognition.profiles
-        meetings = store.loadAll().map { record in
-            var m = record
-            m.resolveLegacySpeakers(profiles: profiles)
-            if m.hidePlaybackEchoes() != nil {
-                m.liveNotes = nil
-                m.topicSummary = nil
+        let canRepairDangling = recognition.loadError == nil && !profiles.isEmpty
+        if loadAsync {
+            isLoadingArchive = true
+            Task.detached(priority: .userInitiated) { [weak self, store] in
+                let snapshot = Self.loadMeetingsSnapshot(
+                    store: store,
+                    profiles: profiles,
+                    repairDanglingLinks: canRepairDangling
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.applyLoadedSnapshot(snapshot)
+                    self.isLoadingArchive = false
+                }
             }
-            return m
+        } else {
+            let snapshot = Self.loadMeetingsSnapshot(
+                store: store,
+                profiles: profiles,
+                repairDanglingLinks: canRepairDangling
+            )
+            applyLoadedSnapshot(snapshot)
         }
-        selectedMeetingID = meetings.first?.id
         Task { [weak self] in
             await self?.refreshSupportedLanguages()
         }
     }
 
     deinit {
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
+        }
         segmentTranslationTail?.cancel()
         for task in volatileTranslationTasks.values { task.cancel() }
+    }
+
+    // MARK: - Archive Loading, Recovery & Quit Lifecycle
+
+    private nonisolated static func loadMeetingsSnapshot(
+        store: MeetingStore,
+        profiles: [RememberedSpeaker],
+        repairDanglingLinks: Bool
+    ) -> (report: MeetingStore.LoadReport, meetings: [MeetingRecord], updatedIDs: Set<UUID>) {
+        let report = store.loadAllWithReport()
+        var processed: [MeetingRecord] = []
+        processed.reserveCapacity(report.meetings.count)
+        var updatedIDs: Set<UUID> = []
+
+        for record in report.meetings {
+            var m = record
+            m.resolveLegacySpeakers(profiles: profiles)
+            if m.schemaVersion <= MeetingRecord.currentSchemaVersion {
+                if repairDanglingLinks, m.repairDanglingSpeakerLinks(profiles: profiles) {
+                    updatedIDs.insert(m.id)
+                }
+                if m.echoSweepVersion != currentEchoSweepVersion {
+                    if m.hidePlaybackEchoes() != nil {
+                        m.liveNotes = nil
+                        m.topicSummary = nil
+                    }
+                    m.echoSweepVersion = currentEchoSweepVersion
+                    updatedIDs.insert(m.id)
+                }
+            }
+            processed.append(m)
+        }
+        return (report, processed, updatedIDs)
+    }
+
+    private func applyLoadedSnapshot(
+        _ snapshot: (report: MeetingStore.LoadReport, meetings: [MeetingRecord], updatedIDs: Set<UUID>)
+    ) {
+        unreadableMeetingFiles = snapshot.report.unreadableFiles
+        storeDirectoryError = snapshot.report.directoryError
+        if meetings.isEmpty {
+            meetings = snapshot.meetings
+        } else {
+            let existingIDs = Set(meetings.map(\.id))
+            let additional = snapshot.meetings.filter { !existingIDs.contains($0.id) }
+            if !additional.isEmpty {
+                meetings = (meetings + additional).sorted { $0.createdAt > $1.createdAt }
+            }
+        }
+        if selectedMeetingID == nil {
+            selectedMeetingID = meetings.first?.id
+        }
+        if !snapshot.updatedIDs.isEmpty {
+            for meeting in snapshot.meetings where snapshot.updatedIDs.contains(meeting.id) {
+                store.save(meeting)
+            }
+        }
+    }
+
+    func revealUnreadableMeetingsInFinder() {
+        guard !unreadableMeetingFiles.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(unreadableMeetingFiles)
+    }
+
+    func dismissUnreadableMeetingsNotice() {
+        unreadableMeetingFiles = []
+    }
+
+    func resetCorruptVoiceLibrary() throws {
+        let previousError = recognition.loadError
+        _ = try store.voiceProfileStore.quarantineCorruptLibrary()
+        let activeID = recognition.meetingID
+        var refreshed = SpeakerRecognition(store: store.voiceProfileStore)
+        if let activeID {
+            refreshed.beginMeeting(activeID)
+        }
+        recognition = refreshed
+        if let previousError, errorBanner == previousError {
+            errorBanner = nil
+        }
+    }
+
+    var hasPendingFailedSaves: Bool {
+        store.hasPendingFailedSaves
+    }
+
+    @discardableResult
+    func flushPendingSavesForQuit() -> [UUID: Error] {
+        store.flushNow()
+    }
+
+    func finishAndFlushForQuit(timeout: Duration = .seconds(8)) async -> [UUID: Error] {
+        if phase == .starting {
+            cancelStart()
+        } else if phase.canStop {
+            stopRecording()
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while phase != .idle && clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return store.flushNow()
     }
 
     // MARK: - Language & Translation Helpers
@@ -390,33 +544,51 @@ final class MeetingController: ObservableObject {
         }
     }
 
+    private func sourceLocale(for segment: TranscriptSegment, in meeting: MeetingRecord) -> String? {
+        if segment.source == .localMicrophone {
+            return meeting.microphoneLanguageIdentifier ?? meeting.languageIdentifier
+        }
+        return meeting.languageIdentifier
+    }
+
     /// Translates any untranslated segments in an existing non-English meeting (e.g. after downloading a pack).
     func translateUntranslatedSegments(in meetingID: UUID) async {
         guard let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-        let localeID = meetings[idx].languageIdentifier ?? selectedLanguageIdentifier
-        guard !SupportedSpeechLanguage.isEnglishLocale(localeID) else { return }
+        let fallbackLocale = meetings[idx].languageIdentifier ?? selectedLanguageIdentifier
 
-        let (_, state) = await translator.availability(for: localeID)
+        let initialTargets: [(UUID, String, String)] = meetings[idx].segments.compactMap { seg in
+            guard !seg.hasTranslation else { return nil }
+            let segLocale = sourceLocale(for: seg, in: meetings[idx]) ?? fallbackLocale
+            guard !SupportedSpeechLanguage.isEnglishLocale(segLocale) else { return nil }
+            return (seg.id, seg.text, segLocale)
+        }
+        guard !initialTargets.isEmpty else { return }
+
+        let primaryLocale = initialTargets[0].2
+        let (_, state) = await translator.availability(for: primaryLocale)
         guard state == .installed else {
             if state == .needsDownload {
-                requestTranslationPackDownload(for: localeID)
+                requestTranslationPackDownload(for: primaryLocale)
             }
             return
         }
 
         // The archive can change while checking translation availability.
         guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
-        let targets: [(UUID, String)] = meeting.segments.compactMap { seg in
-            seg.hasTranslation ? nil : (seg.id, seg.text)
+        let targets: [(UUID, String, String)] = meeting.segments.compactMap { seg in
+            guard !seg.hasTranslation else { return nil }
+            let segLocale = sourceLocale(for: seg, in: meeting) ?? fallbackLocale
+            guard !SupportedSpeechLanguage.isEnglishLocale(segLocale) else { return nil }
+            return (seg.id, seg.text, segLocale)
         }
         guard !targets.isEmpty else { return }
 
         isTranslatingMeeting = true
         defer { isTranslatingMeeting = false }
 
-        for (segID, text) in targets {
+        for (segID, text, segLocale) in targets {
             do {
-                let translated = try await translator.translate(text, fromLocale: localeID)
+                let translated = try await translator.translate(text, fromLocale: segLocale)
                 guard !translated.isEmpty,
                       let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
                       let sIdx = meetings[mIdx].segments.firstIndex(where: { $0.id == segID }),
@@ -478,6 +650,7 @@ final class MeetingController: ObservableObject {
             }
             noteTasks.removeValue(forKey: id)?.cancel()
             summaryTasks.removeValue(forKey: id)?.task.cancel()
+            pendingSummaryRefresh.remove(id)
             if qaJob.meetingID == id { cancelQuestion() }
             if recognition.meetingID == id { recognition.beginMeeting(nil) }
             if selectedMeetingID == id { nextIndex = kept.count }
@@ -533,12 +706,14 @@ final class MeetingController: ObservableObject {
         sessionHasParakeet = parakeetInstalled
         vocabulary = MeetingVocabulary(nextMeetingVocabulary, names: recognition.profiles.map(\.name))
         recognition.beginMeeting(id)
+        recordingClock.reset()
         playback = LivePlayback()
         committedSystemTime = 0
         pendingMic.removeAll()
         possibleAcousticEchoes.removeAll()
         callChannel.beginSession()
         micChannel.beginSession()
+        updateInterruptionBanner()
         liveCaptions.items = []
         cancelVolatileTranslations()
         hasNotifiedMissingPackThisSession = false
@@ -621,7 +796,8 @@ final class MeetingController: ObservableObject {
                     title: Self.shortTimestamp(),
                     sourceName: mode.description,
                     languageIdentifier: remoteLocale,
-                    translationTargetLanguage: (remoteWillTranslate || localWillTranslate) ? "en" : nil
+                    translationTargetLanguage: (remoteWillTranslate || localWillTranslate) ? "en" : nil,
+                    microphoneLanguageIdentifier: mode.capturesMicrophone ? localLocale : nil
                 )
                 meetings.insert(record, at: 0)
                 selectedMeetingID = record.id
@@ -646,9 +822,9 @@ final class MeetingController: ObservableObject {
                                                errorPrefix: "System audio transcription error")
                 } else { nil }
                 try Task.checkCancellation()
-                try startLiveInputs(system: system, mic: mic)
+                try await startLiveInputs(system: system, mic: mic)
                 nextMeetingVocabulary = ""
-                meters.start(wallClock: true)
+                meters.start(wallClock: true, trackRemote: mode.capturesSystemAudio, trackMicSilence: mode.capturesMicrophone)
                 phase = .recording(.liveCall)
             } catch {
                 await cleanupCaptureHardware()
@@ -667,27 +843,42 @@ final class MeetingController: ObservableObject {
     }
 
     /// The active inputs are one recording. A partial start also releases any already-opened device.
-    private func startLiveInputs(system: LiveTranscriber?, mic: LiveTranscriber?) throws {
+    private func startLiveInputs(system: LiveTranscriber?, mic: LiveTranscriber?) async throws {
         let call = callChannel, local = micChannel
         let gate = LiveInputGate()
+        let clock = recordingClock
         do {
             if let system {
-                try systemTap.start(onAudio: gate.whenActive(call.sink(for: system, echo: echoDetector))) { [weak self] event in
+                try await systemTap.startAsync(onAudio: gate.whenActive(call.sink(for: system, echo: echoDetector, clock: clock))) { [weak self] event in
                     Task { @MainActor [weak self] in self?.captureChanged(event, on: call, gate: gate) }
                 }
                 call.isCapturing = true
             }
+            try Task.checkCancellation()
             if let mic {
-                try microphone.start(onAudio: gate.whenActive(local.sink(for: mic, echo: echoDetector))) { [weak self] event in
+                try await microphone.startAsync(onAudio: gate.whenActive(local.sink(for: mic, echo: echoDetector, clock: clock))) { [weak self] event in
                     Task { @MainActor [weak self] in self?.captureChanged(event, on: local, gate: gate) }
                 }
                 local.isCapturing = true
             }
+            try Task.checkCancellation()
             activeGate = gate
+            clock.open(at: ProcessInfo.processInfo.systemUptime)
             gate.activate()
         } catch {
-            stopLiveInputs()
+            await stopLiveInputs()
             throw error
+        }
+    }
+
+    private func updateInterruptionBanner() {
+        switch (callChannel.interruptionMessage, micChannel.interruptionMessage) {
+        case (.some, .some):
+            interruptionBanner = "System audio and your microphone stopped sending audio. Meeting Pony is reconnecting, and the recording continues."
+        case (let message?, nil), (nil, let message?):
+            interruptionBanner = message
+        case (nil, nil):
+            interruptionBanner = nil
         }
     }
 
@@ -700,13 +891,32 @@ final class MeetingController: ObservableObject {
                 ? "System audio stopped arriving. Meeting Pony is reconnecting to it, and the recording continues."
                 : "Your microphone stopped sending audio. The recording continues, and your microphone is picked up again as soon as it’s available."
             channel.interruptionMessage = message
-            errorBanner = message
+            updateInterruptionBanner()
         case .resumed:
-            if let message = channel.interruptionMessage, errorBanner == message { errorBanner = nil }
             channel.interruptionMessage = nil
+            updateInterruptionBanner()
         case .switchedDevice:
             PerfLog.shared.log("MIC_SWITCHED_DEVICE")
         }
+    }
+
+    /// Test helper: activates both live input channels under a fresh gate and returns event dispatchers.
+    func simulateLiveChannelsForTesting() -> (callEvent: @MainActor (CaptureEvent) -> Void, micEvent: @MainActor (CaptureEvent) -> Void) {
+        let gate = LiveInputGate()
+        activeGate = gate
+        callChannel.isCapturing = true
+        micChannel.isCapturing = true
+        gate.activate()
+        return (
+            callEvent: { [weak self] event in
+                guard let self else { return }
+                self.captureChanged(event, on: self.callChannel, gate: gate)
+            },
+            micEvent: { [weak self] event in
+                guard let self else { return }
+                self.captureChanged(event, on: self.micChannel, gate: gate)
+            }
+        )
     }
 
     // MARK: - Live Demo Conference Call (Real Multi-Speaker Audio Pipeline)
@@ -733,7 +943,7 @@ final class MeetingController: ObservableObject {
         panel.title = "Import Conference Call Recording"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.audio, .wav, .mp3, .mpeg4Audio, .aiff]
+        panel.allowedContentTypes = [.audio, .wav, .mp3, .mpeg4Audio, .aiff, .mpeg4Movie, .quickTimeMovie]
 
         if panel.runModal() == .OK, let url = panel.url {
             importAudioFile(at: url)
@@ -761,10 +971,20 @@ final class MeetingController: ObservableObject {
         speedMultiplier: Double
     ) {
         errorBanner = nil
+        let expectedDuration: TimeInterval
+        do {
+            expectedDuration = try AudioFileStreamer.validateReadableFile(at: fileURL)
+        } catch {
+            errorBanner = error.localizedDescription
+            return
+        }
+
         phase = .starting
 
-        Task {
+        startTask = Task {
+            defer { startTask = nil }
             do {
+                try Task.checkCancellation()
                 let sessionLocale = (mode == .liveDemo) ? "en_US" : selectedLanguageIdentifier
                 let willTranslate = (mode != .liveDemo)
                     && !SupportedSpeechLanguage.isEnglishLocale(sessionLocale)
@@ -779,7 +999,8 @@ final class MeetingController: ObservableObject {
                     title: title,
                     sourceName: sourceName,
                     languageIdentifier: sessionLocale,
-                    translationTargetLanguage: willTranslate ? "en" : nil
+                    translationTargetLanguage: willTranslate ? "en" : nil,
+                    expectedDurationSeconds: (mode == .liveDemo) ? nil : expectedDuration
                 )
                 meetings.insert(record, at: 0)
                 selectedMeetingID = record.id
@@ -787,15 +1008,17 @@ final class MeetingController: ObservableObject {
                 store.save(record)
 
                 await prepareSpeakerModel()
+                try Task.checkCancellation()
                 beginSpeakerSession(record.id)
                 meters.demoProgress = 0
 
                 let realTime = speedMultiplier > 0
                 let transcriber = try await startTranscriber(on: callChannel, localeIdentifier: sessionLocale,
                                                              liveDictation: realTime, errorPrefix: "Transcription error")
+                try Task.checkCancellation()
 
                 if mode != .liveDemo { nextMeetingVocabulary = "" }
-                meters.start(wallClock: false)
+                meters.start(wallClock: false, trackRemote: false, trackMicSilence: false)
                 callChannel.isCapturing = true
                 micChannel.isCapturing = false
                 phase = .recording(mode)
@@ -819,19 +1042,54 @@ final class MeetingController: ObservableObject {
                             self.meters.elapsedSeconds = elapsed
                         }
                     },
-                    onFinished: { [weak self] in
+                    onFinished: {},
+                    onComplete: { [weak self] result in
                         Task { @MainActor [weak self] in
-                            guard self?.activeMeetingID == record.id else { return }
-                            self?.stopRecording()
+                            self?.handleAudioStreamCompletion(result, meetingID: record.id, mode: mode)
                         }
                     }
                 )
             } catch {
                 await cleanupCaptureHardware()
+                if let failedID = activeMeetingID,
+                   let idx = meetings.firstIndex(where: { $0.id == failedID }),
+                   meetings[idx].segments.isEmpty,
+                   (try? store.delete(id: failedID)) != nil {
+                    meetings.remove(at: idx)
+                    selectedMeetingID = meetings.first?.id
+                }
                 activeMeetingID = nil
                 phase = .idle
-                errorBanner = error.localizedDescription
+                if !Task.isCancelled { errorBanner = error.localizedDescription }
             }
+        }
+    }
+
+    func handleAudioStreamCompletion(_ result: AudioFileStreamResult, meetingID: UUID, mode: SessionMode) {
+        if mode != .liveDemo, let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
+            if result.wasCancelled {
+                meetings[idx].durationSeconds = max(meetings[idx].durationSeconds, result.durationRead)
+                store.save(meetings[idx])
+            } else if result.isIncomplete {
+                meetings[idx].durationSeconds = max(meetings[idx].durationSeconds, result.durationRead)
+                meetings[idx].expectedDurationSeconds = result.expectedDuration
+                if let err = result.error {
+                    let message = "Stopped at \(MeetingRecord.formatDuration(result.durationRead)) of \(MeetingRecord.formatDuration(result.expectedDuration)): \(err)"
+                    meetings[idx].importFailureMessage = message
+                    errorBanner = message
+                } else {
+                    meetings[idx].importFailureMessage = nil
+                    errorBanner = "Imported \(MeetingRecord.formatDuration(result.durationRead)) of \(MeetingRecord.formatDuration(result.expectedDuration)). The rest of the file couldn’t be read."
+                }
+                store.save(meetings[idx])
+            } else {
+                meetings[idx].importFailureMessage = nil
+                meetings[idx].expectedDurationSeconds = nil
+                store.save(meetings[idx])
+            }
+        }
+        if !result.wasCancelled, activeMeetingID == meetingID, phase.canStop {
+            stopRecording()
         }
     }
 
@@ -843,17 +1101,33 @@ final class MeetingController: ObservableObject {
 
     func pauseRecording() {
         guard case let .recording(mode) = phase else { return }
+        resumeTask?.cancel()
+        resumeTask = nil
         phase = .paused(mode)
         meters.stop()
         switch mode {
         case .liveCall:
-            stopLiveInputs()
-            callChannel.transcriber?.pause()
-            micChannel.transcriber?.pause()
-            playback.pause()
-            releaseMicrophone(through: .infinity)
+            activeGate = nil
+            callChannel.isCapturing = false
+            micChannel.isCapturing = false
+            callChannel.interruptionMessage = nil
+            micChannel.interruptionMessage = nil
+            updateInterruptionBanner()
+            recordingClock.pause()
             cancelVolatileTranslations()
             liveCaptions.items = []
+            let previousTeardown = pauseTeardownTask
+            pauseTeardownTask = Task { @MainActor [weak self] in
+                if let previousTeardown { await previousTeardown.value }
+                guard let self else { return }
+                await self.stopLiveInputs()
+                self.callChannel.flushForPause()
+                self.micChannel.flushForPause()
+                self.callChannel.transcriber?.pause()
+                self.micChannel.transcriber?.pause()
+                self.playback.pause()
+                self.releaseMicrophone(through: .infinity)
+            }
         case .liveDemo, .audioImport:
             fileStreamer.pause()
             callChannel.isCapturing = false
@@ -868,44 +1142,66 @@ final class MeetingController: ObservableObject {
         guard case let .paused(mode) = phase else { return }
         switch mode {
         case .liveCall:
+            guard resumeTask == nil else { return }
             let system = callChannel.transcriber, mic = micChannel.transcriber
             guard system != nil || mic != nil else { return }
-            // Keep the analyzers and speaker clusters. Paused time is omitted.
-            do {
+            let pendingTeardown = pauseTeardownTask
+            resumeTask = Task { @MainActor [weak self] in
+                defer { self?.resumeTask = nil }
+                if let pendingTeardown { await pendingTeardown.value }
+                guard !Task.isCancelled, let self, case .paused(.liveCall) = self.phase else { return }
+                // Keep the analyzers and speaker clusters. Paused time is omitted.
                 system?.resume()
                 mic?.resume()
-                try startLiveInputs(system: system, mic: mic)
-                errorBanner = nil
-            } catch {
-                errorBanner = "Couldn’t resume. Recording is still paused. \(error.localizedDescription)"
-                return
+                do {
+                    try await self.startLiveInputs(system: system, mic: mic)
+                    guard !Task.isCancelled, case .paused(.liveCall) = self.phase else {
+                        await self.stopLiveInputs()
+                        return
+                    }
+                    self.errorBanner = nil
+                    self.meters.resume()
+                    self.phase = .recording(mode)
+                } catch {
+                    if !Task.isCancelled {
+                        self.errorBanner = "Couldn’t resume. Recording is still paused. \(error.localizedDescription)"
+                    }
+                }
             }
         case .liveDemo, .audioImport:
             fileStreamer.resume()
             callChannel.isCapturing = true
+            meters.resume()
+            phase = .recording(mode)
         }
-        meters.resume()
-        phase = .recording(mode)
     }
 
-    private func stopLiveInputs() {
+    private func stopLiveInputs() async {
         activeGate = nil
         callChannel.isCapturing = false
         micChannel.isCapturing = false
-        systemTap.stop()
-        microphone.stop()
+        callChannel.interruptionMessage = nil
+        micChannel.interruptionMessage = nil
+        updateInterruptionBanner()
+        await systemTap.stopAsync()
+        await microphone.stopAsync()
     }
 
     func stopRecording() {
         guard phase.canStop else { return }
         phase = .finalizing
+        resumeTask?.cancel()
+        callChannel.interruptionMessage = nil
+        micChannel.interruptionMessage = nil
+        updateInterruptionBanner()
         if let meetingID = activeMeetingID,
            let idx = meetings.firstIndex(where: { $0.id == meetingID }),
            meetings[idx].durationSeconds < elapsedSeconds {
             meetings[idx].durationSeconds = elapsedSeconds
         }
 
-        Task {
+        stopTask = Task {
+            defer { stopTask = nil }
             cancelVolatileTranslations()
             await cleanupCaptureHardware()
             await drainPendingTranslations()
@@ -919,6 +1215,7 @@ final class MeetingController: ObservableObject {
             if let meetingID = activeMeetingID,
                let idx = meetings.firstIndex(where: { $0.id == meetingID }) {
                 meetings[idx].endedAt = Date()
+                meetings[idx].echoSweepVersion = Self.currentEchoSweepVersion
                 if meetings[idx].durationSeconds < elapsedSeconds {
                     meetings[idx].durationSeconds = elapsedSeconds
                 }
@@ -1009,8 +1306,11 @@ final class MeetingController: ObservableObject {
 
     var summaryRefreshInterval: Duration = .seconds(5)
     var useOnDeviceSummaryModel = true
+    /// Optional override for on-device summary refinement (used by tests to simulate slow/failing models).
+    var summaryRefinerOverride: (@Sendable (SummaryInput) async -> SummaryRefinementResult)? = nil
     private var summaryClock: Task<Void, Never>?
     private var summaryTasks: [UUID: (processed: Int, task: Task<Void, Never>)] = [:]
+    private var pendingSummaryRefresh: Set<UUID> = []
 
     private func updateSummaryClock() {
         summaryClock?.cancel()
@@ -1039,6 +1339,7 @@ final class MeetingController: ObservableObject {
         let id = meetings[meetingIndex].id
         if let job = summaryTasks[id], job.processed > index {
             summaryTasks.removeValue(forKey: id)?.task.cancel()
+            pendingSummaryRefresh.remove(id)
         }
         if (meetings[meetingIndex].topicSummary?.processed ?? 0) > index {
             meetings[meetingIndex].topicSummary = nil
@@ -1046,14 +1347,30 @@ final class MeetingController: ObservableObject {
     }
 
     func refreshSummary(for id: UUID) {
-        guard let snapshot = meetings.first(where: { $0.id == id }), !snapshot.segments.isEmpty,
-              snapshot.topicSummary?.processed != snapshot.segments.count,
-              summaryTasks[id]?.processed != snapshot.segments.count else { return }
-        summaryTasks[id]?.task.cancel()
+        guard let snapshot = meetings.first(where: { $0.id == id }), !snapshot.segments.isEmpty else { return }
         let useModel = useOnDeviceSummaryModel
+        let refiner = summaryRefinerOverride
+        let modelAvailable = refiner != nil || MeetingSummarizer.unavailableReason == nil
+        let wantsLocalRefinement = snapshot.topicSummary?.isLocalOnly == true
+            && useModel
+            && modelAvailable
+            && activeMeetingID != id
+        let alreadyCurrent = snapshot.topicSummary?.processed == snapshot.segments.count && !wantsLocalRefinement
+        guard !alreadyCurrent else { return }
+
+        if let existing = summaryTasks[id] {
+            if existing.processed != snapshot.segments.count || wantsLocalRefinement {
+                pendingSummaryRefresh.insert(id)
+            }
+            return
+        }
+
         let fallbackDelay: Duration = summaryRefreshInterval > .seconds(1)
             ? summaryRefreshInterval - .seconds(1)
             : .milliseconds(250)
+        let isRecordingMeeting = activeMeetingID == id && phase.isRecording
+        let hasDisplayedSummary = snapshot.topicSummary.map { !$0.topics.isEmpty } ?? false
+        let hasAppleSummary = hasDisplayedSummary && snapshot.topicSummary?.source == .appleIntelligence
         let task = Task { [weak self] in
             let worker = Task.detached(priority: .utility) {
                 let notes = MeetingNotes.updating(snapshot.liveNotes, from: snapshot, english: snapshot.notesUseEnglish)
@@ -1063,28 +1380,60 @@ final class MeetingController: ObservableObject {
                 await worker.value
             } onCancel: { worker.cancel() }
             guard !Task.isCancelled, let self else { return }
-            let canRefine = useModel && input.evidence.count >= 2 && MeetingSummarizer.unavailableReason == nil
-            let hasDisplayedSummary = snapshot.topicSummary.map { !$0.topics.isEmpty } ?? false
-            if !hasDisplayedSummary || !canRefine {
+
+            let canRefine = useModel && input.evidence.count >= 2 && modelAvailable
+            let currentlyHasAppleSummary = self.meetings.first(where: { $0.id == id })?.topicSummary.map {
+                !$0.topics.isEmpty && $0.source == .appleIntelligence
+            } ?? hasAppleSummary
+
+            if !hasDisplayedSummary || (!canRefine && !(isRecordingMeeting && currentlyHasAppleSummary)) {
                 self.publishSummary(input.local, for: id)
             }
+
             if canRefine {
-                let fallback: Task<Void, Never>? = hasDisplayedSummary ? Task { [weak self] in
+                let allowFallback = hasDisplayedSummary && !(isRecordingMeeting && currentlyHasAppleSummary)
+                let fallback: Task<Void, Never>? = allowFallback ? Task { [weak self] in
                     do { try await Task.sleep(for: fallbackDelay) } catch { return }
                     guard !Task.isCancelled, let self else { return }
+                    let keepAI = self.activeMeetingID == id && self.phase.isRecording
+                        && (self.meetings.first(where: { $0.id == id })?.topicSummary?.source == .appleIntelligence)
+                    guard !keepAI else { return }
                     self.publishSummary(input.local, for: id)
                 } : nil
                 defer { fallback?.cancel() }
-                let refined = try? await input.organizedOnDevice()
+
+                let result: SummaryRefinementResult
+                if let refiner {
+                    result = await refiner(input)
+                } else {
+                    result = await input.refineOnDevice()
+                }
                 fallback?.cancel()
                 guard !Task.isCancelled else { return }
-                if let refined {
+
+                switch result {
+                case .refined(let refined):
                     self.publishSummary(refined, for: id)
-                } else if hasDisplayedSummary {
-                    self.publishSummary(input.local, for: id)
+                case .failed(let reason):
+                    PerfLog.shared.log("SUMMARY_REFINE_FAILED meeting=\(id.uuidString) reason=\(reason)")
+                    let hasAnySummary = self.meetings.first(where: { $0.id == id })?.topicSummary.map { !$0.topics.isEmpty } ?? false
+                    if !hasAnySummary {
+                        self.publishSummary(input.local, for: id)
+                    }
+                case .skipped(let reason):
+                    PerfLog.shared.log("SUMMARY_REFINE_SKIPPED meeting=\(id.uuidString) reason=\(reason)")
+                    let hasAnySummary = self.meetings.first(where: { $0.id == id })?.topicSummary.map { !$0.topics.isEmpty } ?? false
+                    if !hasAnySummary {
+                        self.publishSummary(input.local, for: id)
+                    }
                 }
             }
-            if !Task.isCancelled { self.summaryTasks[id] = nil }
+
+            guard !Task.isCancelled else { return }
+            self.summaryTasks[id] = nil
+            if self.pendingSummaryRefresh.remove(id) != nil {
+                self.refreshSummary(for: id)
+            }
         }
         summaryTasks[id] = (snapshot.segments.count, task)
     }
@@ -1172,10 +1521,17 @@ final class MeetingController: ObservableObject {
         if echoDetector != nil {
             if isMic {
                 playback.local(event)
-                let possible = acousticEcho == .possible && playback.waitingForSystem(at: event.startTime)
-                if acousticEcho == .echo || possible || playback.overlapsPlayback(event) {
+                if acousticEcho == .echo {
                     clearLiveCaption(on: channel, through: event.utterance)
-                    if acousticEcho == .echo || !event.isFinal { return }
+                    if event.isFinal {
+                        archiveAcousticEcho(event, on: channel, meetingID: meetingID)
+                    }
+                    return
+                }
+                let possible = acousticEcho == .possible && playback.waitingForSystem(at: event.startTime)
+                if possible || playback.overlapsPlayback(event) {
+                    clearLiveCaption(on: channel, through: event.utterance)
+                    if !event.isFinal { return }
                     // A faster mic final may match only provisional system text.
                     // Hold it until the digital input catches up, never discard it
                     // based on the preview. Independent speech is not delayed.
@@ -1203,6 +1559,70 @@ final class MeetingController: ObservableObject {
                               possibleEcho: isMic && acousticEcho == .possible)
         } else {
             showLiveCaption(event, on: channel, inMeetingAt: idx)
+        }
+    }
+
+    private func archiveAcousticEcho(_ event: LiveTranscriptionEvent, on channel: AudioChannel, meetingID: UUID) {
+        let trimmed = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let diarizer = channel.diarizer
+        let pending = channel.pendingResults
+        pending.enter()
+        channel.attributionQueue.async { [weak self] in
+            let pieces = diarizer.assignSpeakers(for: event)
+            Task { @MainActor [weak self] in
+                defer { pending.leave() }
+                guard let self, self.activeMeetingID == meetingID,
+                      let index = self.meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+                self.storeAcousticEchoLines(event, pieces: pieces, channel: channel, inMeetingAt: index)
+                self.store.save(self.meetings[index])
+            }
+        }
+    }
+
+    private func storeAcousticEchoLines(
+        _ event: LiveTranscriptionEvent,
+        pieces: [AttributedSpeech],
+        channel: AudioChannel,
+        inMeetingAt index: Int
+    ) {
+        var meeting = meetings[index]
+        var echoes = meeting.microphoneEchoes ?? MicrophoneEchoes()
+        var addedAny = false
+        for piece in pieces {
+            let resolvedSpeaker = resolveMicSpeakerLabel(piece.speaker, meeting: meeting)
+            for var line in event.sentences(in: piece) {
+                line.source = channel.segmentSource
+                line.text = vocabulary.correcting(line.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.text.isEmpty else { continue }
+                if meeting.speaker(for: line.speakerId) == nil,
+                   !echoes.speakers.contains(where: { $0.id == line.speakerId }) {
+                    var speaker = resolvedSpeaker
+                    speaker.segmentCount = 0
+                    speaker.totalSpeakingSeconds = 0
+                    echoes.speakers.append(speaker)
+                }
+                echoes.lines.append(line)
+                addedAny = true
+            }
+        }
+        guard addedAny else { return }
+        meeting.microphoneEchoes = echoes
+        meetings[index] = meeting
+    }
+
+    /// Test helper: injects a microphone transcription event with explicit acoustic echo evidence and awaits completion.
+    func injectMicrophoneTranscriptionEventForTesting(
+        _ event: LiveTranscriptionEvent,
+        acousticEcho: AcousticEchoDetector.Evidence,
+        enableEchoDetector: Bool = true
+    ) async {
+        if enableEchoDetector && echoDetector == nil {
+            echoDetector = AcousticEchoDetector()
+        }
+        handleTranscriptionEvent(event, on: micChannel, acousticEcho: acousticEcho)
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            micChannel.pendingResults.notify(queue: micChannel.attributionQueue) { cont.resume() }
         }
     }
 
@@ -1733,14 +2153,15 @@ final class MeetingController: ObservableObject {
         guard let corrected = meetings[m].segments[s].correctedText(replacing: original, with: draft) else { return }
 
         let previous = meetings[m].segments[s].text
-        let wasUncertain = meetings[m].segments[s].needsReview
+        let previousReviewed = meetings[m].segments[s].reviewed
         let secondPass = meetings[m].segments[s].alternativeText
+        let previousTranslatedText = meetings[m].segments[s].translatedText
         let hadTranslation = meetings[m].segments[s].hasTranslation
         meetings[m].segments[s].text = corrected
-        if meetings[m].segments[s].needsReview {
-            meetings[m].segments[s].reviewed = true
-            meetings[m].segments[s].alternativeText = nil
-        }
+        // Always mark any edited original line as reviewed so playback-echo filtering
+        // never hides a user-corrected microphone line on relaunch.
+        meetings[m].segments[s].reviewed = true
+        meetings[m].segments[s].alternativeText = nil
         // The translation described the old wording. Drop it until the corrected line is
         // translated, so a failed or late translation can't put the old words back.
         translationRevisions[segmentID, default: 0] += 1
@@ -1750,7 +2171,7 @@ final class MeetingController: ObservableObject {
         store.save(meetings[m])
 
         if meetings[m].translationTargetLanguage != nil || hadTranslation,
-           let localeID = meetings[m].languageIdentifier,
+           let localeID = sourceLocale(for: meetings[m].segments[s], in: meetings[m]),
            !SupportedSpeechLanguage.isEnglishLocale(localeID) {
             enqueueSegmentTranslation(
                 meetingID: meetingID,
@@ -1764,11 +2185,13 @@ final class MeetingController: ObservableObject {
             controller.correctTranscript(meetingID: meetingID, segmentID: segmentID,
                                          replacing: corrected, with: previous,
                                          editingTranslation: false, undoManager: undoManager)
-            if wasUncertain, let m = controller.meetings.firstIndex(where: { $0.id == meetingID }),
+            if let m = controller.meetings.firstIndex(where: { $0.id == meetingID }),
                let s = controller.meetings[m].segments.firstIndex(where: { $0.id == segmentID }),
                controller.meetings[m].segments[s].text.hasPrefix(previous) {
-                controller.meetings[m].segments[s].reviewed = nil
+                controller.meetings[m].segments[s].reviewed = previousReviewed
                 controller.meetings[m].segments[s].alternativeText = secondPass
+                controller.translationRevisions[segmentID, default: 0] += 1
+                controller.meetings[m].segments[s].translatedText = previousTranslatedText
                 controller.reviseNotes(for: meetingID, from: s)
                 controller.store.save(controller.meetings[m])
             }
@@ -1913,7 +2336,16 @@ final class MeetingController: ObservableObject {
 
     private func cleanupCaptureHardware() async {
         meters.stop()
-        stopLiveInputs()
+        if let resuming = resumeTask {
+            resuming.cancel()
+            await resuming.value
+            resumeTask = nil
+        }
+        if let teardown = pauseTeardownTask {
+            await teardown.value
+            pauseTeardownTask = nil
+        }
+        await stopLiveInputs()
         fileStreamer.stop()
         let channels = [callChannel, micChannel]
         // Let the speaker model commit the last second of audio before the final sentences arrive

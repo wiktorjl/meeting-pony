@@ -53,6 +53,8 @@ struct MeetingNotes: Codable, Hashable, Sendable {
     private(set) var lastID: UUID?
     private(set) var through: Double = 0
     private(set) var english = false
+    private(set) var untranslatedNonEnglishCount: Int? = nil
+    var skippedNonEnglishCount: Int { untranslatedNonEnglishCount ?? 0 }
     var currentTopic: MeetingTopic? { topics.last }
 
     /// A damaged or obsolete derived cache must never prevent a recording
@@ -95,6 +97,7 @@ struct MeetingNotes: Codable, Hashable, Sendable {
             notes = MeetingNotes()
         }
         notes.english = english
+        let nonEnglishMeeting = meeting.isNonEnglishLanguage
         for segment in meeting.segments.dropFirst(notes.processed) {
             if Task.isCancelled { break }
             // An uncertain word can reverse a decision, change a date or suggest
@@ -102,10 +105,22 @@ struct MeetingNotes: Codable, Hashable, Sendable {
             // confirmed. It must not silently supersede a reliable earlier item.
             if !segment.needsReview {
                 let body = segment.displayText(englishOnly: english)
-                // Legacy recordings can contain an entire monologue in one saved row.
-                let statements = TranscriptText.sentences(body).flatMap(NoteLanguage.statements)
-                for (i, text) in statements.enumerated() {
-                    notes.observe(text, index: i, segment: segment, speakers: meeting.speakers)
+                let untranslatedNonEnglish = nonEnglishMeeting && !segment.hasTranslation
+                if untranslatedNonEnglish {
+                    if !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        notes.untranslatedNonEnglishCount = (notes.untranslatedNonEnglishCount ?? 0) + 1
+                    }
+                    // Do not apply English decision/task/cancellation rules to untranslated
+                    // non-English text; keep sentences as neutral discussion points only.
+                    for (i, text) in TranscriptText.sentences(body).enumerated() {
+                        notes.observeUntranslated(text, index: i, segment: segment)
+                    }
+                } else {
+                    // Legacy recordings can contain an entire monologue in one saved row.
+                    let statements = TranscriptText.sentences(body).flatMap(NoteLanguage.statements)
+                    for (i, text) in statements.enumerated() {
+                        notes.observe(text, index: i, segment: segment, speakers: meeting.speakers)
+                    }
                 }
             }
             notes.processed += 1
@@ -113,6 +128,19 @@ struct MeetingNotes: Codable, Hashable, Sendable {
             notes.through = max(notes.through, segment.endTime)
         }
         return notes
+    }
+
+    private mutating func observeUntranslated(_ raw: String, index: Int, segment: TranscriptSegment) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 4 || text.count >= 16 else { return }
+        let key = "\(segment.id.uuidString)-\(index)"
+        let terms = TranscriptText.terms(text.lowercased())
+        let rank = min(3, words.count / 6)
+        let topic = updateTopic(text, segment: segment, terms: terms, rank: rank, continuation: false)
+        let change = MeetingNote.Change(segmentID: segment.id, sequence: processed, text: text,
+                                        owner: nil, deadline: nil, status: .active, assignedTask: nil)
+        items.append(MeetingNote(id: key, kind: .point, topic: topic, text: text, rank: rank, changes: [change]))
     }
 
     private mutating func observe(_ raw: String, index: Int, segment: TranscriptSegment, speakers: [SpeakerProfile]) {
@@ -128,18 +156,20 @@ struct MeetingNotes: Codable, Hashable, Sendable {
         let deadline = NoteLanguage.deadline(text)
         let recent = segment.startTime - through < 45
         let question = lower.hasSuffix("?") || lower.hasSuffix("？")
-        let proposal = NoteLanguage.proposal.test(lower)
+        let nonTask = NoteLanguage.nonTaskIdiom.test(lower)
+        let proposal = !nonTask && NoteLanguage.proposal.test(lower)
         let reported = NoteLanguage.reported.test(lower)
         let tentative = NoteLanguage.tentative.test(lower) || reported
         let decision = !question && !tentative && NoteLanguage.decision.test(lower)
         let revision = !question && !reported && NoteLanguage.revision.test(lower)
-        let commitment = !question && !tentative && !decision && NoteLanguage.commitment.test(lower)
+        let commitment = !question && !tentative && !decision && !nonTask && NoteLanguage.commitment.test(lower)
         let accepts = !question && !tentative && NoteLanguage.accepts.test(lower)
         let rejects = !question && !reported && NoteLanguage.rejects.test(lower)
         let answer = !question && !reported && NoteLanguage.answer.test(lower)
-        let assignment = !question && !tentative && NoteLanguage.assignment.test(lower)
-            ? NoteLanguage.assignee(text, speakers: speakers) : nil
-        let assigned = assignment?.id
+        let assignment = !question && !tentative && !decision && !nonTask && NoteLanguage.assignment.test(lower)
+            ? NoteLanguage.assigneeMatch(text, speakers: speakers) : nil
+        let assigned = assignment?.ownerID
+        let hasAssignment = assignment != nil
         let cancel = !tentative && NoteLanguage.cancel.test(lower)
         let done = !tentative && NoteLanguage.done.test(lower)
         let reference = NoteLanguage.reference.test(lower)
@@ -157,17 +187,45 @@ struct MeetingNotes: Codable, Hashable, Sendable {
                 let item = items[i]
                 guard item.active, item.kind == kind else { continue }
                 let overlap = TranscriptText.terms(item.text).intersection(terms)
-                if overlap.count >= 2 || (overlap.count == 1 && (revision || answer || rejects || decision || done || cancel || assigned != nil)) {
+                if overlap.count >= 2 || (overlap.count == 1 && (revision || answer || rejects || decision || done || assigned != nil)) {
                     return i
                 }
                 if recentMatch == nil && allowRecent && recent && items.count - i <= 2 { recentMatch = i }
             }
             return recentMatch
         }
+        func relatedActionForCancel() -> Int? {
+            // Require at least 2 meaningful shared content words to cancel an open task,
+            // OR same speaker + explicit anaphoric/task reference within a tight window.
+            // Prevents unrelated sentences sharing a single topic word (e.g. "budget")
+            // from cancelling an open task.
+            let isAnaphoric = NoteLanguage.anaphoricCancel.test(lower)
+            let namesTask = NoteLanguage.taskNoun.test(lower)
+            var recentAnaphoricMatch: Int?
+            for i in items.indices.reversed() {
+                let item = items[i]
+                guard item.active, item.kind == .action else { continue }
+                let overlap = TranscriptText.terms(item.text).intersection(terms)
+                if overlap.count >= 2 {
+                    return i
+                }
+                let sameSpeaker = owner != nil && item.latest.owner == owner
+                let tightWindow = recent && (items.count - i <= 2)
+                if sameSpeaker && tightWindow {
+                    if namesTask && overlap.count >= 1 {
+                        return i
+                    }
+                    if recentAnaphoricMatch == nil && isAnaphoric {
+                        recentAnaphoricMatch = i
+                    }
+                }
+            }
+            return recentAnaphoricMatch
+        }
 
         var priorQuestion: Int?
         let shortDate = deadline != nil && words.count <= 4 && !question && !revision && !commitment
-        if !question && !tentative && (answer || accepts || commitment || decision || assigned != nil || shortDate) {
+        if !question && !tentative && (answer || accepts || commitment || decision || hasAssignment || shortDate) {
             priorQuestion = related(.question, allowRecent: answer || accepts || shortDate)
             if shortDate, let i = priorQuestion, !NoteLanguage.dateQuestion.test(items[i].text.lowercased()) {
                 priorQuestion = nil
@@ -189,15 +247,21 @@ struct MeetingNotes: Codable, Hashable, Sendable {
             items[i].changes.append(change(.cancelled))
             return
         }
-        if !question && !tentative && !decision && (cancel || done || revision || commitment || assigned != nil),
+        if !question && !tentative && !decision && cancel,
+           let i = relatedActionForCancel() {
+            let old = items[i].latest
+            items[i].changes.append(change(.cancelled, assigned ?? old.owner, deadline ?? old.deadline))
+            return
+        }
+        if !question && !tentative && !decision && !cancel && (done || revision || commitment || assigned != nil),
            let i = related(.action, allowRecent: reference || lower == "done." || lower == "done") {
             let old = items[i].latest
             let sameOwner = old.owner == (assigned ?? owner)
             let takeOver = revision && NoteLanguage.takeOver.test(lower)
             let sameTask = TranscriptText.terms(items[i].text).intersection(terms).count >= 2
-            if cancel || (done && (sameOwner || reference)) || (revision && (deadline != nil || assigned != nil || commitment || takeOver))
+            if (done && (sameOwner || reference)) || (revision && (deadline != nil || assigned != nil || commitment || takeOver))
                 || (sameTask && sameOwner && commitment) {
-                let status: MeetingNote.Status = cancel ? .cancelled : (done ? .completed : .active)
+                let status: MeetingNote.Status = done ? .completed : .active
                 items[i].changes.append(change(status, assigned ?? ((commitment || takeOver) ? owner : old.owner), deadline ?? old.deadline))
                 return
             }
@@ -218,9 +282,9 @@ struct MeetingNotes: Codable, Hashable, Sendable {
             if revision, let i = related(.decision, allowRecent: reference) {
                 items[i].changes.append(change(.superseded))
             }
-        } else if commitment || assigned != nil || (accepts && priorQuestion != nil) {
+        } else if commitment || hasAssignment || (accepts && priorQuestion != nil) {
             kind = .action
-            actionOwner = assigned ?? (NoteLanguage.collective.test(lower) ? nil : owner)
+            actionOwner = assigned ?? ((hasAssignment || NoteLanguage.collective.test(lower)) ? nil : owner)
             if accepts, let i = priorQuestion {
                 let request = items[i]
                 body = request.text
@@ -302,11 +366,14 @@ private enum NoteLanguage {
     static let takeOver = try! NSRegularExpression(pattern: #"\bi(?:'ll| will| can) take (?:over|it|that)\b"#)
     static let greeting = try! NSRegularExpression(pattern: #"^(?:thank(?:s| you) (?:everyone|for joining)|(?:good )?morning[!,]?(?: everyone)?[.!]*$|(?:hello|welcome) everyone[.!]*$)"#)
     static let negation = try! NSRegularExpression(pattern: #"\b(?:not|never|neither|no|denied|denies|n't)\b"#)
-    static let assignment = try! NSRegularExpression(pattern: #"\b(?:will|is going to|agreed to|takes? over|owns?)\b|'ll\b"#)
+    static let assignment = try! NSRegularExpression(pattern: #"\b(?:will|is going to|are going to|agreed to|takes? over|owns?|needs? to)\b|'ll\b|,\s*please\b"#)
     static let reference = try! NSRegularExpression(pattern: #"\b(?:that|this|it|those|the deadline|the due date|the plan|never mind)\b"#)
+    static let anaphoricCancel = try! NSRegularExpression(pattern: #"\b(?:(?:cancel|scrap|drop|skip|forget)\s+(?:that|this|it)|(?:that|this|it)(?:'s| is| was)?\s+(?:cancelled|canceled|scrapped|off)|never\s+mind|(?:don't|do not|no longer)\s+need\s+to(?:\s+do\s+(?:that|this|it))?|won't\s+be\s+(?:doing|sending)\s+(?:that|this|it))\b"#)
+    static let taskNoun = try! NSRegularExpression(pattern: #"\b(?:task|action(?: item)?|todo|to-do|follow-up)\b"#)
     static let agreement = try! NSRegularExpression(pattern: #"^(?:yes|agreed|approved|let's do (?:it|that)|sounds good)[.!]*$"#)
     static let decision = try! NSRegularExpression(pattern: #"\b(?:we|i|the team|everyone|the group) (?:have |has |also |just |finally )*(?:decided|agreed|approved|chose|settled on|voted|confirmed|resolved)\b|^(?:decision|agreed (?:on|to)|approved (?:the|a)|final decision|we're going with)\b"#)
-    static let tentative = try! NSRegularExpression(pattern: #"\b(?:maybe|perhaps|might|could|should|would|if|unless|suggest(?:ed|ion)?|propos(?:al|e|ed)|haven't decided|not decided|no decision|didn't decide|not agreed|not sure|probably|i think|we think)\b"#)
+    static let tentative = try! NSRegularExpression(pattern: #"\b(?:maybe|perhaps|might|could|should|would|if|unless|suggest(?:ed|ion)?|propos(?:al|e|ed)|not sure|unsure|uncertain|unlikely|not convinced|hardly|probably|i think|we think|don't think|do not think|didn't think|doesn't think|don't believe|do not believe|didn't believe|doubt(?:ful|ed|ing)?|(?:haven't|have not|hasn't|has not|didn't|did not|never|not|not yet)\s+(?:really\s+)?(?:decided|decide|agreed|agree|approved|approve|chosen|chose|settled|settle|voted|vote|confirmed|confirm|resolved|resolve)|no (?:final )?(?:decision|agreement|approval|consensus)|nothing (?:was |has been |is )?(?:decided|agreed|approved|settled|confirmed|resolved)|(?:decided|agreed|approved|settled|confirmed|resolved)\s+(?:on\s+|to\s+)?(?:nothing|zero)|(?:don't|do not|didn't|did not|haven't|have not|never)\b[^.?!]*\b(?:decided|agreed|approved|settled|confirmed|resolved)\s+(?:on\s+|to\s+)?anything)\b"#)
+    static let nonTaskIdiom = try! NSRegularExpression(pattern: #"(?:^|[,.!]\s+|^and |^then |^yes, |^okay, )(?:(?:i|we)(?:'ll| will| am going to| are going to)\s+(?:be\b|see\b|have to (?:see|think|wait|check back)\b|think about\b|wait and see\b)|let's see\b|we'll see\b|i'll see\b|have to see\b)|\b(?:be right back|will see\b|we'll see\b|let's see\b|i'll have to think\b|will have to (?:see|think)\b)\b"#)
     static let reported = try! NSRegularExpression(pattern: #"\b(?:said|reported|claimed|told|quoted|described|portrayed|says|according to)\b|[“”"]"#)
     static let commitment = try! NSRegularExpression(pattern: #"(?:^|[,.!]\s+|^and |^then |^yes, |^okay, )(?:i|we)(?:'ll| will| am going to| are going to| commit to| promise to| can take| can handle| can check| can send| can follow up)\b(?!\s+(?:not|never|be able to decide|need to discuss))|^(?:action item|todo|to-do|follow-up):"#)
     static let collective = try! NSRegularExpression(pattern: #"^(?:(?:yes|okay|no|and|actually)[, ]+)?(?:we\b|action item|todo|to-do|follow-up)"#)
@@ -330,15 +397,120 @@ private enum NoteLanguage {
         return String(text[range])
     }
 
-    static func assignee(_ text: String, speakers: [SpeakerProfile]) -> (id: UUID, task: String)? {
-        let matches = speakers.compactMap { speaker -> (UUID, String)? in
+    struct AssignmentMatch {
+        let ownerID: UUID?
+        let task: String?
+    }
+
+    private static let nonPersonStarters = Set([
+        "the", "this", "that", "these", "those", "it", "there", "here", "we", "they", "you", "he", "she",
+        "someone", "somebody", "anyone", "anybody", "everyone", "everybody", "nobody", "nothing", "everything",
+        "something", "what", "which", "who", "where", "when", "why", "how", "maybe", "perhaps", "actually",
+        "however", "also", "then", "now", "still", "just", "only", "all", "both", "each", "some", "many",
+        "most", "no", "not", "yes", "sure", "okay", "well", "first", "second", "next", "last", "today",
+        "tomorrow", "yesterday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+        "november", "december", "team", "company", "system", "server", "app", "product", "design", "code",
+        "budget", "project", "meeting", "call", "client", "customer", "release", "launch"
+    ])
+
+    private static let nonActionWillPrefix = try! NSRegularExpression(
+        pattern: #"^(?:not|never|be|see|know|think|wait|hear|understand|feel|stay|have to (?:see|think|wait)|need to discuss)\b"#
+    )
+    private static let nonActionNeedsToPrefix = try! NSRegularExpression(
+        pattern: #"^(?:not|never|be|see|know|think|wait|hear|understand|feel|stay|get|have|discuss|consider|decide)\b"#
+    )
+    private static let nonActionPleasePrefix = try! NSRegularExpression(
+        pattern: #"^(?:wait|hold|note|see|be|listen|stop|excuse|pardon|don't|do not|never|let|know|remember|feel)\b"#
+    )
+
+    private static func isValidActionTail(_ tail: String, rejecting pattern: NSRegularExpression, minWords: Int = 1) -> Bool {
+        let trimmed = tail.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,?!")))
+        let words = trimmed.split(whereSeparator: \.isWhitespace)
+        guard words.count >= minWords else { return false }
+        let lower = trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
+        return !pattern.test(lower)
+    }
+
+    static func assigneeMatch(_ text: String, speakers: [SpeakerProfile]) -> AssignmentMatch? {
+        // 1. Joint assignments: "Bob and Carol will...", "Bob and Carol are going to...", "Bob and Carol need to..."
+        let jointPattern = #"^(?:(?:actually|correction|instead)[,: ]+)?([A-Z][\p{L}'’-]{1,24})\s+and\s+([A-Z][\p{L}'’-]{1,24})\s+(?:will|are going to|agreed to|need to)\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: jointPattern),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let r1 = Range(match.range(at: 1), in: text),
+           let r2 = Range(match.range(at: 2), in: text),
+           let rTail = Range(match.range(at: 3), in: text) {
+            let n1 = String(text[r1]).lowercased()
+            let n2 = String(text[r2]).lowercased()
+            let tail = String(text[rTail])
+            if !nonPersonStarters.contains(n1) && !nonPersonStarters.contains(n2)
+                && isValidActionTail(tail, rejecting: nonActionWillPrefix) {
+                return AssignmentMatch(ownerID: nil, task: nil)
+            }
+        }
+
+        // 2. Known identified speakers: "<Speaker> will / 'll / is going to / agreed to / takes over / owns / needs to / , please ..."
+        let matches = speakers.compactMap { speaker -> AssignmentMatch? in
             guard speaker.isUnidentified != true else { return nil }
             let name = NSRegularExpression.escapedPattern(for: speaker.label)
-            let pattern = #"^(?:(?:actually|correction|instead)[,: ]+)?\#(name)(?: will|['’]ll| is going to| agreed to| takes? over| owns?)\b(?!\s+(?:not|never))"#
-            guard let range = text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else { return nil }
-            return (speaker.id, String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces))
+            let directPattern = #"^(?:(?:actually|correction|instead)[,: ]+)?\#(name)(?: will|['’]ll| is going to| agreed to| takes? over| owns?)\s+(.+)$"#
+            if let regex = try? NSRegularExpression(pattern: directPattern, options: .caseInsensitive),
+               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let rTail = Range(match.range(at: 1), in: text) {
+                let tail = String(text[rTail]).trimmingCharacters(in: .whitespaces)
+                if isValidActionTail(tail, rejecting: nonActionWillPrefix) {
+                    return AssignmentMatch(ownerID: speaker.id, task: tail)
+                }
+            }
+            let needsPattern = #"^(?:(?:actually|correction|instead)[,: ]+)?\#(name)\s+needs\s+to\s+(.+)$"#
+            if let regex = try? NSRegularExpression(pattern: needsPattern, options: .caseInsensitive),
+               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let rTail = Range(match.range(at: 1), in: text) {
+                let tail = String(text[rTail]).trimmingCharacters(in: .whitespaces)
+                if isValidActionTail(tail, rejecting: nonActionNeedsToPrefix) {
+                    return AssignmentMatch(ownerID: speaker.id, task: tail)
+                }
+            }
+            let pleasePattern = #"^(?:(?:actually|correction|instead)[,: ]+)?\#(name),\s*please\s+(.+)$"#
+            if let regex = try? NSRegularExpression(pattern: pleasePattern, options: .caseInsensitive),
+               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let rTail = Range(match.range(at: 1), in: text) {
+                let tail = String(text[rTail]).trimmingCharacters(in: .whitespaces)
+                if isValidActionTail(tail, rejecting: nonActionPleasePrefix, minWords: 2) {
+                    return AssignmentMatch(ownerID: speaker.id, task: tail)
+                }
+            }
+            return nil
         }
-        return matches.count == 1 ? matches.first : nil
+        if matches.count == 1 { return matches[0] }
+        if matches.count > 1 { return nil }
+
+        // 3. External or unlinked named person: "Bob, please <action>" or "Bob needs to <action>"
+        let namedPleasePattern = #"^([A-Z][\p{L}'’-]{1,24}),\s*please\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: namedPleasePattern),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let rName = Range(match.range(at: 1), in: text),
+           let rTail = Range(match.range(at: 2), in: text) {
+            let name = String(text[rName]).lowercased()
+            let tail = String(text[rTail])
+            if !nonPersonStarters.contains(name) && isValidActionTail(tail, rejecting: nonActionPleasePrefix, minWords: 2) {
+                return AssignmentMatch(ownerID: nil, task: nil)
+            }
+        }
+
+        let namedNeedsPattern = #"^([A-Z][\p{L}'’-]{1,24})\s+needs\s+to\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: namedNeedsPattern),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let rName = Range(match.range(at: 1), in: text),
+           let rTail = Range(match.range(at: 2), in: text) {
+            let name = String(text[rName]).lowercased()
+            let tail = String(text[rTail])
+            if !nonPersonStarters.contains(name) && isValidActionTail(tail, rejecting: nonActionNeedsToPrefix) {
+                return AssignmentMatch(ownerID: nil, task: nil)
+            }
+        }
+
+        return nil
     }
 }
 

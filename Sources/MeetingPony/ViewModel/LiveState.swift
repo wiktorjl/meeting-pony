@@ -28,49 +28,108 @@ final class LevelAccumulator: @unchecked Sendable {
     }
 }
 
+/// Whole-second clock state, updated at 1 Hz so lightweight status views (such as the menu bar)
+/// do not redraw at the 20 Hz meter tick rate.
+@MainActor
+final class LiveClock: ObservableObject {
+    @Published private(set) var wholeSeconds: Int = 0
+
+    func update(elapsedSeconds: TimeInterval) {
+        let next = max(0, Int(elapsedSeconds))
+        if next != wholeSeconds {
+            wholeSeconds = next
+        }
+    }
+
+    func reset() {
+        if wholeSeconds != 0 {
+            wholeSeconds = 0
+        }
+    }
+}
+
 /// High-frequency meter/clock state, isolated from `MeetingController` so 20 Hz meter updates
 /// re-render only the tiny meter views instead of the whole window.
 @MainActor
 final class LiveMeters: ObservableObject {
     static let waveformLength = 28
+    static let silenceThresholdSeconds: TimeInterval = 15
 
     @Published private(set) var remoteLevel: Float = 0
     @Published private(set) var micLevel: Float = 0
     @Published private(set) var waveform: [Float] = Array(repeating: 0.05, count: LiveMeters.waveformLength)
-    @Published var elapsedSeconds: TimeInterval = 0
+    @Published private(set) var remoteWaveform: [Float] = Array(repeating: 0.05, count: LiveMeters.waveformLength)
+    @Published private(set) var micWaveform: [Float] = Array(repeating: 0.05, count: LiveMeters.waveformLength)
+    @Published private(set) var isMicrophoneSilent: Bool = false
+    @Published var elapsedSeconds: TimeInterval = 0 {
+        didSet {
+            clock.update(elapsedSeconds: elapsedSeconds)
+        }
+    }
     @Published var demoProgress: Double? = nil
 
+    let clock = LiveClock()
     let remoteAccumulator = LevelAccumulator()
     let micAccumulator = LevelAccumulator()
 
     private var timer: Timer?
     private var clockStart: TimeInterval?
+    private var trackRemoteInput = true
+    private var trackMicInput = false
     private var waitingForRemoteSince: TimeInterval?
+    private var micSilentSince: TimeInterval?
+
     var waitingForRemoteAudio: Bool {
-        guard let waitingForRemoteSince else { return false }
-        return elapsedSeconds - waitingForRemoteSince >= 15
+        guard trackRemoteInput, let waitingForRemoteSince else { return false }
+        return elapsedSeconds - waitingForRemoteSince >= Self.silenceThresholdSeconds
     }
+
+    var waitingForMicAudio: Bool { isMicrophoneSilent }
+
     /// When false, `elapsedSeconds` is driven externally (e.g. by file playback progress).
     private var wallClockDriven = true
 
-    func start(wallClock: Bool) {
+    func start(wallClock: Bool, trackRemote: Bool = true, trackMicSilence: Bool = false) {
         stop()
         elapsedSeconds = 0
         wallClockDriven = wallClock
-        resume()
+        trackRemoteInput = trackRemote
+        trackMicInput = trackMicSilence
+        resume(trackMicSilence: trackMicSilence)
     }
 
-    func resume() {
+    func resume(trackMicSilence: Bool? = nil) {
         guard timer == nil else { return }
+        if let trackMicSilence {
+            trackMicInput = trackMicSilence
+        }
         remoteAccumulator.reset()
         micAccumulator.reset()
-        waitingForRemoteSince = elapsedSeconds
+        waitingForRemoteSince = trackRemoteInput ? elapsedSeconds : nil
+        micSilentSince = trackMicInput ? elapsedSeconds : nil
+        setMicrophoneSilent(false)
         if wallClockDriven { clockStart = ProcessInfo.processInfo.systemUptime - elapsedSeconds }
         let t = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    func setTrackingInputs(remote: Bool, mic: Bool) {
+        trackRemoteInput = remote
+        trackMicInput = mic
+        if !remote {
+            waitingForRemoteSince = nil
+        } else if waitingForRemoteSince == nil && timer != nil {
+            waitingForRemoteSince = elapsedSeconds
+        }
+        if !mic {
+            micSilentSince = nil
+            setMicrophoneSilent(false)
+        } else if micSilentSince == nil && timer != nil {
+            micSilentSince = elapsedSeconds
+        }
     }
 
     func stop() {
@@ -81,27 +140,74 @@ final class LiveMeters: ObservableObject {
         timer?.invalidate()
         timer = nil
         waitingForRemoteSince = nil
+        micSilentSince = nil
+        setMicrophoneSilent(false)
         remoteLevel = 0
         micLevel = 0
-        waveform = Array(repeating: 0.05, count: Self.waveformLength)
+        let baseline = Array(repeating: Float(0.05), count: Self.waveformLength)
+        waveform = baseline
+        remoteWaveform = baseline
+        micWaveform = baseline
+    }
+
+    private func setMicrophoneSilent(_ silent: Bool) {
+        if isMicrophoneSilent != silent {
+            isMicrophoneSilent = silent
+        }
     }
 
     private func tick() {
+        sampleTick()
+    }
+
+    /// Processes one meter sample step. Exposed internally so tests can drive ticks deterministically.
+    func sampleTick(at explicitElapsed: TimeInterval? = nil) {
+        if let explicitElapsed {
+            elapsedSeconds = explicitElapsed
+        } else if let start = clockStart {
+            elapsedSeconds = ProcessInfo.processInfo.systemUptime - start
+        }
+
         let r = remoteAccumulator.take()
         let m = micAccumulator.take()
         if r > 0 { waitingForRemoteSince = nil }
+
+        if trackMicInput {
+            if m > 0 {
+                micSilentSince = nil
+                setMicrophoneSilent(false)
+            } else {
+                if micSilentSince == nil {
+                    micSilentSince = elapsedSeconds
+                }
+                if let since = micSilentSince,
+                   elapsedSeconds - since >= Self.silenceThresholdSeconds {
+                    setMicrophoneSilent(true)
+                }
+            }
+        } else {
+            micSilentSince = nil
+            setMicrophoneSilent(false)
+        }
+
         // Fast attack, ~150 ms release
         remoteLevel = r >= remoteLevel ? r : max(r, remoteLevel * 0.6)
         micLevel = m >= micLevel ? m : max(m, micLevel * 0.6)
+
+        var rw = remoteWaveform
+        rw.removeFirst()
+        rw.append(max(0.05, min(1.0, remoteLevel)))
+        remoteWaveform = rw
+
+        var mw = micWaveform
+        mw.removeFirst()
+        mw.append(max(0.05, min(1.0, micLevel)))
+        micWaveform = mw
 
         var w = waveform
         w.removeFirst()
         w.append(max(0.05, min(1.0, max(remoteLevel, micLevel))))
         waveform = w
-
-        if let start = clockStart {
-            elapsedSeconds = ProcessInfo.processInfo.systemUptime - start
-        }
     }
 }
 

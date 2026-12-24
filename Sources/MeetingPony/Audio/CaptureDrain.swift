@@ -31,8 +31,10 @@ final class CaptureDrain: @unchecked Sendable {
     let ring: CaptureRing
     /// No packets for this long counts as an interruption.
     let stallAfter: TimeInterval
-    /// The longest gap filled with silence.
-    let maxGap: TimeInterval = 60
+    /// Minimum genuine gap (discontinuity or session change) filled with silence.
+    private let discontinuityGapThreshold: TimeInterval = 0.003
+    /// Cumulative host-time drift tolerated within a contiguous sample stream before resyncing.
+    private let contiguousDriftThreshold: TimeInterval = 0.05
 
     private let queue: DispatchQueue
     private let resampler = StreamingAudioResampler()
@@ -40,8 +42,9 @@ final class CaptureDrain: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var onAudio: (@Sendable (CapturedAudio) -> Void)?
     private var onStall: (@Sendable (Bool) -> Void)?
-    private var previous: (session: Int, nextSampleTime: Double, endTime: TimeInterval)?
+    private var previous: (session: Int, sampleRate: Double, nextSampleTime: Double, endTime: TimeInterval)?
     private var lastPacketAt: TimeInterval = 0
+    private var stallArmed = true
     private var stalled = false
 
     init(ring: CaptureRing, label: String, stallAfter: TimeInterval = 2) {
@@ -50,26 +53,48 @@ final class CaptureDrain: @unchecked Sendable {
         self.queue = DispatchQueue(label: label, qos: .userInitiated)
     }
 
-    /// Starts delivering on the drain's queue every 10 ms. A new start begins a new timeline:
-    /// nothing is inserted for the time before it (a pause is left out of the recording).
-    /// `onStall` gets true when audio stops arriving and false when it comes back.
+    /// Starts delivering on the drain's queue every 10 ms. A new start discards any leftover packets
+    /// from a previous session and begins a fresh timeline: nothing is inserted for the time before it
+    /// (a pause is left out of the recording). `onStall` gets true when audio stops arriving and false
+    /// when it comes back. Pass `armStallTimer: false` when starting before `AudioDeviceStart` and
+    /// call `armStallTimer()` once device startup completes.
     func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
                onStall: @escaping @Sendable (Bool) -> Void,
-               timer runsTimer: Bool = true) {
+               timer runsTimer: Bool = true,
+               armStallTimer: Bool = true) {
         queue.sync {
-            self.timer?.cancel()
-            self.onAudio = onAudio
-            self.onStall = onStall
-            previous = nil
-            stalled = false
-            lastPacketAt = ProcessInfo.processInfo.systemUptime
-            resampler.reset()
-            guard runsTimer else { return }
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + .milliseconds(10), repeating: .milliseconds(10), leeway: .milliseconds(2))
-            timer.setEventHandler { [weak self] in self?.tick(now: ProcessInfo.processInfo.systemUptime) }
-            timer.resume()
-            self.timer = timer
+            startOnQueue(onAudio: onAudio, onStall: onStall, runsTimer: runsTimer, armStallTimer: armStallTimer)
+        }
+    }
+
+    /// Async version of `start(...)` that does not block the caller thread.
+    func startAsync(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+                    onStall: @escaping @Sendable (Bool) -> Void,
+                    timer runsTimer: Bool = true,
+                    armStallTimer: Bool = true) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.startOnQueue(onAudio: onAudio, onStall: onStall, runsTimer: runsTimer, armStallTimer: armStallTimer)
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Arms stall detection after `AudioDeviceStart` completes, resetting the stall clock to `now`.
+    func armStallTimer(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        queue.async { [weak self] in
+            guard let self, self.onAudio != nil else { return }
+            self.stallArmed = true
+            if !self.stalled {
+                self.lastPacketAt = now
+            }
+        }
+    }
+
+    /// Temporarily disarms stall detection while a device is being torn down and restarted.
+    func disarmStallTimer() {
+        queue.async { [weak self] in
+            self?.stallArmed = false
         }
     }
 
@@ -77,17 +102,56 @@ final class CaptureDrain: @unchecked Sendable {
     /// last few milliseconds of a recording still arrive.
     func stop() {
         queue.sync {
-            timer?.cancel()
-            timer = nil
-            deliverPending()
-            onAudio = nil
-            onStall = nil
+            stopOnQueue()
+        }
+    }
+
+    /// Async version of `stop()` that does not block the caller thread.
+    func stopAsync() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.stopOnQueue()
+                continuation.resume()
+            }
         }
     }
 
     /// Delivers waiting packets and checks for a stall, as the timer does. For tests.
     func poll(now: TimeInterval) {
         queue.sync { tick(now: now) }
+    }
+
+    private func startOnQueue(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
+                              onStall: @escaping @Sendable (Bool) -> Void,
+                              runsTimer: Bool,
+                              armStallTimer: Bool) {
+        self.timer?.cancel()
+        self.timer = nil
+        ring.discardPending()
+        self.onAudio = onAudio
+        self.onStall = onStall
+        previous = nil
+        stalled = false
+        stallArmed = armStallTimer
+        lastPacketAt = ProcessInfo.processInfo.systemUptime
+        resampler.reset()
+        guard runsTimer else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(10), repeating: .milliseconds(10), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in self?.tick(now: ProcessInfo.processInfo.systemUptime) }
+        timer.resume()
+        self.timer = timer
+    }
+
+    private func stopOnQueue() {
+        timer?.cancel()
+        timer = nil
+        deliverPending()
+        onAudio = nil
+        onStall = nil
+        previous = nil
+        stalled = false
+        stallArmed = false
     }
 
     private func tick(now: TimeInterval) {
@@ -97,7 +161,7 @@ final class CaptureDrain: @unchecked Sendable {
                 stalled = false
                 onStall?(false)
             }
-        } else if !stalled, onAudio != nil, now - lastPacketAt > stallAfter {
+        } else if stallArmed, !stalled, onAudio != nil, now - lastPacketAt > stallAfter {
             stalled = true
             onStall?(true)
         }
@@ -111,23 +175,68 @@ final class CaptureDrain: @unchecked Sendable {
     private func deliver(_ samples: UnsafeBufferPointer<Float>, _ packet: CaptureRing.Packet) {
         guard let onAudio, let source = samples.baseAddress, !samples.isEmpty, packet.sampleRate > 0 else { return }
         let start = Self.seconds(hostTime: packet.cycleHostTime) + Double(packet.cycleOffset) / packet.sampleRate
+        let duration = Double(samples.count) / packet.sampleRate
+        let nextEndTime: TimeInterval
+
         if let previous {
-            // The clock shows every gap: lost cycles, a device restarting its IO (a rate change
-            // restarts sample time), or the move to another device or a recreated tap. Within one
-            // device, sample time also shows lost audio exactly.
-            var gap = start - previous.endTime
-            if packet.session == previous.session {
-                let missing = packet.sampleTime - previous.nextSampleTime
-                if missing.isFinite, missing >= 1 { gap = max(gap, missing / packet.sampleRate) }
+            if packet.session == previous.session && packet.sampleRate == previous.sampleRate {
+                let sampleDelta = packet.sampleTime - previous.nextSampleTime
+                if sampleDelta.isFinite {
+                    if abs(sampleDelta) < 1 {
+                        // Contiguous sample stream: trust sample time and ignore small host-time
+                        // jitter so 1–3 ms callback jitter never ratchets false silence. Only
+                        // resync if cumulative drift exceeds the drift threshold.
+                        let drift = start - previous.endTime
+                        if drift > contiguousDriftThreshold {
+                            deliverSilence(seconds: drift, from: previous.endTime, to: onAudio)
+                            nextEndTime = start + duration
+                        } else if drift < -contiguousDriftThreshold {
+                            nextEndTime = start + duration
+                        } else {
+                            nextEndTime = previous.endTime + duration
+                        }
+                    } else if sampleDelta >= 1 {
+                        // Genuine dropped frames within the same session.
+                        let gap = max(start - previous.endTime, sampleDelta / packet.sampleRate)
+                        if gap > discontinuityGapThreshold {
+                            deliverSilence(seconds: gap, from: start - gap, to: onAudio)
+                            nextEndTime = start + duration
+                        } else {
+                            nextEndTime = previous.endTime + duration
+                        }
+                    } else {
+                        // Sample time jumped backwards (device restarted IO on the same session).
+                        let gap = start - previous.endTime
+                        if gap > discontinuityGapThreshold {
+                            deliverSilence(seconds: gap, from: start - gap, to: onAudio)
+                        }
+                        nextEndTime = start + duration
+                    }
+                } else {
+                    // No valid sample time from the device: tolerate small host-time jitter.
+                    let drift = start - previous.endTime
+                    if drift > contiguousDriftThreshold {
+                        deliverSilence(seconds: drift, from: previous.endTime, to: onAudio)
+                        nextEndTime = start + duration
+                    } else if drift < -contiguousDriftThreshold {
+                        nextEndTime = start + duration
+                    } else {
+                        nextEndTime = previous.endTime + duration
+                    }
+                }
             } else {
+                // Moved to another device, recreated tap, or stream sample rate changed.
                 resampler.reset()
+                let gap = start - previous.endTime
+                if gap > discontinuityGapThreshold {
+                    deliverSilence(seconds: gap, from: start - gap, to: onAudio)
+                }
+                nextEndTime = start + duration
             }
-            if gap > 0.003 {
-                let filled = min(gap, maxGap)
-                deliverSilence(seconds: filled, from: start - filled, to: onAudio)
-            }
+        } else {
+            nextEndTime = start + duration
         }
-        previous = (packet.session, packet.sampleTime + Double(samples.count), start + Double(samples.count) / packet.sampleRate)
+        previous = (packet.session, packet.sampleRate, packet.sampleTime + Double(samples.count), nextEndTime)
 
         guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: packet.sampleRate, channels: 1, interleaved: false),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
@@ -140,6 +249,7 @@ final class CaptureDrain: @unchecked Sendable {
     }
 
     private func deliverSilence(seconds: TimeInterval, from time: TimeInterval, to onAudio: @Sendable (CapturedAudio) -> Void) {
+        guard seconds.isFinite, seconds > 0 else { return }
         var remaining = Int((seconds * resampler.targetSampleRate).rounded())
         var start = time
         while remaining > 0 {

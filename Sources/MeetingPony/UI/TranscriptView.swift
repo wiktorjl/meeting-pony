@@ -17,9 +17,8 @@ struct TranscriptView: View {
     @State private var editingSegmentID: UUID?
     @State private var filteredSpeakerID: UUID?
     @State private var followLive = true
-    @State private var userIsScrolling = false
-    @State private var scrollPosition = ScrollPosition(edge: .top)
-    @State private var lastProgrammaticScrollAt: Date = .distantPast
+    @State private var scrollState = TranscriptScrollState()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var paused: Bool { isLive && controller.phase.isPaused }
 
     private var displayedSegments: [TranscriptSegment] {
@@ -63,8 +62,12 @@ struct TranscriptView: View {
                     if let filteredID = filteredSpeakerID,
                        let filteredSpeaker = meeting.speaker(for: filteredID) {
                         SpeakerFilterNotice(speaker: filteredSpeaker) {
-                            withAnimation(.easeOut(duration: 0.14)) {
+                            if reduceMotion {
                                 filteredSpeakerID = nil
+                            } else {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    filteredSpeakerID = nil
+                                }
                             }
                         }
                         .padding(.bottom, 8)
@@ -138,15 +141,16 @@ struct TranscriptView: View {
                         }
                     }
 
-                    Color.clear.frame(height: 18).id(Self.bottomID)
+                    Color.clear
+                        .frame(height: 18)
+                        .padding(.bottom, 12)
+                        .id(Self.bottomID)
                 }
                 .frame(maxWidth: isCompact ? .infinity : 760, alignment: .leading)
                 .padding(.horizontal, isCompact ? 10 : 18)
                 .padding(.top, isCompact ? 8 : 14)
-                .padding(.bottom, 12)
                 .frame(maxWidth: .infinity)
             }
-            .scrollPosition($scrollPosition)
             .background(AppTheme.surfacePrimary)
             .task(id: targetSegmentID) {
                 guard let target = targetSegmentID else { return }
@@ -156,12 +160,12 @@ struct TranscriptView: View {
                 if isLive { followLive = false }
                 await Task.yield()
                 guard !Task.isCancelled else { return }
-                lastProgrammaticScrollAt = Date()
+                scrollState.lastProgrammaticScrollAt = Date()
                 proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: 0.25))
                 try? await Task.sleep(for: .seconds(3))
             }
             .onScrollPhaseChange { _, phase in
-                userIsScrolling = phase == .interacting || phase == .tracking || phase == .decelerating
+                scrollState.userIsScrolling = phase == .interacting || phase == .tracking || phase == .decelerating
             }
             .onScrollGeometryChange(for: TranscriptScrollMetrics.self) { geo in
                 TranscriptScrollMetrics(
@@ -172,21 +176,21 @@ struct TranscriptView: View {
                 )
             } action: { old, new in
                 guard isLive else { return }
-                let recentlyProgrammatic = Date().timeIntervalSince(lastProgrammaticScrollAt) < 0.35
+                let recentlyProgrammatic = Date().timeIntervalSince(scrollState.lastProgrammaticScrollAt) < 0.35
                 let scrolledUp = new.offsetY < old.offsetY - 1.0
                 let scrolledDown = new.offsetY > old.offsetY + 1.0
                 let contentChanged = abs(new.contentHeight - old.contentHeight) >= 1.0
                 let contentGrew = new.contentHeight > old.contentHeight + 0.5
                 let viewportShrank = new.visibleHeight < old.visibleHeight - 1.0
 
-                if userIsScrolling && scrolledUp && !new.isAtBottom {
+                if scrollState.userIsScrolling && scrolledUp && !new.isAtBottom {
                     if followLive { followLive = false }
                 } else if !recentlyProgrammatic && !contentChanged && !viewportShrank && new.offsetY < old.offsetY - 6.0 && !new.isAtBottom {
                     if followLive { followLive = false }
-                } else if !followLive && new.isAtBottom && (userIsScrolling || scrolledDown) {
+                } else if !followLive && new.isAtBottom && (scrollState.userIsScrolling || scrolledDown) {
                     followLive = true
-                } else if followLive && !paused && !userIsScrolling && editingSegmentID == nil && !new.isAtBottom && (contentGrew || viewportShrank) {
-                    scrollToBottom(proxy)
+                } else if followLive && !paused && !scrollState.userIsScrolling && editingSegmentID == nil && !new.isAtBottom && (contentGrew || viewportShrank) {
+                    scheduleScrollToBottom(proxy)
                 }
             }
             .onAppear {
@@ -249,10 +253,10 @@ struct TranscriptView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.bottom, 12)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(.spring(response: 0.25, dampingFraction: 0.85), value: followLive)
+            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85), value: followLive)
         }
         .sheet(item: $editingSpeaker) { initial in
             if let speaker = meeting.speaker(for: initial.id) {
@@ -274,27 +278,36 @@ struct TranscriptView: View {
     }
 
     private func scheduleScrollToBottom(_ proxy: ScrollViewProxy) {
-        guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil && targetSegmentID == nil else { return }
+        guard isLive && !paused && followLive && !scrollState.userIsScrolling && editingSegmentID == nil && targetSegmentID == nil else { return }
+        guard !scrollState.scrollScheduled else { return }
+        scrollState.scrollScheduled = true
         DispatchQueue.main.async {
-            guard isLive && !paused && followLive && !userIsScrolling && editingSegmentID == nil && targetSegmentID == nil else { return }
+            scrollState.scrollScheduled = false
+            guard isLive && !paused && followLive && !scrollState.userIsScrolling && editingSegmentID == nil && targetSegmentID == nil else { return }
             scrollToBottom(proxy)
         }
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = false) {
-        lastProgrammaticScrollAt = Date()
-        if animated {
+        scrollState.lastProgrammaticScrollAt = Date()
+        if animated && !reduceMotion {
             withAnimation(.easeOut(duration: 0.2)) {
-                scrollPosition.scrollTo(edge: .bottom)
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
             }
         } else {
-            scrollPosition.scrollTo(edge: .bottom)
             proxy.scrollTo(Self.bottomID, anchor: .bottom)
         }
     }
 
     private static let bottomID = "transcript-bottom"
+}
+
+/// Non-observable reference box for scroll bookkeeping so timestamp and phase updates
+/// never trigger SwiftUI `TranscriptView.body` invalidation.
+private final class TranscriptScrollState {
+    var lastProgrammaticScrollAt: Date = .distantPast
+    var userIsScrolling = false
+    var scrollScheduled = false
 }
 
 private struct TranscriptScrollMetrics: Equatable {
@@ -330,6 +343,7 @@ private struct CompactMeetingHeader: View {
     @State private var isEditingTitle = false
     @State private var titleDraft = ""
     @FocusState private var titleFieldFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var totalTalkTime: TimeInterval {
         meeting.speakers.reduce(0) { $0 + $1.totalSpeakingSeconds }
@@ -456,8 +470,12 @@ private struct CompactMeetingHeader: View {
                             controller: controller,
                             meetingID: meeting.id,
                             onToggleFilter: {
-                                withAnimation(.easeOut(duration: 0.14)) {
+                                if reduceMotion {
                                     filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
+                                    }
                                 }
                             }
                         )
@@ -502,6 +520,7 @@ private struct CompactSpeakerStrip: View {
     let meeting: MeetingRecord
     @ObservedObject var controller: MeetingController
     @Binding var filteredSpeakerID: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var totalTalkTime: TimeInterval {
         meeting.speakers.reduce(0) { $0 + $1.totalSpeakingSeconds }
@@ -520,8 +539,12 @@ private struct CompactSpeakerStrip: View {
                             meetingID: meeting.id,
                             compact: true,
                             onToggleFilter: {
-                                withAnimation(.easeOut(duration: 0.14)) {
+                                if reduceMotion {
                                     filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
+                                    }
                                 }
                             }
                         )
@@ -844,6 +867,7 @@ private struct TranscriptRow: View {
     @State private var assigningSpeaker = false
     @State private var assignedName = ""
     @Environment(\.undoManager) private var undoManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var speakerColor: Color { speaker?.color ?? AppTheme.signalOrange }
 
     var body: some View {
@@ -942,8 +966,12 @@ private struct TranscriptRow: View {
             Text("Only this sentence will change. No voiceprint will be saved.")
         }
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.08)) {
+            if reduceMotion {
                 isHovered = hovering
+            } else {
+                withAnimation(.easeOut(duration: 0.08)) {
+                    isHovered = hovering
+                }
             }
         }
     }
@@ -1007,7 +1035,7 @@ private struct TranscriptRow: View {
                 }
                 .buttonStyle(.plain)
                 .help("Copy this line")
-                .transition(.opacity)
+                .transition(reduceMotion ? .identity : .opacity)
             }
         }
     }
@@ -1157,10 +1185,15 @@ private struct LiveCaptionsSection: View {
 
 private struct EnglishOnlyTogglePill: View {
     @Binding var isOn: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button {
-            withAnimation(.easeOut(duration: 0.12)) { isOn.toggle() }
+            if reduceMotion {
+                isOn.toggle()
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) { isOn.toggle() }
+            }
         } label: {
             HStack(spacing: 4) {
                 HardwareLED(color: AppTheme.signalOrange, isOn: isOn, size: 4.5)

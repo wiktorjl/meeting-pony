@@ -50,7 +50,25 @@ struct SpeakerEditor: View {
                 .onSubmit(save)
 
             if let loadError = library.loadError {
-                Text(loadError).font(.caption).foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(loadError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Move Aside & Start Over") {
+                        do {
+                            try controller.resetCorruptVoiceLibrary()
+                            error = nil
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                    .controlSize(.small)
+                    Text("Backs up the unreadable voice file aside so you can save and recognize voices again.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else if canRemember || hasSample {
                 if canRemember {
                     Toggle("Remember this voice", isOn: $remember)
