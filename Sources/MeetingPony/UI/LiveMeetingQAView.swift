@@ -401,7 +401,6 @@ struct LiveMeetingQAView: View {
             }
             .buttonStyle(HardwareKeyButtonStyle(variant: .orange))
             .disabled(sendDisabled)
-            .opacity(sendDisabled ? 0.42 : 1.0)
             .help("Send question (Return)")
         }
     }
@@ -471,9 +470,7 @@ struct MarkdownText: View {
         let line = raw.trimmingCharacters(in: .whitespaces)
 
         if line == "---" || line == "***" || line == "___" {
-            Rectangle()
-                .fill(AppTheme.hairline)
-                .frame(height: 1)
+            EtchedSeam(axis: .horizontal)
                 .padding(.vertical, 4)
         } else if line.hasPrefix("#") {
             let level = line.prefix { $0 == "#" }.count

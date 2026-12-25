@@ -553,29 +553,28 @@ private struct CompactSpeakerStrip: View {
 
     var body: some View {
         if !meeting.speakers.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(meeting.speakers) { speaker in
-                        SpeakerChipButton(
-                            speaker: speaker,
-                            totalTalkTime: totalTalkTime,
-                            isFiltered: filteredSpeakerID == speaker.id,
-                            controller: controller,
-                            meetingID: meeting.id,
-                            compact: true,
-                            onToggleFilter: {
-                                if reduceMotion {
+            SpeakerWrapLayout(spacing: 5) {
+                ForEach(meeting.speakers) { speaker in
+                    SpeakerChipButton(
+                        speaker: speaker,
+                        totalTalkTime: totalTalkTime,
+                        isFiltered: filteredSpeakerID == speaker.id,
+                        controller: controller,
+                        meetingID: meeting.id,
+                        compact: true,
+                        onToggleFilter: {
+                            if reduceMotion {
+                                filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
+                            } else {
+                                withAnimation(.easeOut(duration: 0.14)) {
                                     filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
-                                } else {
-                                    withAnimation(.easeOut(duration: 0.14)) {
-                                        filteredSpeakerID = (filteredSpeakerID == speaker.id) ? nil : speaker.id
-                                    }
                                 }
                             }
-                        )
-                    }
+                        }
+                    )
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, 8)
         }
     }
@@ -637,7 +636,7 @@ private struct MeetingTagsBar: View {
                         }
                     }
                 }
-                .foregroundStyle(overflowTagCount > 0 ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+                .foregroundStyle(overflowTagCount > 0 ? AppTheme.activeHighlight : AppTheme.inkSecondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3.5)
             }
@@ -722,7 +721,8 @@ private struct MeetingTagsBar: View {
                 Text("#\(tag.uppercased())")
                     .font(AppTheme.monoLabel(8, weight: .bold))
                     .tracking(0.4)
-                    .foregroundStyle(active ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+                    .foregroundStyle(active ? AppTheme.activeHighlight : AppTheme.inkSecondary)
+                    .lineLimit(1)
             }
             .buttonStyle(.plain)
 

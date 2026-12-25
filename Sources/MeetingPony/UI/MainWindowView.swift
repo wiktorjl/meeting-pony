@@ -334,11 +334,12 @@ struct MainWindowView: View {
                                     Text(detailTab == .summary ? "TRANSCRIPT" : "SUMMARY")
                                         .font(AppTheme.monoLabel(8, weight: .bold))
                                         .tracking(0.5)
-                                        .foregroundStyle(detailTab == .summary ? AppTheme.signalOrange : AppTheme.ledBlue)
+                                        .foregroundStyle(AppTheme.ledBlue)
                                         .padding(.horizontal, 5.5)
                                         .frame(height: 16)
                                 }
-                                .buttonStyle(HardwareKeyButtonStyle(variant: detailTab == .summary ? .active : .standard, cornerRadius: 2.5))
+                                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
+                                .help(detailTab == .summary ? "Show transcript" : "Show summary")
                             }
                             if selectedIsLive && controller.phase == .finalizing {
                                 WinampTelemetryBadge(text: "SAVING…", tint: AppTheme.inkSecondary)
@@ -725,7 +726,7 @@ struct MainWindowView: View {
         .padding(.vertical, 7)
         .background(
             LinearGradient(
-                colors: [Color(hex: "#282C36"), Color(hex: "#1F222A")],
+                colors: [AppTheme.controlDeckTop, AppTheme.controlDeckBottom],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -743,8 +744,11 @@ struct MainWindowView: View {
                 HardwareLED(color: AppTheme.signalOrange, isOn: floatOnTop, size: 4.5)
                 Image(systemName: floatOnTop ? "pin.fill" : "pin")
                     .font(.system(size: 8.5, weight: .bold))
+                Text("PIN")
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                    .tracking(0.6)
             }
-            .foregroundStyle(floatOnTop ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+            .foregroundStyle(floatOnTop ? AppTheme.activeHighlight : AppTheme.inkSecondary)
             .padding(.horizontal, 7)
             .frame(height: height)
         }
@@ -767,7 +771,7 @@ struct MainWindowView: View {
                     .font(AppTheme.monoLabel(8.5, weight: .bold))
                     .tracking(0.6)
             }
-            .foregroundStyle(Color(hex: "#FFA263"))
+            .foregroundStyle(AppTheme.activeHighlight)
             .padding(.horizontal, 7)
             .frame(height: height)
         }
@@ -800,7 +804,7 @@ struct MainWindowView: View {
                         )
                 }
             }
-            .foregroundStyle(isActive ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+            .foregroundStyle(isActive ? AppTheme.activeHighlight : AppTheme.inkSecondary)
             .padding(.horizontal, 8.5)
             .frame(height: 28)
         }
@@ -1784,7 +1788,7 @@ private struct CompactHeadOLED: View {
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3.5)
-                .background(Color(hex: "#040608"), in: RoundedRectangle(cornerRadius: 2))
+                .background(AppTheme.marqueeWell, in: RoundedRectangle(cornerRadius: 2))
                 .overlay(
                     RoundedRectangle(cornerRadius: 2)
                         .strokeBorder(AppTheme.oledBorderLight.opacity(0.28), lineWidth: 0.75)
@@ -2108,7 +2112,6 @@ private struct CompactQuickAskModule: View {
                     }
                     .buttonStyle(HardwareKeyButtonStyle())
                     .disabled(!canAsk)
-                    .opacity(canAsk ? 1 : 0.45)
                 }
             }
             .padding(6.5)
@@ -2170,7 +2173,6 @@ private struct ExpandedQuickAskDock: View {
                 }
                 .buttonStyle(HardwareKeyButtonStyle())
                 .disabled(!canAsk)
-                .opacity(canAsk ? 1 : 0.45)
             } else {
                 Button {
                     send(draft)
@@ -2278,7 +2280,7 @@ private struct SidebarTagFilterBar: View {
             Text(title)
                 .font(AppTheme.monoLabel(8, weight: .bold))
                 .tracking(0.4)
-                .foregroundStyle(isSelected ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+                .foregroundStyle(isSelected ? AppTheme.activeHighlight : AppTheme.inkSecondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
                 .background(

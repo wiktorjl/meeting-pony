@@ -169,7 +169,6 @@ struct SpeakerEditor: View {
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 2.5))
                 .disabled(!canSave)
-                .opacity(canSave ? 1 : 0.45)
             }
         }
         .onAppear {

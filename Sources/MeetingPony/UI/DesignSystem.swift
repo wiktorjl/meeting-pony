@@ -9,6 +9,7 @@ enum AppTheme {
     static let signalOrangeTop = Color(hex: "#FF8238")
     static let signalOrangeBottom = Color(hex: "#D94904")
     static let signalOrangeBorder = Color(hex: "#702400")
+    static let activeHighlight = Color(hex: "#FFA263")
     static let brandAccent = signalOrange
     static let recordingRed = signalOrange
 
@@ -25,8 +26,11 @@ enum AppTheme {
     static let moduleBottom = Color(hex: "#1C1F26")
     static let moduleBarTop = Color(hex: "#3E4350")
     static let moduleBarBottom = Color(hex: "#272B35")
+    static let controlDeckTop = Color(hex: "#282C36")
+    static let controlDeckBottom = Color(hex: "#1F222A")
     static let subBarTop = Color(hex: "#232730")
     static let subBarBottom = Color(hex: "#1A1D25")
+    static let marqueeWell = Color(hex: "#040608")
     static let moduleBorder = Color(hex: "#090B0E")
     static let bevelHighlightTop = Color.white.opacity(0.20)
     static let bevelHighlightLeft = Color.white.opacity(0.11)
@@ -627,14 +631,16 @@ struct HardwareKeyButtonStyle: ButtonStyle {
     var variant: Variant = .standard
     var cornerRadius: CGFloat = 3
     @State private var isHovered = false
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let pressed = configuration.isPressed
+        let pressed = configuration.isPressed && isEnabled
+        let hovered = isHovered && isEnabled
         configuration.label
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(fillGradient(pressed: pressed))
+                    .fill(fillGradient(pressed: pressed, hovered: hovered))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -655,30 +661,31 @@ struct HardwareKeyButtonStyle: ButtonStyle {
                     .strokeBorder(borderColor, lineWidth: 1)
             )
             .shadow(
-                color: pressed ? .clear : Color.black.opacity(0.6),
+                color: (pressed || !isEnabled) ? .clear : Color.black.opacity(0.6),
                 radius: 0,
                 x: 0,
                 y: pressed ? 0 : 1
             )
             .offset(y: pressed ? 0.5 : 0)
+            .opacity(isEnabled ? 1 : 0.42)
             .onHover { isHovered = $0 }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: isHovered)
     }
 
-    private func fillGradient(pressed: Bool) -> LinearGradient {
+    private func fillGradient(pressed: Bool, hovered: Bool) -> LinearGradient {
         switch variant {
         case .orange:
             if pressed {
                 return LinearGradient(colors: [AppTheme.signalOrangeBottom, AppTheme.signalOrange], startPoint: .top, endPoint: .bottom)
             }
-            let top = isHovered ? Color(hex: "#FF9048") : AppTheme.signalOrangeTop
+            let top = hovered ? Color(hex: "#FF9048") : AppTheme.signalOrangeTop
             return LinearGradient(colors: [top, AppTheme.signalOrangeBottom], startPoint: .top, endPoint: .bottom)
         case .active:
-            let top = pressed ? Color(hex: "#261E19") : (isHovered ? Color(hex: "#3B2D25") : Color(hex: "#332620"))
+            let top = pressed ? Color(hex: "#261E19") : (hovered ? Color(hex: "#3B2D25") : Color(hex: "#332620"))
             let bot = pressed ? Color(hex: "#2E241E") : Color(hex: "#221A16")
             return LinearGradient(colors: [top, bot], startPoint: .top, endPoint: .bottom)
         case .activeMint:
-            let top = pressed ? Color(hex: "#19261E") : (isHovered ? Color(hex: "#263B2F") : Color(hex: "#1F3227"))
+            let top = pressed ? Color(hex: "#19261E") : (hovered ? Color(hex: "#263B2F") : Color(hex: "#1F3227"))
             let bot = pressed ? Color(hex: "#203026") : Color(hex: "#17241D")
             return LinearGradient(colors: [top, bot], startPoint: .top, endPoint: .bottom)
         case .standard:
@@ -686,8 +693,8 @@ struct HardwareKeyButtonStyle: ButtonStyle {
                 return LinearGradient(colors: [AppTheme.keyPressedTop, AppTheme.keyPressedBottom], startPoint: .top, endPoint: .bottom)
             }
             return LinearGradient(
-                colors: [isHovered ? AppTheme.keyHoverTop : AppTheme.keyTop,
-                         isHovered ? AppTheme.keyHoverBottom : AppTheme.keyBottom],
+                colors: [hovered ? AppTheme.keyHoverTop : AppTheme.keyTop,
+                         hovered ? AppTheme.keyHoverBottom : AppTheme.keyBottom],
                 startPoint: .top,
                 endPoint: .bottom
             )
