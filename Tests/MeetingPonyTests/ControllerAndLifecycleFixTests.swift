@@ -218,6 +218,36 @@ struct ControllerAndLifecycleFixTests {
         #expect(store.loadAll().isEmpty)
     }
 
+    @Test func droppedFilesImportOneAtATimeAndOnlyWhenIdle() throws {
+        let dir = temporaryDirectory()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let controller = MeetingController(store: MeetingStore(directoryURL: dir.appendingPathComponent("store")),
+                                           systemTap: NoOpCapture(), microphone: NoOpCapture())
+        let notes = dir.appendingPathComponent("notes.txt")
+        try Data("this is not audio".utf8).write(to: notes)
+
+        controller.importDroppedFiles([notes, notes])
+        #expect(controller.errorBanner?.contains("one file at a time") == true)
+        controller.importDroppedFiles([])
+        #expect(controller.errorBanner?.contains("couldn’t read the dropped item") == true)
+        // A single file goes through the normal import, including its checks. Folders are refused too.
+        controller.importDroppedFiles([notes])
+        #expect(controller.errorBanner?.contains("notes.txt") == true)
+        controller.importDroppedFiles([dir])
+        #expect(controller.errorBanner?.contains(dir.lastPathComponent) == true)
+        #expect(controller.phase == .idle)
+
+        // A drop during a recording leaves the recording and its banner alone.
+        controller.errorBanner = nil
+        controller.phase = .recording(.liveCall)
+        controller.importDroppedFiles([notes])
+        #expect(controller.phase == .recording(.liveCall))
+        #expect(controller.errorBanner == nil)
+        controller.phase = .idle
+        #expect(controller.meetings.isEmpty)
+    }
+
     @Test func incompleteImportResultRecordsPartialMetadataAndErrorBanner() async throws {
         let dir = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

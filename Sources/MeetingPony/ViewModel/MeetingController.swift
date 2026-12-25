@@ -946,6 +946,21 @@ final class MeetingController: ObservableObject {
         }
     }
 
+    /// Files dropped on the window. Imports run one at a time, so several files are refused
+    /// rather than transcribing one of them and silently ignoring the rest.
+    func importDroppedFiles(_ urls: [URL]) {
+        guard phase == .idle else { return }
+        guard let url = urls.first else {
+            errorBanner = "Meeting Pony couldn’t read the dropped item. Try File → Transcribe Audio File… instead."
+            return
+        }
+        guard urls.count == 1 else {
+            errorBanner = "Meeting Pony transcribes one file at a time. Drop a single audio or video file."
+            return
+        }
+        importAudioFile(at: url)
+    }
+
     func importAudioFile(at url: URL) {
         guard phase == .idle else { return }
         startAudioStreamSession(

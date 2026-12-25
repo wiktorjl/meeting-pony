@@ -66,7 +66,7 @@ The screenshots use sample transcript data from the bundled demo call.
 
 Before recording or importing, you can open **Meeting Vocabulary…** in the language menu. Apple Speech uses names and terms as hints, including saved speaker names. An explicit rule such as `fig ma => Figma` corrects text from either engine. The list applies to the next recording or import.
 
-Use the **File** menu to **Transcribe Audio File…** (⌘O) or **Run Demo Call**. Both use file audio. Right-click a saved transcript to rename it, add tags, copy it as Markdown, export it or remove it. To clear a dated section, click the trash icon beside its heading. With a search or tag filter active, bulk removal applies to the visible saved matches.
+To transcribe an existing recording, drop an audio or video file on the window, click **IMPORT**, or choose **File → Transcribe Audio File…** (⌘O). Files are transcribed one at a time, and only while nothing is recording. **File → Run Demo Call** plays the bundled sample. Right-click a saved transcript to rename it, add tags, copy it as Markdown, export it or remove it. To clear a dated section, click the trash icon beside its heading. With a search or tag filter active, bulk removal applies to the visible saved matches.
 
 ### Pausing and resuming
 

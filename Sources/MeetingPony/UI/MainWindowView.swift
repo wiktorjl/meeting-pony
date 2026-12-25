@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Translation
+import UniformTypeIdentifiers
 
 enum DeckDetailTab: String, CaseIterable, Identifiable {
     case transcript
@@ -67,6 +68,7 @@ struct MainWindowView: View {
     @State private var toast: ToastMessage?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var voiceResetError: String?
+    @State private var isFileDropTargeted = false
 
     // Mini-mode inline Quick Ask state
     @State private var miniQuestionDraft = ""
@@ -214,7 +216,15 @@ struct MainWindowView: View {
                 .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                 .zIndex(20)
             }
+
+            if isFileDropTargeted {
+                FileDropOverlay(isBusy: controller.phase.isBusy)
+                    .transition(.opacity)
+                    .zIndex(30)
+            }
         }
+        .onDrop(of: [.fileURL], isTargeted: $isFileDropTargeted, perform: importDroppedFiles)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isFileDropTargeted)
         .navigationTitle(nativeWindowTitle)
         .background(DeckWindowAccessor(isCompactMode: isCompactMode, floatOnTop: floatOnTop, title: nativeWindowTitle))
         .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.86), value: toast)
@@ -291,6 +301,42 @@ struct MainWindowView: View {
         }
     }
 
+    // MARK: - Importing files
+
+    /// Refusing the drop while busy sends the file back to where it was dragged from.
+    private func importDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
+        guard !controller.phase.isBusy else { return false }
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in providers {
+                let url: URL? = await withCheckedContinuation { continuation in
+                    _ = provider.loadObject(ofClass: URL.self) { url, _ in continuation.resume(returning: url) }
+                }
+                if let url { urls.append(url) }
+            }
+            controller.importDroppedFiles(urls)
+        }
+        return true
+    }
+
+    private func importButton(height: CGFloat, fontSize: CGFloat) -> some View {
+        Button {
+            controller.importAudioFile()
+        } label: {
+            Text("IMPORT")
+                .font(AppTheme.monoLabel(fontSize, weight: .bold))
+                .tracking(0.5)
+                .foregroundStyle(AppTheme.ink)
+                .padding(.horizontal, 6)
+                .frame(height: height)
+        }
+        .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
+        .fixedSize()
+        .disabled(controller.phase.isBusy)
+        .help("Transcribe an audio or video file (⌘O), or drop one on this window")
+        .accessibilityLabel("Import audio file")
+    }
+
     // MARK: - MODE A: COMPACT CALL MODE (3-Module Winamp Stack)
 
     private var compactCallStack: some View {
@@ -325,6 +371,10 @@ struct MainWindowView: View {
                         EmptyView()
                     } trailing: {
                         HStack(spacing: 5) {
+                            // With nothing selected, CompactReadyView has its own import button.
+                            if selectedMeeting != nil && !controller.phase.isBusy {
+                                importButton(height: 16, fontSize: 8)
+                            }
                             if selectedMeeting != nil {
                                 Button {
                                     animateIfAllowed(.easeOut(duration: 0.12)) {
@@ -828,31 +878,7 @@ struct MainWindowView: View {
                     compact: true
                 )
 
-                Menu {
-                    Button {
-                        controller.importAudioFile()
-                    } label: {
-                        Label("Transcribe Audio File…", systemImage: "doc.badge.plus")
-                    }
-                    .disabled(controller.phase.isBusy)
-
-                    Button {
-                        controller.startLiveDemoCall()
-                    } label: {
-                        Label("Run 3-Speaker Demo", systemImage: "play.circle")
-                    }
-                    .disabled(controller.phase.isBusy)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(AppTheme.ink)
-                        .frame(width: 22, height: 22)
-                }
-                .menuStyle(.button)
-                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Import audio file or run demo call")
+                importButton(height: 22, fontSize: 8.5)
             }
 
             if let history {
@@ -930,7 +956,7 @@ struct MainWindowView: View {
                                 .font(AppTheme.monoLabel(9.5, weight: .bold))
                                 .tracking(0.9)
                                 .foregroundStyle(AppTheme.inkTertiary)
-                            Text("Press REC or click + to import audio.")
+                            Text("Press REC, or import an audio file.")
                                 .font(.caption)
                                 .foregroundStyle(AppTheme.inkSecondary)
                                 .multilineTextAlignment(.center)
@@ -977,6 +1003,9 @@ struct MainWindowView: View {
                                         onDelete: (activity != .saved || searchPending) ? nil : { removeTranscripts([meeting.id]) }
                                     )
                                     .contextMenu { contextMenu(for: meeting) }
+                                    // Rebuild a row that moves between sections. The lazy stack otherwise
+                                    // reuses the old one, which kept saying “Saving” after a recording ended.
+                                    .id("\(section.id.rawValue)-\(meeting.id)")
                                 }
                             }
                         }
@@ -2442,6 +2471,42 @@ private struct MeetingRow: View {
             }
             return meeting.createdAt.formatted(date: .abbreviated, time: .omitted)
         }
+    }
+}
+
+// MARK: - File Drop Overlay
+
+struct FileDropOverlay: View {
+    let isBusy: Bool
+
+    private var tint: Color { isBusy ? AppTheme.ledAmber : AppTheme.signalOrange }
+
+    var body: some View {
+        ZStack {
+            AppTheme.windowBackdrop.opacity(0.82)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(tint, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                .padding(8)
+            RecessedOLEDWell(cornerRadius: 4) {
+                VStack(spacing: 8) {
+                    Image(systemName: isBusy ? "hourglass" : "waveform.badge.plus")
+                        .font(.system(size: 26, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Text(isBusy ? "BUSY" : "DROP TO TRANSCRIBE")
+                        .font(AppTheme.monoLabel(12, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundStyle(AppTheme.ink)
+                    Text(isBusy ? "Finish the current recording or import first." : "One audio or video file")
+                        .font(.system(size: 12))
+                        .foregroundStyle(AppTheme.inkSecondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(24)
+            }
+            .fixedSize()
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
     }
 }
 
