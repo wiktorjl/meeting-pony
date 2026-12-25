@@ -202,9 +202,10 @@ final class MeetingController: ObservableObject {
     @Published var translationDownloadConfig: TranslationSession.Configuration? = nil
     /// Source language identifier associated with `translationDownloadConfig`.
     private(set) var pendingTranslationDownloadSourceID: String? = nil
+    private var pendingTranslationMeetingID: UUID?
     /// Non-blocking prompt when the chosen language's translation pack needs a one-time download.
     @Published var translationPackNotice: String? = nil
-    @Published private(set) var isTranslatingMeeting = false
+    @Published private(set) var translatingMeetingIDs: Set<UUID> = []
 
     @Published var phase: RecordingPhase = .idle {
         didSet { if phase != oldValue { updateSummaryClock() } }
@@ -505,15 +506,22 @@ final class MeetingController: ObservableObject {
     }
 
     /// Triggers SwiftUI's `.translationTask` to download and prepare the on-device translation pack.
-    func requestTranslationPackDownload(for localeIdentifier: String? = nil) {
+    func requestTranslationPackDownload(for localeIdentifier: String? = nil, meetingID: UUID? = nil) {
         let targetLocaleID = localeIdentifier ?? selectedLanguageIdentifier
+        let targetMeetingID = meetingID ?? selectedMeeting.flatMap { meeting in
+            meeting.languageIdentifier == targetLocaleID ? meeting.id : nil
+        }
         Task {
             let (sourceID, state) = await translator.availability(for: targetLocaleID)
             guard let sourceID, state == .needsDownload else {
                 await refreshSupportedLanguages()
+                if state == .installed, let targetMeetingID {
+                    await translateUntranslatedSegments(in: targetMeetingID)
+                }
                 return
             }
             pendingTranslationDownloadSourceID = sourceID
+            pendingTranslationMeetingID = targetMeetingID
             translationDownloadConfig = TranslationSession.Configuration(
                 source: Locale.Language(identifier: sourceID),
                 target: SpeechLanguageCatalog.targetEnglishLanguage
@@ -526,6 +534,7 @@ final class MeetingController: ObservableObject {
         guard pendingTranslationDownloadSourceID != nil else { return }
         defer {
             pendingTranslationDownloadSourceID = nil
+            pendingTranslationMeetingID = nil
             translationDownloadConfig = nil
         }
         do {
@@ -534,8 +543,7 @@ final class MeetingController: ObservableObject {
                 await appleTranslator.invalidateSessions()
             }
             await refreshSupportedLanguages()
-            translationPackNotice = nil
-            if let meetingID = selectedMeetingID {
+            if let meetingID = pendingTranslationMeetingID {
                 await translateUntranslatedSegments(in: meetingID)
             }
         } catch {
@@ -544,31 +552,20 @@ final class MeetingController: ObservableObject {
         }
     }
 
-    private func sourceLocale(for segment: TranscriptSegment, in meeting: MeetingRecord) -> String? {
-        if segment.source == .localMicrophone {
-            return meeting.microphoneLanguageIdentifier ?? meeting.languageIdentifier
-        }
-        return meeting.languageIdentifier
-    }
-
     /// Translates any untranslated segments in an existing non-English meeting (e.g. after downloading a pack).
     func translateUntranslatedSegments(in meetingID: UUID) async {
-        guard let idx = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
-        let fallbackLocale = meetings[idx].languageIdentifier ?? selectedLanguageIdentifier
-
-        let initialTargets: [(UUID, String, String)] = meetings[idx].segments.compactMap { seg in
-            guard !seg.hasTranslation else { return nil }
-            let segLocale = sourceLocale(for: seg, in: meetings[idx]) ?? fallbackLocale
-            guard !SupportedSpeechLanguage.isEnglishLocale(segLocale) else { return nil }
-            return (seg.id, seg.text, segLocale)
-        }
-        guard !initialTargets.isEmpty else { return }
-
-        let primaryLocale = initialTargets[0].2
+        guard let initial = meetings.first(where: { $0.id == meetingID }),
+              let first = initial.segments.first(where: initial.needsEnglishTranslation),
+              let primaryLocale = initial.sourceLocale(for: first),
+              translatingMeetingIDs.insert(meetingID).inserted else { return }
+        defer { translatingMeetingIDs.remove(meetingID) }
         let (_, state) = await translator.availability(for: primaryLocale)
         guard state == .installed else {
             if state == .needsDownload {
-                requestTranslationPackDownload(for: primaryLocale)
+                requestTranslationPackDownload(for: primaryLocale, meetingID: meetingID)
+            } else {
+                let name = SupportedSpeechLanguage.shortDisplayName(for: primaryLocale)
+                errorBanner = LiveTranslationError.unsupportedLanguage(name).localizedDescription
             }
             return
         }
@@ -576,15 +573,10 @@ final class MeetingController: ObservableObject {
         // The archive can change while checking translation availability.
         guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
         let targets: [(UUID, String, String)] = meeting.segments.compactMap { seg in
-            guard !seg.hasTranslation else { return nil }
-            let segLocale = sourceLocale(for: seg, in: meeting) ?? fallbackLocale
-            guard !SupportedSpeechLanguage.isEnglishLocale(segLocale) else { return nil }
+            guard meeting.needsEnglishTranslation(seg), let segLocale = meeting.sourceLocale(for: seg) else { return nil }
             return (seg.id, seg.text, segLocale)
         }
         guard !targets.isEmpty else { return }
-
-        isTranslatingMeeting = true
-        defer { isTranslatingMeeting = false }
 
         for (segID, text, segLocale) in targets {
             do {
@@ -592,6 +584,7 @@ final class MeetingController: ObservableObject {
                 guard !translated.isEmpty,
                       let mIdx = meetings.firstIndex(where: { $0.id == meetingID }),
                       let sIdx = meetings[mIdx].segments.firstIndex(where: { $0.id == segID }),
+                      !meetings[mIdx].segments[sIdx].hasTranslation,
                       meetings[mIdx].segments[sIdx].text == text else { continue }  // edited meanwhile
                 meetings[mIdx].segments[sIdx].translatedText = translated
                 meetings[mIdx].translationTargetLanguage = "en"
@@ -599,6 +592,9 @@ final class MeetingController: ObservableObject {
                 noteTasks.removeValue(forKey: meetingID)?.cancel()
                 invalidateSummary(for: mIdx, from: sIdx)
             } catch {
+                if !Task.isCancelled {
+                    errorBanner = "Couldn’t finish translating “\(meeting.title)”. \(error.localizedDescription)"
+                }
                 break
             }
         }
@@ -2171,7 +2167,7 @@ final class MeetingController: ObservableObject {
         store.save(meetings[m])
 
         if meetings[m].translationTargetLanguage != nil || hadTranslation,
-           let localeID = sourceLocale(for: meetings[m].segments[s], in: meetings[m]),
+           let localeID = meetings[m].sourceLocale(for: meetings[m].segments[s]),
            !SupportedSpeechLanguage.isEnglishLocale(localeID) {
             enqueueSegmentTranslation(
                 meetingID: meetingID,
@@ -2224,6 +2220,7 @@ final class MeetingController: ObservableObject {
         guard meetings[mIdx].speaker(for: newSpeakerID) != nil, meetings[mIdx].segments[segIdx].speakerId != newSpeakerID else { return }
         meetings[mIdx].segments[segIdx].speakerId = newSpeakerID
         recomputeSpeakerStats(inMeetingAt: mIdx)
+        meetings[mIdx].speakers.removeAll { $0.isUnidentified == true && $0.segmentCount == 0 }
         meetings[mIdx].editedAt = Date()
         reviseNotes(for: meetingID, from: segIdx)
         store.save(meetings[mIdx])

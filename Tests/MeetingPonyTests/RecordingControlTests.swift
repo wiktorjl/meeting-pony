@@ -25,7 +25,12 @@ struct RecordingControlTests {
     /// of a hardware tap. No user call, microphone or audio permissions are needed.
     private final class TestTap: SystemAudioTapping, MicrophoneCapturing {
         func requestPermission() async -> Bool { true }
-        var input: (@Sendable (CapturedAudio) -> Void)?
+        private let lock = NSLock()
+        private var handler: (@Sendable (CapturedAudio) -> Void)?
+        var input: (@Sendable (CapturedAudio) -> Void)? {
+            get { lock.withLock { handler } }
+            set { lock.withLock { handler = newValue } }
+        }
         var failStart = false
 
         func start(onAudio: @escaping @Sendable (CapturedAudio) -> Void,
@@ -92,8 +97,10 @@ struct RecordingControlTests {
         try tap.send(audio, seconds: 9)
         controller.pauseRecording()
         #expect(controller.phase.isPaused && controller.phase.canStop && controller.phase.isBusy)
-        #expect(!controller.isRemoteTapActive && !controller.isMicCaptureActive && tap.input == nil && mic.input == nil)
+        #expect(!controller.isRemoteTapActive && !controller.isMicCaptureActive)
         let frozen = controller.elapsedSeconds
+        // Device teardown and restart run asynchronously, even with a test tap.
+        try await waitUntil { tap.input == nil && mic.input == nil }
         try await waitUntil { !controller.meetings[0].segments.isEmpty }
         let first = try #require(controller.selectedMeeting?.segments.first)
         try await Task.sleep(for: .milliseconds(150))
@@ -103,9 +110,11 @@ struct RecordingControlTests {
         #expect(controller.meetings.count == 1)
         tap.failStart = true
         controller.resumeRecording()
+        try await waitUntil { controller.errorBanner != nil }
         #expect(controller.phase.isPaused && controller.errorBanner != nil && tap.input == nil)
         tap.failStart = false
         controller.togglePause()
+        try await waitUntil { controller.phase.isRecording }
         #expect(controller.phase.isRecording && controller.isRemoteTapActive)
         #expect(controller.errorBanner == nil && tap.input != nil && mic.input != nil)
         try tap.send(audio, seconds: 14)

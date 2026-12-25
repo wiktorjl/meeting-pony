@@ -14,7 +14,6 @@ struct LiveMeetingQAView: View {
     var statusBanner: AnyView? = nil
 
     @State private var questionDraft = ""
-    @State private var lastSubmittedQuestion = ""
     @State private var copiedEntryID: UUID?
 
     private static let bottomAnchor = "qa-bottom-anchor"
@@ -157,9 +156,6 @@ struct LiveMeetingQAView: View {
                     }
             }
         }
-        .onChange(of: meeting.id) { _, _ in
-            copiedEntryID = nil
-        }
     }
 
     @ViewBuilder
@@ -295,9 +291,9 @@ struct LiveMeetingQAView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             HStack(spacing: 6) {
-                if !lastSubmittedQuestion.isEmpty {
+                if !qaJob.question.isEmpty {
                     Button {
-                        submit(lastSubmittedQuestion)
+                        submit(qaJob.question)
                     } label: {
                         Text("RETRY")
                             .font(AppTheme.monoLabel(8.5, weight: .bold))
@@ -413,7 +409,6 @@ struct LiveMeetingQAView: View {
     private func submit(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, canAsk else { return }
-        lastSubmittedQuestion = trimmed
         questionDraft = ""
         controller.askQuestion(meetingID: meeting.id, question: trimmed)
     }

@@ -485,6 +485,19 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         segments.contains(where: \.hasTranslation)
     }
 
+    func sourceLocale(for segment: TranscriptSegment) -> String? {
+        if segment.source == .localMicrophone {
+            return microphoneLanguageIdentifier ?? languageIdentifier
+        }
+        return languageIdentifier
+    }
+
+    func needsEnglishTranslation(_ segment: TranscriptSegment) -> Bool {
+        guard !segment.hasTranslation, let locale = sourceLocale(for: segment) else { return false }
+        return !SupportedSpeechLanguage.isEnglishLocale(locale)
+            && !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// True when the recording never reached a clean stop (UI should exclude the currently active recording).
     var isInterrupted: Bool {
         endedAt == nil

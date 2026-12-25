@@ -166,6 +166,8 @@ struct CaptureScopeTests {
         #expect(sysController.selectedMeeting?.sourceName == "System Audio Only")
         sysController.pauseRecording()
         sysController.resumeRecording()
+        deadline = Date().addingTimeInterval(5)
+        while sysController.phase.isPaused && Date() < deadline { try await Task.sleep(for: .milliseconds(25)) }
         #expect(sysController.phase == .recording(.liveCall) && sysTap.starts == 2 && deniedMic.starts == 0)
         sysController.stopRecording()
         deadline = Date().addingTimeInterval(25)
@@ -185,6 +187,8 @@ struct CaptureScopeTests {
         #expect(micController.selectedMeeting?.sourceName == "Microphone Only")
         micController.pauseRecording()
         micController.resumeRecording()
+        deadline = Date().addingTimeInterval(5)
+        while micController.phase.isPaused && Date() < deadline { try await Task.sleep(for: .milliseconds(25)) }
         #expect(micController.phase == .recording(.liveCall) && unusedTap.starts == 0 && mic.starts == 2)
         micController.stopRecording()
         deadline = Date().addingTimeInterval(25)

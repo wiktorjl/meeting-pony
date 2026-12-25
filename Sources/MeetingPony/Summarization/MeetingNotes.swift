@@ -97,7 +97,6 @@ struct MeetingNotes: Codable, Hashable, Sendable {
             notes = MeetingNotes()
         }
         notes.english = english
-        let nonEnglishMeeting = meeting.isNonEnglishLanguage
         for segment in meeting.segments.dropFirst(notes.processed) {
             if Task.isCancelled { break }
             // An uncertain word can reverse a decision, change a date or suggest
@@ -105,11 +104,8 @@ struct MeetingNotes: Codable, Hashable, Sendable {
             // confirmed. It must not silently supersede a reliable earlier item.
             if !segment.needsReview {
                 let body = segment.displayText(englishOnly: english)
-                let untranslatedNonEnglish = nonEnglishMeeting && !segment.hasTranslation
-                if untranslatedNonEnglish {
-                    if !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        notes.untranslatedNonEnglishCount = (notes.untranslatedNonEnglishCount ?? 0) + 1
-                    }
+                if meeting.needsEnglishTranslation(segment) {
+                    notes.untranslatedNonEnglishCount = (notes.untranslatedNonEnglishCount ?? 0) + 1
                     // Do not apply English decision/task/cancellation rules to untranslated
                     // non-English text; keep sentences as neutral discussion points only.
                     for (i, text) in TranscriptText.sentences(body).enumerated() {

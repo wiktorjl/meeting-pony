@@ -664,4 +664,72 @@ struct ControllerAndLifecycleFixTests {
         let refinedSaved = try #require(controller.meetings.first { $0.id == localOnlyMeeting.id }?.topicSummary)
         #expect(refinedSaved.source == .appleIntelligence)
     }
+
+    // MARK: - 10. Bilingual English Mic Lines Excluded From Untranslated Count & Analyzed by Notes
+
+    @Test func bilingualEnglishMicLinesAreNotCountedUntranslatedAndProduceNotes() throws {
+        let remoteSpeaker = SpeakerProfile(label: "Zosia", colorHex: SpeakerProfile.palette[0])
+        let localSpeaker = SpeakerProfile(label: "Room Speaker 1", colorHex: SpeakerProfile.localUserColorHex)
+        let remoteSeg = TranscriptSegment(
+            speakerId: remoteSpeaker.id,
+            text: "Zdecydowaliśmy o starcie w piątek.",
+            startTime: 1,
+            endTime: 4,
+            source: .remoteCall
+        )
+        let micSeg = TranscriptSegment(
+            speakerId: localSpeaker.id,
+            text: "I will send the budget report to finance by Thursday.",
+            startTime: 5,
+            endTime: 9,
+            source: .localMicrophone
+        )
+        let meeting = MeetingRecord(
+            title: "Polish Call + English Mic",
+            speakers: [remoteSpeaker, localSpeaker],
+            segments: [remoteSeg, micSeg],
+            languageIdentifier: "pl_PL",
+            microphoneLanguageIdentifier: "en_US"
+        )
+
+        #expect(meeting.needsEnglishTranslation(remoteSeg))
+        #expect(!meeting.needsEnglishTranslation(micSeg))
+        #expect(meeting.untranslatedNonEnglishSegmentCount == 1)
+
+        let notes = MeetingNotes.updating(nil, from: meeting, english: false)
+        #expect(notes.skippedNonEnglishCount == 1)
+        #expect(notes.active(.action).count == 1)
+        #expect(notes.active(.action)[0].text.localizedCaseInsensitiveContains("budget report"))
+    }
+
+    // MARK: - 11. Reassigning Last Unidentified Line Prunes Empty Unidentified Speaker
+
+    @Test func assigningLastUnidentifiedLineRemovesEmptyUnidentifiedSpeaker() throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = MeetingStore(directoryURL: dir)
+        let controller = MeetingController(store: store, systemTap: NoOpCapture(), microphone: NoOpCapture())
+
+        let anna = SpeakerProfile(label: "Anna", colorHex: SpeakerProfile.palette[0], segmentCount: 1, totalSpeakingSeconds: 4)
+        var unid = SpeakerProfile(label: "Unidentified", colorHex: SpeakerProfile.palette[1], segmentCount: 2, totalSpeakingSeconds: 8)
+        unid.isUnidentified = true
+
+        let s1 = TranscriptSegment(speakerId: anna.id, text: "Let us review the plan.", startTime: 0, endTime: 4)
+        let s2 = TranscriptSegment(speakerId: unid.id, text: "First unidentified line.", startTime: 5, endTime: 9)
+        let s3 = TranscriptSegment(speakerId: unid.id, text: "Second unidentified line.", startTime: 10, endTime: 14)
+
+        let meeting = MeetingRecord(title: "Unidentified Cleanup", speakers: [anna, unid], segments: [s1, s2, s3])
+        controller.meetings = [meeting]
+
+        // Naming the first unidentified line keeps Unidentified because s3 still belongs to it.
+        controller.assignUnidentifiedLine(meetingID: meeting.id, segmentID: s2.id, name: "Jordan")
+        #expect(controller.meetings[0].speakers.contains { $0.isUnidentified == true })
+        #expect(controller.meetings[0].speakers.contains { $0.label == "Jordan" && $0.segmentCount == 1 })
+
+        // Naming the last unidentified line prunes the empty Unidentified speaker chip.
+        controller.assignUnidentifiedLine(meetingID: meeting.id, segmentID: s3.id, name: "Jordan")
+        #expect(!controller.meetings[0].speakers.contains { $0.isUnidentified == true })
+        #expect(controller.meetings[0].speakers.contains { $0.label == "Jordan" && $0.segmentCount == 2 })
+    }
 }

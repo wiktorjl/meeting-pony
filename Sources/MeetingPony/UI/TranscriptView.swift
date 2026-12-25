@@ -34,11 +34,7 @@ struct TranscriptView: View {
     }
 
     private var canOfferTranslateButton: Bool {
-        guard !isLive,
-              let langID = meeting.languageIdentifier,
-              !SupportedSpeechLanguage.isEnglishLocale(langID),
-              !meeting.segments.isEmpty else { return false }
-        return meeting.segments.contains { !$0.hasTranslation }
+        !isLive && meeting.segments.contains(where: meeting.needsEnglishTranslation)
     }
 
     var body: some View {
@@ -317,14 +313,15 @@ struct TranscriptView: View {
             }
 
             if canOfferTranslateButton {
+                let translating = controller.translatingMeetingIDs.contains(meeting.id)
                 Button {
                     Task { await controller.translateUntranslatedSegments(in: meeting.id) }
                 } label: {
                     HStack(spacing: 4) {
-                        if controller.isTranslatingMeeting {
+                        if translating {
                             ProgressView().controlSize(.mini)
                         }
-                        Text(controller.isTranslatingMeeting ? "TRANSLATING…" : "TRANSLATE → EN")
+                        Text(translating ? "TRANSLATING…" : "TRANSLATE → EN")
                             .font(AppTheme.monoLabel(8, weight: .bold))
                             .tracking(0.4)
                     }
@@ -333,7 +330,7 @@ struct TranscriptView: View {
                     .frame(height: 21)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(variant: .orange, cornerRadius: 2.5))
-                .disabled(controller.isTranslatingMeeting)
+                .disabled(translating)
             }
 
             Spacer(minLength: 6)
@@ -614,37 +611,12 @@ private struct MeetingTagsBar: View {
         }
     }
 
+    private var overflowTagCount: Int { max(0, tags.count - 3) }
+
     var body: some View {
         HStack(spacing: 4) {
             ForEach(tags.prefix(3), id: \.self) { tag in
-                let active = activeTagFilter?.caseInsensitiveCompare(tag) == .orderedSame
-                HStack(spacing: 3) {
-                    Button {
-                        onSelectTag(tag)
-                    } label: {
-                        Text("#\(tag.uppercased())")
-                            .font(AppTheme.monoLabel(8, weight: .bold))
-                            .tracking(0.4)
-                            .foregroundStyle(active ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        onRemoveTag(tag)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(AppTheme.inkTertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(active ? AppTheme.selectedTint : AppTheme.wellFill, in: RoundedRectangle(cornerRadius: 3))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 3)
-                        .strokeBorder(active ? AppTheme.signalOrange.opacity(0.6) : AppTheme.hairline, lineWidth: 0.75)
-                )
+                tagChip(tag)
             }
 
             Button {
@@ -652,27 +624,42 @@ private struct MeetingTagsBar: View {
                 showAddPopover = true
             } label: {
                 HStack(spacing: 3) {
-                    Image(systemName: tags.isEmpty ? "tag" : "plus")
-                        .font(.system(size: 8.5, weight: .bold))
-                    if tags.isEmpty {
-                        Text("TAG")
-                            .font(AppTheme.monoLabel(8.5, weight: .bold))
+                    if overflowTagCount > 0 {
+                        Text("+\(overflowTagCount)")
+                            .font(AppTheme.monoLabel(8, weight: .bold))
+                            .tracking(0.4)
+                    } else {
+                        Image(systemName: tags.isEmpty ? "tag" : "plus")
+                            .font(.system(size: 8.5, weight: .bold))
+                        if tags.isEmpty {
+                            Text("TAG")
+                                .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        }
                     }
                 }
-                .foregroundStyle(AppTheme.inkSecondary)
+                .foregroundStyle(overflowTagCount > 0 ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3.5)
             }
             .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 3))
-            .help("Add tags to this recording")
+            .help(overflowTagCount > 0 ? "View all \(tags.count) tags or add more" : "Add tags to this recording")
             .popover(isPresented: $showAddPopover, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 6) {
                         HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 5)
-                        Text("ADD TAGS")
+                        Text(tags.isEmpty ? "ADD TAGS" : "TAGS")
                             .font(AppTheme.monoLabel(9.5, weight: .bold))
                             .tracking(0.9)
                             .foregroundStyle(AppTheme.ink)
+                    }
+
+                    if !tags.isEmpty {
+                        SpeakerWrapLayout(spacing: 5) {
+                            ForEach(tags, id: \.self) { tag in
+                                tagChip(tag)
+                            }
+                        }
+                        .frame(maxWidth: 245, alignment: .leading)
                     }
 
                     HStack(spacing: 6) {
@@ -724,6 +711,38 @@ private struct MeetingTagsBar: View {
                 .preferredColorScheme(.dark)
             }
         }
+    }
+
+    private func tagChip(_ tag: String) -> some View {
+        let active = activeTagFilter?.caseInsensitiveCompare(tag) == .orderedSame
+        return HStack(spacing: 3) {
+            Button {
+                onSelectTag(tag)
+            } label: {
+                Text("#\(tag.uppercased())")
+                    .font(AppTheme.monoLabel(8, weight: .bold))
+                    .tracking(0.4)
+                    .foregroundStyle(active ? Color(hex: "#FFA263") : AppTheme.inkSecondary)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onRemoveTag(tag)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(AppTheme.inkTertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Remove #\(tag)")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(active ? AppTheme.selectedTint : AppTheme.wellFill, in: RoundedRectangle(cornerRadius: 3))
+        .overlay(
+            RoundedRectangle(cornerRadius: 3)
+                .strokeBorder(active ? AppTheme.signalOrange.opacity(0.6) : AppTheme.hairline, lineWidth: 0.75)
+        )
     }
 
     private func commitTag() {

@@ -53,6 +53,7 @@ struct MainWindowView: View {
     @State private var searchText = ""
     @State private var selectedTag: String? = nil
     @State private var cachedFilteredIDs: [UUID]? = nil
+    @State private var appliedQuery = ""
     @State private var searchDebounceTask: Task<Void, Never>? = nil
     @State private var renamingMeetingID: UUID?
     @State private var titleDraft = ""
@@ -79,6 +80,9 @@ struct MainWindowView: View {
 
     private var transcriptQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasTranscriptFilter: Bool { selectedTag != nil || !transcriptQuery.isEmpty }
+    // During the debounce the rows still belong to the previous query. Never
+    // let a "Remove Matches" confirmation capture those stale IDs.
+    private var searchPending: Bool { appliedQuery != transcriptQuery }
 
     private var filteredMeetings: [MeetingRecord] {
         guard hasTranscriptFilter else { return controller.meetings }
@@ -117,6 +121,7 @@ struct MainWindowView: View {
 
         guard hasTranscriptFilter else {
             cachedFilteredIDs = nil
+            appliedQuery = ""
             return
         }
 
@@ -126,10 +131,12 @@ struct MainWindowView: View {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     cachedFilteredIDs = computeFilteredMeetings().map(\.id)
+                    appliedQuery = transcriptQuery
                 }
             }
         } else {
             cachedFilteredIDs = computeFilteredMeetings().map(\.id)
+            appliedQuery = transcriptQuery
         }
     }
 
@@ -963,7 +970,7 @@ struct MainWindowView: View {
                                         onSelect: {
                                             controller.selectedMeetingID = meeting.id
                                         },
-                                        onDelete: activity != .saved ? nil : { removeTranscripts([meeting.id]) }
+                                        onDelete: (activity != .saved || searchPending) ? nil : { removeTranscripts([meeting.id]) }
                                     )
                                     .contextMenu { contextMenu(for: meeting) }
                                 }
@@ -1020,6 +1027,7 @@ struct MainWindowView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(searchPending)
                 .accessibilityLabel("Remove \(hasTranscriptFilter ? "matching " : "")transcripts from \(section.title)")
                 .help("Remove \(hasTranscriptFilter ? "matching " : "")transcripts from \(section.title)…")
             }
@@ -1033,6 +1041,9 @@ struct MainWindowView: View {
     private func transcriptFooter(count: Int, totalRuntime: TimeInterval, sections: [MeetingDateSection]) -> some View {
         let saved = sections.filter { $0.id != .active }
         let countText: String = {
+            if searchPending {
+                return "SEARCHING…"
+            }
             if controller.meetings.isEmpty {
                 return controller.isLoadingArchive ? "LOADING…" : "00 TRKS"
             }
@@ -1068,6 +1079,7 @@ struct MainWindowView: View {
                         .frame(height: 20)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
+                .disabled(searchPending)
                 .help(hasTranscriptFilter ? "Remove matching saved transcripts…" : "Remove all saved transcripts…")
             }
         }
@@ -1137,6 +1149,7 @@ struct MainWindowView: View {
 
                         // Slim docked quick-ask bar at bottom of transcript (submitting opens Ask tab)
                         ExpandedQuickAskDock(
+                            qaJob: controller.qaJob,
                             isLive: selectedIsLive && controller.phase.isRecording,
                             hasContent: !meeting.segments.isEmpty,
                             onSubmitQuestion: { question in
@@ -1144,6 +1157,7 @@ struct MainWindowView: View {
                                 controller.askQuestion(meetingID: meeting.id, question: question)
                             }
                         )
+                        .id(meeting.id)
                     }
                 case .summary:
                     summary(for: meeting, statusBanner: AnyView(meetingDetailStatusBar(for: meeting, compact: false)))
@@ -1158,6 +1172,7 @@ struct MainWindowView: View {
                         onToast: { icon, text in showToast(icon: icon, text: text) },
                         statusBanner: AnyView(meetingDetailStatusBar(for: meeting, compact: false))
                     )
+                    .id(meeting.id)
                 }
             } else {
                 StudioEmptyView(
@@ -1405,7 +1420,8 @@ struct MainWindowView: View {
             .transition(bannerTransition)
         }
 
-        if let error = controller.errorBanner {
+        if let error = controller.errorBanner,
+           !(showVoices && !compact && controller.recognition.loadError == error) {
             ErrorStrip(
                 message: error,
                 onDismiss: {
@@ -1567,7 +1583,7 @@ struct MainWindowView: View {
         } label: {
             Label("Remove Transcript", systemImage: "trash")
         }
-        .disabled(meeting.id == controller.activeMeetingID)
+        .disabled(meeting.id == controller.activeMeetingID || searchPending)
     }
 
     private func removeTranscripts(_ ids: Set<UUID>) {
@@ -2111,13 +2127,15 @@ private struct CompactQuickAskModule: View {
 // MARK: - Expanded Transcript Bottom Quick-Ask Dock
 
 private struct ExpandedQuickAskDock: View {
+    @ObservedObject var qaJob: QAJob
     let isLive: Bool
     let hasContent: Bool
     let onSubmitQuestion: (String) -> Void
     @State private var draft = ""
 
     private var unavailable: Bool { MeetingSummarizer.unavailableReason != nil }
-    private var canSubmit: Bool { hasContent && !unavailable }
+    private var canAsk: Bool { hasContent && !qaJob.isRunning }
+    private var canSubmit: Bool { canAsk && !unavailable }
 
     var body: some View {
         HStack(spacing: 7) {
@@ -2151,8 +2169,8 @@ private struct ExpandedQuickAskDock: View {
                         .frame(height: 27)
                 }
                 .buttonStyle(HardwareKeyButtonStyle())
-                .disabled(!hasContent)
-                .opacity(hasContent ? 1 : 0.45)
+                .disabled(!canAsk)
+                .opacity(canAsk ? 1 : 0.45)
             } else {
                 Button {
                     send(draft)
@@ -2184,7 +2202,7 @@ private struct ExpandedQuickAskDock: View {
 
     private func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, hasContent, !unavailable || NotesRequest.question(trimmed) != nil else { return }
+        guard !trimmed.isEmpty, canAsk, !unavailable || NotesRequest.question(trimmed) != nil else { return }
         draft = ""
         onSubmitQuestion(trimmed)
     }

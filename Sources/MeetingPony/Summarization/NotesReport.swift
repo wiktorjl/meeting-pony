@@ -82,8 +82,7 @@ extension MeetingRecord {
     }
 
     var untranslatedNonEnglishSegmentCount: Int {
-        guard isNonEnglishLanguage else { return 0 }
-        return segments.filter { !$0.hasTranslation && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+        segments.count(where: needsEnglishTranslation)
     }
 
     /// Fast paths operate on all confirmed items, independently of any model context window.
