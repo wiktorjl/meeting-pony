@@ -281,7 +281,7 @@ final class MeetingStore: @unchecked Sendable {
             )
         }
         var toWrite = meeting
-        toWrite.schemaVersion = MeetingRecord.currentSchemaVersion
+        toWrite.schemaVersion = meeting.requiredSchemaVersion
         let data = try encoder.encode(toWrite)
         try data.write(to: url, options: [.atomic])
     }

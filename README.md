@@ -2,7 +2,7 @@
 
 # Meeting Pony
 
-Meeting Pony is a native app for Apple Silicon Macs running macOS 26 or later. Record system audio, your microphone, or both. Follow a speaker-labeled transcript as it comes in, open the automatically updating **Summary**, or use **Ask** to find decisions and action items with links to the original sentences. Transcription, speaker recognition and summaries run on your Mac. Meeting Pony stores transcripts locally and does not save audio recordings.
+Meeting Pony is a native app for Apple Silicon Macs running macOS 26 or later. Record system audio, your microphone, or both. Follow a speaker-labeled transcript as it comes in, open the automatically updating **Summary**, or use **Ask** to find decisions and action items with links to the original sentences. Transcription, speaker recognition and summaries run on your Mac. Meeting Pony stores transcripts locally. It doesn’t save audio unless you turn on **Save Audio for Replay**.
 
 ![Meeting Pony’s full workspace with a speaker-labeled transcript, audio source selector and dated transcript sections](assets/screenshot-workspace.png)
 
@@ -51,6 +51,12 @@ The screenshots use sample transcript data from the bundled demo call.
   - Meeting Pony builds a local summary from confirmed transcript text and uses Apple Intelligence to refine the organization when available. The local summary and quick answers use explicit English phrasing and available English translations. Relative dates stay as spoken.
   - **Ask** offers quick prompts for catching up, finding action items and decisions, and tracking open questions. Quick prompts work without Apple Intelligence. Free-form questions use Apple Intelligence to select evidence from the finalized transcript. You can cancel a query, and it times out after 12 seconds.
   - Summary, Q&A and transcript corrections are saved with the meeting. Older transcripts build a summary when opened. Any previously generated digest stays available under **Previously saved summary**. Saved answers are snapshots.
+  - **Templates** in the Summary bar show the same meeting as notes, action items, a brief, detailed minutes or a follow-up email. They use fixed rules, need no Apple Intelligence and stay up to date as the transcript changes. Your choice applies to every meeting until you pick another.
+  - **All calls** in **Ask** searches every saved meeting. Name a person, a topic or a period, such as “What did Sarah promise last week?”. Lists of action items, decisions and open questions work without Apple Intelligence. Other questions use it to pick the best-matching sentences, and every answer quotes the original with a link to its meeting. These answers are cleared when you quit.
+- **Your own notes**
+  - Type notes in the **Notes** tab during or after a call. A note written while recording is linked to the moment you started typing it. Notes appear in Summary, search, Ask, exports, and the Notes and Minutes templates. They stay out of the follow-up email.
+- **Audio replay (optional)**
+  - With **Save Audio for Replay** on, new recordings keep their audio. Click a timestamp to hear that moment, and follow the highlighted line as it plays.
 - **Compact controls and transcript archive**
   - Click **MINI** or press **⇧⌘M** to switch to the **Compact Call Deck** for live captions, recording controls, Summary and quick questions. Click **FULL** to return to the expanded workspace. Use **Float Window on Top** in the View menu to keep the deck above other windows.
   - In the expanded **Transcripts** sidebar, active recordings appear above dated sections such as **Today**, **Yesterday** and **Past Week**. Search by title, speaker or transcript text, or filter by tag. Remove a single transcript, a whole section or all saved matches. The **Undo** toast restores the most recent removal for five seconds.
@@ -72,6 +78,35 @@ To transcribe an existing recording, drop an audio or video file on the window, 
 
 Click **Pause** in the toolbar or press **⇧⌘P**. Meeting Pony releases the selected inputs and freezes the timer. Words captured before the pause can still finish transcribing. Choose **Resume** or press **⇧⌘P** again to continue the same recording with the same speakers. **Stop** (⌘R) also works while paused. The menu bar offers the same controls. Demos and imported files pause at the current position.
 
+### Replaying audio
+
+Saving audio is off by default. Turn on **Save Audio for Replay** in the audio source menu before you record. Meeting Pony then mixes the selected inputs into one compressed file per meeting, about 15 MB an hour, in `~/Library/Application Support/MeetingPony/audio/`. Earlier recordings have no audio to replay.
+
+Open the meeting and use the bar above it to play, skip 15 seconds or change the speed. Playback is unavailable while anything is recording, because the microphone would pick it up. Right-click a meeting to show its audio in Finder or delete only the audio. Deleting a meeting moves its audio to the Trash once the time to undo has passed.
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| ⌘R | Start, cancel or stop recording |
+| ⇧⌘P | Pause or resume recording |
+| ⌘1 / ⌘2 / ⌘3 / ⌘4 | Transcript, Summary, Ask, Notes |
+| ⇧⌘N | Add a note |
+| ⌘K / ⇧⌘K | Ask about this call / all calls |
+| ⌘F | Search transcripts |
+| ⌥⌘↑ / ⌥⌘↓ | Previous / next call |
+| ⌘P | Play or pause saved audio |
+| ⌥⌘← / ⌥⌘→ | Skip back / forward 15 seconds |
+| ⇧⌘C / ⇧⌘E | Copy as Markdown / export |
+| ⌘O | Transcribe an audio file |
+| ⇧⌘M | Switch between the mini and full deck |
+
+They work while Meeting Pony is the active app.
+
+### Older versions
+
+A meeting with your own notes is saved in a newer file format. Older copies of Meeting Pony can’t save changes to it, which keeps them from dropping your notes.
+
 ### Correcting a transcript
 
 If playback was transcribed twice, Meeting Pony keeps the system copy and hides likely mic repeats from the transcript, speaker history, Summary and exports. This also applies to older recordings with both inputs. If you think it hid real speech, open the saved transcript in the expanded window and click **Show original** near the title. **Hide repeated microphone audio** reapplies the filter. Original sentences, times and speaker assignments are retained.
@@ -90,7 +125,7 @@ Exports and copied summaries keep the model’s formatting, but images, raw HTML
 2. Enter their name, turn on **Remember this voice**, and choose **Save & Remember**. It is off by default, so **Save Name** changes the name in this recording only. A voiceprint is biometric data, so only save voices with permission. If you name someone early in a recording, Meeting Pony saves their voice after it hears a few seconds of clear speech. Entering a name that is already saved adds this sample to that profile.
 3. In later meetings, clear matches get their saved names automatically. Click **Possibly …** to review a suggestion. **Confirm** applies the name and updates the voiceprint. **Wrong Speaker** restores the original label, and **Dismiss** clears a suggestion. You can also confirm a speaker against an existing profile manually.
 
-The app needs a few seconds of clear speech and the on-device WeSpeaker model. Both inputs support voice matching. Unsaved voiceprints stay in memory until the next recording, deletion of the recording, or app exit. Older transcripts have no audio to learn from. You can import the original audio again if you have it.
+The app needs a few seconds of clear speech and the on-device WeSpeaker model. Both inputs support voice matching. Unsaved voiceprints stay in memory until the next recording, deletion of the recording, or app exit. Voices can’t be learned from older transcripts. You can import the original audio again if you have it.
 
 ### Browsing a speaker’s history
 
@@ -156,6 +191,9 @@ With them, a release is published only if signing, notarization and the Gatekeep
 # Run local tests, then opt into speech, speaker, translation and on-device query replays
 ./scripts/test.sh
 MEETINGPONY_TEST_MODELS=1 ./scripts/test.sh
+
+# Import a clip with audio saving on, and check that the saved audio lines up with the transcript
+MEETINGPONY_TEST_SAVED_AUDIO=1 ./scripts/test.sh --filter savedDemoAudio
 
 # Compare word error rates and terminology on the bundled three-voice demo.
 # Compares the live processing path with Apple Speech and Dictation. Downloads Ultra if absent.

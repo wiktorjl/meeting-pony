@@ -369,10 +369,46 @@ struct MeetingQAEntry: Identifiable, Codable, Hashable {
     }
 }
 
+// MARK: - Your Own Notes
+
+/// Something the user typed about a meeting. Unlike the summary, only the user changes it.
+struct UserNote: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    var text: String
+    /// Position in the recording the note is about, or nil when it isn't about a moment.
+    var time: TimeInterval?
+    var createdAt: Date
+
+    init(id: UUID = UUID(), text: String, time: TimeInterval? = nil, createdAt: Date = Date()) {
+        self.id = id
+        self.text = text
+        self.time = time
+        self.createdAt = createdAt
+    }
+
+    var formattedTime: String? { time.map(MeetingRecord.formatDuration) }
+
+    /// Notes about a moment in recording order, then the rest in the order they were written.
+    static func ordered(_ notes: [UserNote]) -> [UserNote] {
+        notes.sorted { a, b in
+            switch (a.time, b.time) {
+            case let (x?, y?) where x != y: return x < y
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return a.createdAt < b.createdAt
+            }
+        }
+    }
+}
+
 // MARK: - Meeting Session
 
 struct MeetingRecord: Identifiable, Codable, Hashable {
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 3
+
+    /// The oldest version that can save this meeting without losing anything. Version 2 apps drop
+    /// `userNotes`, so only meetings with notes are closed to them.
+    var requiredSchemaVersion: Int { userNotes.isEmpty ? 2 : 3 }
 
     let id: UUID
     var title: String
@@ -402,6 +438,8 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
     var echoSweepVersion: Int? = nil
     /// Locale identifier used for the local microphone when different from the call language.
     var microphoneLanguageIdentifier: String? = nil
+    /// The user's own notes, kept in `UserNote.ordered` order.
+    var userNotes: [UserNote] = []
 
     init(
         id: UUID = UUID(),
@@ -449,6 +487,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         case id, title, createdAt, endedAt, durationSeconds, sourceName, speakers, segments, summary, qaHistory, tags
         case languageIdentifier, translationTargetLanguage, editedAt, liveNotes, topicSummary, microphoneEchoes
         case schemaVersion, expectedDurationSeconds, importFailureMessage, echoSweepVersion, microphoneLanguageIdentifier
+        case userNotes
     }
 
     init(from decoder: Decoder) throws {
@@ -479,6 +518,7 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         importFailureMessage = try? c.decodeIfPresent(String.self, forKey: .importFailureMessage)
         echoSweepVersion = try? c.decodeIfPresent(Int.self, forKey: .echoSweepVersion)
         microphoneLanguageIdentifier = try? c.decodeIfPresent(String.self, forKey: .microphoneLanguageIdentifier)
+        userNotes = try c.decodeIfPresent([UserNote].self, forKey: .userNotes) ?? []
     }
 
     var hasTranslations: Bool {
@@ -633,6 +673,16 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
                 lines.append("")
             }
             lines.append(safe(summary.text))
+            lines.append("")
+        }
+
+        if !userNotes.isEmpty {
+            lines += ["## My notes", ""]
+            for note in userNotes {
+                // Keep a note with several lines inside its bullet.
+                let body = safe(note.text).components(separatedBy: .newlines).joined(separator: "\n  ")
+                lines.append("- " + (note.formattedTime.map { "**[\($0)]** " } ?? "") + body)
+            }
             lines.append("")
         }
 

@@ -511,8 +511,18 @@ private enum NoteLanguage {
 }
 
 enum TranscriptText {
-    static func sentences(_ text: String) -> [String] {
+    /// One splitter per thread. Making one takes a system-wide lock, so a new one for every line
+    /// made searching a large archive many times slower.
+    private static var sentenceTokenizer: NLTokenizer {
+        let key = "MeetingPony.sentenceTokenizer", storage = Thread.current.threadDictionary
+        if let tokenizer = storage[key] as? NLTokenizer { return tokenizer }
         let tokenizer = NLTokenizer(unit: .sentence)
+        storage[key] = tokenizer
+        return tokenizer
+    }
+
+    static func sentences(_ text: String) -> [String] {
+        let tokenizer = sentenceTokenizer
         tokenizer.string = text
         let ranges = tokenizer.tokens(for: text.startIndex..<text.endIndex)
         return (ranges.isEmpty ? [text] : ranges.map { String(text[$0]) })

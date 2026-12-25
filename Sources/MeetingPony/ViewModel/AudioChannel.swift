@@ -160,7 +160,9 @@ final class AudioChannel {
 
     /// Hands each captured buffer to the meter, the recognizer and the speaker model. It runs on
     /// the capture's delivery queue, so it only uses objects that are safe to use there.
-    nonisolated func sink(for transcriber: LiveTranscriber, echo: AcousticEchoDetector? = nil, clock: RecordingClock? = nil) -> @Sendable (CapturedAudio) -> Void {
+    /// `recorder` gets exactly what the recognizer gets, so saved audio and transcript times agree.
+    nonisolated func sink(for transcriber: LiveTranscriber, echo: AcousticEchoDetector? = nil, clock: RecordingClock? = nil,
+                          recorder: SessionAudioRecorder? = nil) -> @Sendable (CapturedAudio) -> Void {
         let meter = meter, diarizer = diarizer, kind = kind, mic = kind == .microphone
         return { audio in
             meter.push(audio.level)
@@ -178,6 +180,7 @@ final class AudioChannel {
                     silence.frameLength = AVAudioFrameCount(count)
                     transcriber.appendBuffer(silence, capturedAt: from + Double(sent) / sampleRate)
                     diarizer.appendAudio(silence)
+                    recorder?.append(silence, channel: kind)
                     gap -= count
                     sent += count
                 }
@@ -187,6 +190,7 @@ final class AudioChannel {
             echo?.append(audio, microphone: mic)
             transcriber.appendBuffer(audio.buffer, capturedAt: audio.hostTime)
             diarizer.appendAudio(audio.buffer)
+            recorder?.append(audio.buffer, channel: kind)
         }
     }
 }

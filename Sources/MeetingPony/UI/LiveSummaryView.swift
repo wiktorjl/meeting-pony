@@ -9,18 +9,27 @@ struct LiveSummaryView: View {
     let onCopy: () -> Void
     var statusBanner: AnyView? = nil
     @Environment(\.undoManager) private var undoManager
+    /// Remembered across meetings. Empty means the automatic overview.
+    @AppStorage("summaryTemplate") private var templateID = ""
+
+    private var template: SummaryTemplate? { SummaryTemplate.all.first { $0.id == templateID } }
 
     var body: some View {
+        let template = template
+        let report = template.flatMap { meeting.segments.isEmpty ? nil : meeting.report($0) }
         let pending = meeting.segments.filter(\.needsReview)
         let sources = Dictionary(meeting.segments.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         VStack(spacing: 0) {
-            statusBar(through: meeting.topicSummary?.lastID.flatMap { sources[$0] })
+            statusBar(template: template, report: report, through: meeting.topicSummary?.lastID.flatMap { sources[$0] })
             if let statusBanner {
                 statusBanner
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    if let summary = meeting.topicSummary, !summary.topics.isEmpty {
+                    if let template, let report {
+                        sectionHeader(template.name.uppercased())
+                        MarkdownText(text: report.text, citations: report.citations, onJump: onJump)
+                    } else if let summary = meeting.topicSummary, !summary.topics.isEmpty {
                         overview(summary)
                         if meeting.untranslatedNonEnglishSegmentCount > 0 {
                             untranslatedNotice(count: meeting.untranslatedNonEnglishSegmentCount)
@@ -35,6 +44,7 @@ struct LiveSummaryView: View {
                         }
                         emptyState
                     }
+                    if report == nil, !meeting.userNotes.isEmpty { ownNotes }
                     if !pending.isEmpty { reviewQueue(pending) }
                     if let saved = meeting.summary, !saved.text.isEmpty {
                         DisclosureGroup {
@@ -65,7 +75,45 @@ struct LiveSummaryView: View {
         return "UPDATES EVERY 5S"
     }
 
-    private func statusBar(through source: TranscriptSegment?) -> some View {
+    private var ownNotes: some View {
+        var notes = NotesReport()
+        for note in meeting.userNotes { notes.append(note: note) }
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("MY NOTES")
+            MarkdownText(text: notes.text, citations: notes.citations, onJump: onJump)
+        }
+    }
+
+    private var templateMenu: some View {
+        Menu {
+            Picker("Summary Template", selection: $templateID) {
+                Text("Automatic overview").tag("")
+                ForEach(SummaryTemplate.all) { Text($0.name).tag($0.id) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 4) {
+                Text((template?.shortName ?? "Overview").uppercased())
+                    .font(AppTheme.monoLabel(8.5, weight: .bold))
+                    .tracking(0.5)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(AppTheme.inkTertiary)
+            }
+            .foregroundStyle(AppTheme.ink)
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+        }
+        .menuStyle(.button)
+        .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Choose a summary template")
+        .accessibilityLabel("Summary template: \(template?.name ?? "Automatic overview")")
+    }
+
+    private func statusBar(template: SummaryTemplate?, report: NotesReport?, through source: TranscriptSegment?) -> some View {
         DeckSubBar(height: AppTheme.subBarHeight, horizontalPadding: 14) {
             HardwareLED(
                 color: isLive ? (controller.phase.isPaused ? AppTheme.ledAmber : AppTheme.ledMint) : AppTheme.signalOrange,
@@ -77,10 +125,12 @@ struct LiveSummaryView: View {
                 .font(AppTheme.monoLabel(9, weight: .bold))
                 .tracking(0.8)
                 .foregroundStyle(AppTheme.inkSecondary)
-            if let summary = meeting.topicSummary, !summary.topics.isEmpty, let summarySource = summary.source {
+            if report != nil {
+                sourceBadge(.local)
+            } else if let summary = meeting.topicSummary, !summary.topics.isEmpty, let summarySource = summary.source {
                 sourceBadge(summarySource)
             }
-            if let source {
+            if report == nil, let source {
                 Button { onJump(source.id) } label: {
                     WinampTelemetryBadge(text: "THROUGH \(source.formattedEndTime)", tint: AppTheme.ledBlue)
                 }
@@ -88,10 +138,11 @@ struct LiveSummaryView: View {
                 .help("Go to the last sentence reviewed for this summary")
             }
             Spacer(minLength: 0)
-            if let summary = meeting.topicSummary, !summary.topics.isEmpty {
+            templateMenu
+            if let text = copyText(template: template, report: report) {
                 Button {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(MarkdownExport.inert(summary.report(in: meeting).text), forType: .string)
+                    NSPasteboard.general.setString(MarkdownExport.inert(text), forType: .string)
                     onCopy()
                 } label: {
                     HStack(spacing: 4) {
@@ -106,9 +157,15 @@ struct LiveSummaryView: View {
                     .frame(height: 22)
                 }
                 .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
-                .help("Copy summary with timestamps")
+                .help(template?.id == "email" ? "Copy the email" : "Copy summary with timestamps")
             }
         }
+    }
+
+    private func copyText(template: SummaryTemplate?, report: NotesReport?) -> String? {
+        if let template, let report { return template.copyText(report) }
+        guard let summary = meeting.topicSummary, !summary.topics.isEmpty else { return nil }
+        return summary.report(in: meeting).text
     }
 
     @ViewBuilder

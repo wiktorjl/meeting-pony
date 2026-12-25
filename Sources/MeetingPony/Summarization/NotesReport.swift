@@ -21,6 +21,13 @@ struct NotesReport: Sendable {
         }
         lines.append(text.components(separatedBy: .newlines).joined(separator: " "))
     }
+
+    /// One of the user's own notes. Its reference opens the note instead of a transcript line.
+    mutating func append(note: UserNote) {
+        citations.append(NoteCitation(line: lines.count, segmentID: note.id, time: note.formattedTime ?? "NOTE"))
+        let time = note.formattedTime.map { "[\($0)] " } ?? ""
+        lines.append("- \(time)My note — \(note.text.components(separatedBy: .newlines).joined(separator: " "))")
+    }
 }
 
 enum NotesRequest: String, Sendable {
@@ -85,6 +92,10 @@ extension MeetingRecord {
         segments.count(where: needsEnglishTranslation)
     }
 
+    func report(_ template: SummaryTemplate) -> NotesReport? {
+        NotesRequest(rawValue: template.id).map(report)
+    }
+
     /// Fast paths operate on all confirmed items, independently of any model context window.
     func report(_ request: NotesRequest) -> NotesReport {
         let state = MeetingNotes.updating(liveNotes, from: self, english: notesUseEnglish)
@@ -99,7 +110,9 @@ extension MeetingRecord {
             guard let last = evidence.last else { return }
             let who = item.kind == .action ? item.owner(in: self) ?? "Unassigned" : speaker(for: last.speakerId)?.label ?? "Speaker"
             let prefix = item.kind == .proposal ? "Proposed · " : ""
-            report.append("- [\(last.formattedTime)] \(prefix)\(who) — \(item.currentText)", sources: evidence)
+            // Times help inside the app, where each line links to its source. They'd be noise in an email.
+            let time = request == .email ? "" : "[\(last.formattedTime)] "
+            report.append("- \(time)\(prefix)\(who) — \(item.currentText)", sources: evidence)
         }
 
         func section(_ title: String, _ items: [MeetingNote], showEmpty: Bool = false) {
@@ -136,13 +149,21 @@ extension MeetingRecord {
             section("Action items", Array(actions.suffix(3)), showEmpty: true)
             section("Open questions", Array(questions.suffix(2)))
         case .minutes, .notes, .email:
-            if request == .email { report.append("Hi everyone,\nHere are the highlights and next steps from our discussion.") }
+            if request == .email {
+                report.append("Hi everyone,")
+                report.append("Here are the highlights and next steps from our discussion.")
+            }
             for topic in state.topics {
                 section(topic.title, state.highlights(limit: request == .minutes ? 5 : 2, topic: topic.id))
             }
             section("Decisions", decisions, showEmpty: request != .email)
             section("Action items", actions, showEmpty: request != .email)
             section("Open questions", questions)
+            // Personal notes stay out of the email, which goes to other people.
+            if request != .email, !userNotes.isEmpty {
+                report.append("## My notes")
+                for note in userNotes { report.append(note: note) }
+            }
             if request == .email { report.append("Thanks, everyone.") }
         }
         let pending = segments.filter(\.needsReview)

@@ -61,6 +61,31 @@ struct SummaryTemplate: Identifiable, Hashable {
     ]
 
     static let `default` = all[0]
+
+    /// Fits the Summary bar.
+    var shortName: String {
+        switch id {
+        case "notes": return "Notes"
+        case "actions": return "Actions"
+        case "brief": return "Brief"
+        case "minutes": return "Minutes"
+        case "email": return "Email"
+        default: return name
+        }
+    }
+
+    /// Text for the clipboard. An email goes into a message field, so it loses the Markdown
+    /// heading marks and gets blank lines between its parts.
+    func copyText(_ report: NotesReport) -> String {
+        guard id == "email" else { return report.text }
+        var result = ""
+        for line in report.lines {
+            let heading = line.hasPrefix("## ")
+            if !result.isEmpty { result += line.hasPrefix("- ") ? "\n" : "\n\n" }
+            result += heading ? line.dropFirst(3) + ":" : line
+        }
+        return result
+    }
 }
 
 // MARK: - Summarizer
@@ -204,6 +229,47 @@ enum TranscriptSearch {
     ]
 
     private static let stemmedSynonymGroups: [Set<String>] = rawSynonymGroups.map { Set($0.map(stem)) }
+    private static let suffixes: [(suffix: String, replacement: String, minBase: Int)] = [
+        ("izations", "", 3),
+        ("isations", "", 3),
+        ("ization", "", 3),
+        ("isation", "", 3),
+        ("ational", "at", 3),
+        ("ications", "y", 3),
+        ("ication", "y", 3),
+        ("ations", "at", 3),
+        ("ation", "at", 3),
+        ("itions", "", 3),
+        ("ition", "", 3),
+        ("ments", "", 3),
+        ("ment", "", 3),
+        ("ness", "", 3),
+        ("less", "", 3),
+        ("able", "", 3),
+        ("ible", "", 3),
+        ("tions", "", 3),
+        ("sions", "", 3),
+        ("tion", "", 3),
+        ("sion", "", 3),
+        ("ance", "", 3),
+        ("ence", "", 3),
+        ("ally", "", 3),
+        ("ing", "", 3),
+        ("ied", "y", 2),
+        ("ies", "y", 2),
+        ("ful", "", 3),
+        ("ive", "", 3),
+        ("ous", "", 3),
+        ("ity", "", 3),
+        ("ers", "", 4),
+        ("ors", "", 4),
+        ("ed", "", 3),
+        ("er", "", 4),
+        ("or", "", 4),
+        ("ly", "", 4),
+        ("es", "", 3),
+        ("s", "", 3)
+    ]
 
     static func stem(_ raw: String) -> String {
         var w = raw.lowercased()
@@ -213,48 +279,6 @@ enum TranscriptSearch {
         }
         w = w.filter { $0.isLetter || $0.isNumber }
         guard w.count >= 4 else { return w }
-
-        let suffixes: [(suffix: String, replacement: String, minBase: Int)] = [
-            ("izations", "", 3),
-            ("isations", "", 3),
-            ("ization", "", 3),
-            ("isation", "", 3),
-            ("ational", "at", 3),
-            ("ications", "y", 3),
-            ("ication", "y", 3),
-            ("ations", "at", 3),
-            ("ation", "at", 3),
-            ("itions", "", 3),
-            ("ition", "", 3),
-            ("ments", "", 3),
-            ("ment", "", 3),
-            ("ness", "", 3),
-            ("less", "", 3),
-            ("able", "", 3),
-            ("ible", "", 3),
-            ("tions", "", 3),
-            ("sions", "", 3),
-            ("tion", "", 3),
-            ("sion", "", 3),
-            ("ance", "", 3),
-            ("ence", "", 3),
-            ("ally", "", 3),
-            ("ing", "", 3),
-            ("ied", "y", 2),
-            ("ies", "y", 2),
-            ("ful", "", 3),
-            ("ive", "", 3),
-            ("ous", "", 3),
-            ("ity", "", 3),
-            ("ers", "", 4),
-            ("ors", "", 4),
-            ("ed", "", 3),
-            ("er", "", 4),
-            ("or", "", 4),
-            ("ly", "", 4),
-            ("es", "", 3),
-            ("s", "", 3)
-        ]
 
         for rule in suffixes {
             if w.hasSuffix(rule.suffix) {
@@ -309,6 +333,17 @@ enum TranscriptSearch {
         Set(rawTokens(text).map(stem).filter { $0.count >= 2 })
     }
 
+    /// Same result, remembering each word's stem. Calls repeat the same words thousands of times.
+    static func stems(_ text: String, known: inout [String: String]) -> Set<String> {
+        var result = Set<String>()
+        for token in rawTokens(text) {
+            let word = known[token] ?? stem(token)
+            known[token] = word
+            if word.count >= 2 { result.insert(word) }
+        }
+        return result
+    }
+
     static func contentStems(_ text: String) -> Set<String> {
         let filtered = rawTokens(text).filter { !queryBoilerplate.contains($0) }
         return Set(filtered.map(stem).filter { $0.count >= 2 })
@@ -356,24 +391,36 @@ struct TranscriptEvidence {
     let speaker: String
     let sentence: String
     let excerpt: String
+    /// Set when this is one of the user's own notes. `source` then only carries its ID and text.
+    var note: UserNote? = nil
 
     var label: String { "\(speaker.prefix(80)) · \(excerpt)" }
+    /// Nil for a note that isn't about a moment in the recording.
+    var time: String? { note == nil ? source.formattedTime : note?.formattedTime }
 
     static func all(in meeting: MeetingRecord, english: Bool) -> [Self] {
         var result: [Self] = []
-        for segment in meeting.segments {
-            let who = meeting.speaker(for: segment.speakerId)?.label ?? "Unidentified"
-            for sentence in TranscriptText.sentences(segment.displayText(englishOnly: english)) {
+        func add(_ segment: TranscriptSegment, who: String, sentences: [String], note: UserNote? = nil) {
+            for sentence in sentences {
                 var remaining = sentence[...]
                 while !remaining.isEmpty {
                     let window = remaining.prefix(480)
                     let boundary = window.endIndex == sentence.endIndex ? window.endIndex :
                         (window.lastIndex(where: \.isWhitespace).map { sentence.index(after: $0) } ?? window.endIndex)
                     result.append(Self(source: segment, speaker: who, sentence: sentence,
-                                       excerpt: String(remaining[..<boundary])))
+                                       excerpt: String(remaining[..<boundary]), note: note))
                     remaining = remaining[boundary...]
                 }
             }
+        }
+        for segment in meeting.segments {
+            add(segment, who: meeting.speaker(for: segment.speakerId)?.label ?? "Unidentified",
+                sentences: TranscriptText.sentences(segment.displayText(englishOnly: english)))
+        }
+        for note in meeting.userNotes {
+            let time = note.time ?? 0
+            add(TranscriptSegment(id: note.id, speakerId: note.id, text: note.text, startTime: time, endTime: time),
+                who: "My note", sentences: [note.text.components(separatedBy: .newlines).joined(separator: " ")], note: note)
         }
         return result
     }
@@ -385,11 +432,13 @@ struct TranscriptEvidence {
         let fallbackStems = queryStems.isEmpty ? TranscriptSearch.stems(question) : queryStems
         let queryConcepts = TranscriptSearch.conceptGroups(for: fallbackStems)
         let queryTokens = Set(TranscriptSearch.rawTokens(question))
+        var known: [String: String] = [:], speakers: [String: Set<String>] = [:]
 
         return rows.indices.map { i in
             let row = rows[i]
-            let rowStems = TranscriptSearch.stems(row.label)
-            let speakerTokens = Set(TranscriptSearch.rawTokens(row.speaker))
+            let rowStems = TranscriptSearch.stems(row.label, known: &known)
+            let speakerTokens = speakers[row.speaker] ?? Set(TranscriptSearch.rawTokens(row.speaker))
+            speakers[row.speaker] = speakerTokens
 
             var direct = 0
             var total = 0
@@ -586,9 +635,11 @@ final class MeetingSummarizer: Sendable {
         return LanguageModelSession(model: model, instructions: instructions)
     }
 
-    private func numbered(_ rows: [TranscriptEvidence]) -> String {
-        rows.enumerated().map { n, row in
-            "[\(n + 1)] " + row.label.components(separatedBy: .newlines).joined(separator: " ")
+    private func numbered(_ rows: [TranscriptEvidence]) -> String { numbered(rows.map(\.label)) }
+
+    private func numbered(_ lines: [String]) -> String {
+        lines.enumerated().map { n, line in
+            "[\(n + 1)] " + line.components(separatedBy: .newlines).joined(separator: " ")
         }.joined(separator: "\n")
     }
 
@@ -673,6 +724,10 @@ final class MeetingSummarizer: Sendable {
         var seen = Set<String>()
         for row in verified {
             guard seen.insert(row.source.id.uuidString + row.sentence).inserted else { continue }
+            if let note = row.note {
+                report.append(note: note)
+                continue
+            }
             let caution = row.source.needsReview ? " · Check wording" : ""
             report.append("- [\(row.source.formattedTime)] \(row.speaker) — \(row.sentence)\(caution)", sources: [row.source])
         }
@@ -706,8 +761,12 @@ final class MeetingSummarizer: Sendable {
     }
 
     private func select(_ rows: [TranscriptEvidence], question: String, instructions: String) async throws -> (answered: Bool, sources: [Int]) {
+        try await select(lines: rows.map(\.label), question: question, instructions: instructions)
+    }
+
+    func select(lines: [String], question: String, instructions: String) async throws -> (answered: Bool, sources: [Int]) {
         let reply = try await session(instructions).respond(
-            to: "Question: \(question)\nTranscript:\n\(numbered(rows))", schema: EvidenceSchema.build(custom: false),
+            to: "Question: \(question)\nTranscript:\n\(numbered(lines))", schema: EvidenceSchema.build(custom: false),
             options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 96))
         let answered = (try? reply.content.value(Bool.self, forProperty: "answered")) ?? false
         let sources = try reply.content.value([Int].self, forProperty: "sources")

@@ -7,6 +7,7 @@ enum DeckDetailTab: String, CaseIterable, Identifiable {
     case transcript
     case summary
     case ask
+    case notes
 
     var id: String { rawValue }
 
@@ -15,6 +16,7 @@ enum DeckDetailTab: String, CaseIterable, Identifiable {
         case .transcript: return "TRANSCRIPT"
         case .summary: return "SUMMARY"
         case .ask: return "ASK"
+        case .notes: return "NOTES"
         }
     }
 }
@@ -39,6 +41,8 @@ struct MainWindowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var detailTab: DeckDetailTab = .transcript
+    /// Too narrow for every label in the full deck's top row, so its lamps, counts and PIN/MINI text are dropped.
+    @State private var isNarrowDeck = false
     @State private var showVoices = false
 
     init(controller: MeetingController, initialTab: DeckDetailTab = .transcript, initialShowVoices: Bool = false) {
@@ -73,6 +77,13 @@ struct MainWindowView: View {
     // Mini-mode inline Quick Ask state
     @State private var miniQuestionDraft = ""
     @State private var showMiniAnswerCard = false
+
+    /// The field a menu command wants to type in. The field clears it once it has focus.
+    @State private var focus: DeckFocus?
+    @State private var askAllCalls = false
+    /// Unsent notes, kept while you look at another tab or meeting.
+    @State private var noteDrafts: [UUID: NoteDraft] = [:]
+    @State private var noteTarget: UUID?
 
     private var selectedMeeting: MeetingRecord? { controller.selectedMeeting }
 
@@ -113,6 +124,7 @@ struct MainWindowView: View {
             if meeting.speakers.contains(where: { $0.label.localizedCaseInsensitiveContains(query) }) { return true }
             if meeting.segments.contains(where: { $0.matchesSearch(query) }) { return true }
             if let summary = meeting.summary?.text, summary.localizedCaseInsensitiveContains(query) { return true }
+            if meeting.userNotes.contains(where: { $0.text.localizedStandardContains(query) }) { return true }
             return false
         }
     }
@@ -253,6 +265,7 @@ struct MainWindowView: View {
             toastDismissTask?.cancel()
             undoExpireTask?.cancel()
         }
+        .onReceive(controller.deckCommands, perform: perform)
         .sheet(isPresented: $showVocabulary) { VocabularyView(controller: controller) }
         .task(id: selectedMeeting?.id) {
             if let id = selectedMeeting?.id { controller.refreshNotes(for: id) }
@@ -376,20 +389,8 @@ struct MainWindowView: View {
                                 importButton(height: 16, fontSize: 8)
                             }
                             if selectedMeeting != nil {
-                                Button {
-                                    animateIfAllowed(.easeOut(duration: 0.12)) {
-                                        detailTab = detailTab == .summary ? .transcript : .summary
-                                    }
-                                } label: {
-                                    Text(detailTab == .summary ? "TRANSCRIPT" : "SUMMARY")
-                                        .font(AppTheme.monoLabel(8, weight: .bold))
-                                        .tracking(0.5)
-                                        .foregroundStyle(AppTheme.ledBlue)
-                                        .padding(.horizontal, 5.5)
-                                        .frame(height: 16)
-                                }
-                                .buttonStyle(HardwareKeyButtonStyle(cornerRadius: 2.5))
-                                .help(detailTab == .summary ? "Show transcript" : "Show summary")
+                                compactTabButton(.summary, hint: "⌘2")
+                                compactTabButton(.notes, hint: "⌘4")
                             }
                             if selectedIsLive && controller.phase == .finalizing {
                                 WinampTelemetryBadge(text: "SAVING…", tint: AppTheme.inkSecondary)
@@ -443,8 +444,12 @@ struct MainWindowView: View {
                     if let meeting = selectedMeeting {
                         meetingDetailStatusBar(for: meeting, compact: true)
 
+                        replayBar(for: meeting, compact: true)
+
                         if detailTab == .summary {
                             summary(for: meeting)
+                        } else if detailTab == .notes {
+                            notes(for: meeting, compact: true)
                         } else {
                             TranscriptView(
                                 controller: controller,
@@ -485,6 +490,7 @@ struct MainWindowView: View {
                         meeting: meeting,
                         isLive: selectedIsLive && controller.phase.isRecording,
                         questionDraft: $miniQuestionDraft,
+                        focus: $focus,
                         showAnswerCard: $showMiniAnswerCard,
                         onExpandToAsk: {
                             detailTab = .ask
@@ -497,7 +503,27 @@ struct MainWindowView: View {
         }
     }
 
+    /// Shows a tab in the compact deck, or returns to the transcript when it is already showing.
+    private func compactTabButton(_ tab: DeckDetailTab, hint: String) -> some View {
+        let isActive = detailTab == tab
+        return Button {
+            animateIfAllowed(.easeOut(duration: 0.12)) { detailTab = isActive ? .transcript : tab }
+        } label: {
+            Text(tab.label)
+                .font(AppTheme.monoLabel(8, weight: .bold))
+                .tracking(0.5)
+                .foregroundStyle(isActive ? AppTheme.activeHighlight : AppTheme.ledBlue)
+                .padding(.horizontal, 5.5)
+                .frame(height: 16)
+        }
+        .buttonStyle(HardwareKeyButtonStyle(variant: isActive ? .active : .standard, cornerRadius: 2.5))
+        .fixedSize()
+        .help(isActive ? "Show transcript (⌘1)" : "Show \(tab.label.lowercased()) (\(hint))")
+        .accessibilityLabel(isActive ? "Show transcript" : "Show \(tab.label.lowercased())")
+    }
+
     private var compactStreamTitle: String {
+        if detailTab == .notes && selectedMeeting != nil { return "MY NOTES" }
         if detailTab == .summary && selectedMeeting != nil { return selectedIsLive && controller.phase.canStop ? "LIVE SUMMARY" : "SUMMARY" }
         if selectedIsLive && controller.phase.canStop { return "LIVE TRANSCRIPT" }
         if let meeting = selectedMeeting {
@@ -755,9 +781,10 @@ struct MainWindowView: View {
             // Right: Mode Rack Switches + Export + Window Utility Keys (Pin & Mini)
             if !showVoices, let meeting = selectedMeeting {
                 HStack(spacing: 4) {
-                    modeSwitchButton(.transcript, badge: nil)
-                    modeSwitchButton(.summary, badge: nil)
-                    modeSwitchButton(.ask, badge: meeting.qaHistory.isEmpty ? nil : "\(meeting.qaHistory.count)")
+                    modeSwitchButton(.transcript, badge: nil, hint: "⌘1")
+                    modeSwitchButton(.summary, badge: nil, hint: "⌘2")
+                    modeSwitchButton(.ask, badge: meeting.qaHistory.isEmpty ? nil : "\(meeting.qaHistory.count)", hint: "⌘3")
+                    modeSwitchButton(.notes, badge: meeting.userNotes.isEmpty ? nil : "\(meeting.userNotes.count)", hint: "⌘4")
                 }
 
                 exportMenu(for: meeting)
@@ -774,6 +801,8 @@ struct MainWindowView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .onGeometryChange(for: Bool.self) { $0.size.width < 940 } action: { isNarrowDeck = $0 }
         .background(
             LinearGradient(
                 colors: [AppTheme.controlDeckTop, AppTheme.controlDeckBottom],
@@ -794,9 +823,11 @@ struct MainWindowView: View {
                 HardwareLED(color: AppTheme.signalOrange, isOn: floatOnTop, size: 4.5)
                 Image(systemName: floatOnTop ? "pin.fill" : "pin")
                     .font(.system(size: 8.5, weight: .bold))
-                Text("PIN")
-                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                    .tracking(0.6)
+                if isCompactMode || !isNarrowDeck {
+                    Text("PIN")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.6)
+                }
             }
             .foregroundStyle(floatOnTop ? AppTheme.activeHighlight : AppTheme.inkSecondary)
             .padding(.horizontal, 7)
@@ -817,9 +848,11 @@ struct MainWindowView: View {
             HStack(spacing: 3.5) {
                 Image(systemName: isCompact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
                     .font(.system(size: 8, weight: .bold))
-                Text(isCompact ? "FULL" : "MINI")
-                    .font(AppTheme.monoLabel(8.5, weight: .bold))
-                    .tracking(0.6)
+                if isCompact || !isNarrowDeck {
+                    Text(isCompact ? "FULL" : "MINI")
+                        .font(AppTheme.monoLabel(8.5, weight: .bold))
+                        .tracking(0.6)
+                }
             }
             .foregroundStyle(AppTheme.activeHighlight)
             .padding(.horizontal, 7)
@@ -828,9 +861,10 @@ struct MainWindowView: View {
         .buttonStyle(HardwareKeyButtonStyle(variant: .active))
         .fixedSize()
         .help(isCompact ? "Expand to full review mode (⇧⌘M)" : "Switch to compact call deck (⇧⌘M)")
+        .accessibilityLabel(isCompact ? "Full deck" : "Mini deck")
     }
 
-    private func modeSwitchButton(_ tab: DeckDetailTab, badge: String?) -> some View {
+    private func modeSwitchButton(_ tab: DeckDetailTab, badge: String?, hint: String) -> some View {
         let isActive = detailTab == tab
         return Button {
             animateIfAllowed(.easeOut(duration: 0.14)) {
@@ -838,11 +872,11 @@ struct MainWindowView: View {
             }
         } label: {
             HStack(spacing: 5) {
-                HardwareLED(color: AppTheme.signalOrange, isOn: isActive, size: 4)
+                if !isNarrowDeck { HardwareLED(color: AppTheme.signalOrange, isOn: isActive, size: 4) }
                 Text(tab.label)
                     .font(AppTheme.monoLabel(9, weight: .bold))
                     .tracking(0.6)
-                if let badge {
+                if let badge, !isNarrowDeck {
                     Text(badge)
                         .font(AppTheme.monoLabel(8, weight: .bold))
                         .foregroundStyle(isActive ? AppTheme.signalOrange : AppTheme.inkTertiary)
@@ -861,6 +895,7 @@ struct MainWindowView: View {
         .buttonStyle(HardwareKeyButtonStyle(variant: isActive ? .active : .standard))
         .lineLimit(1)
         .fixedSize()
+        .help("\(tab.label.capitalized) (\(hint))")
     }
 
     // MARK: - Left Archive & Voices Rail (Expanded Mode — Winamp Playlist Aesthetic)
@@ -926,7 +961,7 @@ struct MainWindowView: View {
         let totalRuntime = visible.reduce(0.0) { $0 + max(0, $1.durationSeconds) }
         return VStack(spacing: 0) {
             if !controller.meetings.isEmpty {
-                SidebarSearchField(text: sidebarSearchBinding, prompt: "Search transcripts…")
+                SidebarSearchField(text: sidebarSearchBinding, prompt: "Search transcripts…", focus: $focus)
                     .padding(.horizontal, 8)
                     .padding(.top, 7)
                     .padding(.bottom, 6)
@@ -1029,7 +1064,7 @@ struct MainWindowView: View {
             Button("Cancel", role: .cancel) {}
         } message: { removal in
             let count = removal.ids.count
-            Text("This deletes \(count) \(count == 1 ? "transcript" : "transcripts") and associated notes, summaries and Q&A from this Mac. Active recordings and saved voice profiles are kept.")
+            Text("This deletes \(count) \(count == 1 ? "transcript" : "transcripts") and associated notes, summaries, Q&A and saved audio from this Mac. Active recordings and saved voice profiles are kept.")
         }
     }
 
@@ -1163,6 +1198,8 @@ struct MainWindowView: View {
                     openTurn: openTurn
                 )
             } else if let meeting = selectedMeeting {
+                replayBar(for: meeting, compact: false)
+
                 switch detailTab {
                 case .transcript:
                     VStack(spacing: 0) {
@@ -1194,6 +1231,18 @@ struct MainWindowView: View {
                     }
                 case .summary:
                     summary(for: meeting, statusBanner: AnyView(meetingDetailStatusBar(for: meeting, compact: false)))
+                case .notes:
+                    notes(for: meeting, compact: false)
+                case .ask where askAllCalls:
+                    ArchiveAskView(
+                        controller: controller,
+                        job: controller.archiveQA,
+                        unavailableReason: MeetingSummarizer.unavailableReason,
+                        scopeSwitch: askScopeSwitch,
+                        focus: $focus,
+                        onOpen: { openTurn(meetingID: $0, segmentID: $1) },
+                        onToast: { icon, text in showToast(icon: icon, text: text) }
+                    )
                 case .ask:
                     LiveMeetingQAView(
                         controller: controller,
@@ -1203,7 +1252,9 @@ struct MainWindowView: View {
                         isLive: selectedIsLive && controller.phase.isRecording,
                         unavailableReason: MeetingSummarizer.unavailableReason,
                         onToast: { icon, text in showToast(icon: icon, text: text) },
-                        statusBanner: AnyView(meetingDetailStatusBar(for: meeting, compact: false))
+                        statusBanner: AnyView(meetingDetailStatusBar(for: meeting, compact: false)),
+                        scopeSwitch: AnyView(askScopeSwitch),
+                        focus: $focus
                     )
                     .id(meeting.id)
                 }
@@ -1219,6 +1270,76 @@ struct MainWindowView: View {
             }
         }
         .background(AppTheme.surfacePrimary)
+    }
+
+    private var askScopeSwitch: some View {
+        HardwareRockerSwitch(
+            selection: $askAllCalls,
+            options: [.init(value: false, label: "THIS CALL"), .init(value: true, label: "ALL CALLS")],
+            compact: true
+        )
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func replayBar(for meeting: MeetingRecord, compact: Bool) -> some View {
+        if meeting.id != controller.activeMeetingID,
+           controller.savedAudioIDs.contains(meeting.id) || controller.preparingAudioIDs.contains(meeting.id) {
+            ReplayBar(player: controller.replay, controller: controller, meeting: meeting, compact: compact)
+        }
+    }
+
+    private func notes(for meeting: MeetingRecord, compact: Bool) -> some View {
+        MeetingNotesView(
+            controller: controller,
+            meeting: meeting,
+            isLive: selectedIsLive && controller.phase.canStop,
+            compact: compact,
+            draft: Binding(get: { noteDrafts[meeting.id] ?? NoteDraft() },
+                           set: { noteDrafts[meeting.id] = $0.text.isEmpty ? nil : $0 }),
+            target: $noteTarget,
+            focus: $focus,
+            onJump: { openTurn(meetingID: meeting.id, segmentID: $0) }
+        )
+        .id(meeting.id)
+    }
+
+    private func perform(_ command: DeckCommand) {
+        switch command {
+        case .show(let tab):
+            showVoices = false
+            // The compact deck asks from its own strip instead of a tab.
+            if tab == .ask, isCompactMode { focus = .ask } else { detailTab = tab }
+        case .search:
+            isCompactMode = false
+            showVoices = false
+            focus = .search
+        case .ask:
+            showVoices = false
+            askAllCalls = false
+            if !isCompactMode { detailTab = .ask }
+            focus = .ask
+        case .askAll:
+            isCompactMode = false
+            showVoices = false
+            askAllCalls = true
+            detailTab = .ask
+            focus = .askAll
+        case .addNote:
+            showVoices = false
+            detailTab = .notes
+            focus = .note
+        case .copyMarkdown:
+            guard let meeting = selectedMeeting else { return }
+            controller.copyMarkdownToClipboard(meeting: meeting)
+            showToast(icon: "doc.on.doc", text: "Copied Markdown")
+        case .step(let offset):
+            // Moves through what the sidebar shows, so a search or tag filter applies.
+            let ids = filteredMeetings.map(\.id)
+            guard !ids.isEmpty else { return }
+            let current = controller.selectedMeetingID.flatMap(ids.firstIndex)
+            controller.selectedMeetingID = ids[current.map { max(0, min(ids.count - 1, $0 + offset)) } ?? 0]
+        }
     }
 
     private func summary(for meeting: MeetingRecord, statusBanner: AnyView? = nil) -> some View {
@@ -1244,6 +1365,8 @@ struct MainWindowView: View {
     private func captureModeMenu(height: CGFloat) -> some View {
         let mode = controller.captureMode
         return Menu {
+            Toggle("Save Audio for Replay", isOn: $controller.savesAudio)
+            Divider()
             Picker("Audio Source", selection: $controller.captureMode) {
                 ForEach(AudioCaptureMode.allCases) { option in
                     Label(option.menuTitle, systemImage: option.icon).tag(option)
@@ -1259,6 +1382,9 @@ struct MainWindowView: View {
                     .font(AppTheme.monoLabel(9.5, weight: .bold))
                     .tracking(0.4)
                     .lineLimit(1)
+                if controller.savesAudio {
+                    HardwareLED(color: AppTheme.signalOrange, isOn: true, size: 4.5)
+                }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 7.5, weight: .bold))
                     .foregroundStyle(AppTheme.inkTertiary)
@@ -1271,7 +1397,7 @@ struct MainWindowView: View {
         .buttonStyle(HardwareKeyButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Audio source: \(mode.description)")
+        .help("Audio source: \(mode.description). \(controller.savesAudio ? "Audio is saved for replay." : "Audio isn’t saved.")")
     }
 
     private var languageMenu: some View {
@@ -1539,8 +1665,18 @@ struct MainWindowView: View {
         searchText = ""
         selectedTag = nil
         controller.selectedMeetingID = meetingID
-        transcriptTarget = segmentID
         showVoices = false
+        let meeting = controller.selectedMeeting
+        if meeting?.userNotes.contains(where: { $0.id == segmentID }) == true {
+            noteTarget = segmentID
+            detailTab = .notes
+            return
+        }
+        transcriptTarget = segmentID
+        // Line up the replay with the sentence, ready for Play.
+        if !controller.replay.isPlaying, let line = meeting?.segments.first(where: { $0.id == segmentID }) {
+            controller.seekReplay(meetingID, to: line.startTime)
+        }
         detailTab = .transcript
     }
 
@@ -1610,6 +1746,20 @@ struct MainWindowView: View {
         }
 
         Divider()
+
+        if controller.savedAudioIDs.contains(meeting.id) {
+            Button {
+                controller.revealAudioInFinder(for: meeting.id)
+            } label: {
+                Label("Show Audio in Finder", systemImage: "waveform")
+            }
+            Button {
+                controller.deleteAudio(for: meeting.id)
+                showToast(icon: "trash", text: "Moved audio to Trash")
+            } label: {
+                Label("Delete Audio, Keep Transcript", systemImage: "waveform.slash")
+            }
+        }
 
         Button(role: .destructive) {
             removeTranscripts([meeting.id])
@@ -2019,6 +2169,7 @@ private struct CompactQuickAskModule: View {
     let meeting: MeetingRecord
     let isLive: Bool
     @Binding var questionDraft: String
+    @Binding var focus: DeckFocus?
     @Binding var showAnswerCard: Bool
     let onExpandToAsk: () -> Void
     var onToast: (String, String) -> Void
@@ -2108,6 +2259,7 @@ private struct CompactQuickAskModule: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(AppTheme.ink)
                         .disabled(!canType)
+                        .deckFocus(.ask, $focus)
                         .onSubmit { submit(questionDraft) }
                 }
                 .padding(.horizontal, 7)
@@ -2244,6 +2396,7 @@ private struct ExpandedQuickAskDock: View {
 struct SidebarSearchField: View {
     @Binding var text: String
     var prompt = "Search…"
+    var focus: Binding<DeckFocus?> = .constant(nil)
 
     var body: some View {
         HStack(spacing: 6) {
@@ -2253,6 +2406,7 @@ struct SidebarSearchField: View {
 
             TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
+                .deckFocus(.search, focus)
                 .font(.system(size: 11.5))
                 .foregroundStyle(AppTheme.ink)
 

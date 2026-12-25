@@ -12,6 +12,9 @@ struct LiveMeetingQAView: View {
     let unavailableReason: String?
     var onToast: (String, String) -> Void
     var statusBanner: AnyView? = nil
+    /// Switches between this call and all calls.
+    var scopeSwitch: AnyView? = nil
+    @Binding var focus: DeckFocus?
 
     @State private var questionDraft = ""
     @State private var copiedEntryID: UUID?
@@ -48,6 +51,7 @@ struct LiveMeetingQAView: View {
         VStack(spacing: 0) {
             // Aligned 34px Quick-Prompts Sub-Bar + Clear History
             DeckSubBar(height: AppTheme.subBarHeight, horizontalPadding: 14) {
+                scopeSwitch
                 if hasTranscriptContent {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
@@ -385,6 +389,7 @@ struct LiveMeetingQAView: View {
                 .foregroundStyle(AppTheme.ink)
                 .lineLimit(1...4)
                 .disabled(!canAsk)
+                .deckFocus(.ask, $focus)
                 .onSubmit { submit(questionDraft) }
             }
             .padding(.horizontal, 9)

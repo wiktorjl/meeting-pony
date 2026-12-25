@@ -13,9 +13,9 @@ struct RecordingSummaryTests {
         })
     }
 
-    @Test func deckTabsReplaceNotesAndOldSummaryWithSingleSummaryTab() {
-        #expect(DeckDetailTab.allCases == [.transcript, .summary, .ask])
-        #expect(DeckDetailTab.allCases.map(\.label) == ["TRANSCRIPT", "SUMMARY", "ASK"])
+    @Test func deckTabsHaveOneSummaryAndTheUsersOwnNotes() {
+        #expect(DeckDetailTab.allCases == [.transcript, .summary, .ask, .notes])
+        #expect(DeckDetailTab.allCases.map(\.label) == ["TRANSCRIPT", "SUMMARY", "ASK", "NOTES"])
     }
 
     @Test func localSummaryExtractsFocusPurposeTopicsAndGroundedKeyPoints() throws {

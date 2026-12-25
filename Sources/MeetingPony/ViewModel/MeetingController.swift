@@ -102,6 +102,7 @@ final class MeetingController: ObservableObject {
     }
     @Published var selectedMeetingID: UUID? {
         didSet {
+            if let open = replay.meetingID, open != selectedMeetingID { replay.close() }
             guard selectedMeetingID != oldValue, let id = selectedMeetingID else { return }
             guard id != activeMeetingID,
                   useOnDeviceSummaryModel,
@@ -208,7 +209,12 @@ final class MeetingController: ObservableObject {
     @Published private(set) var translatingMeetingIDs: Set<UUID> = []
 
     @Published var phase: RecordingPhase = .idle {
-        didSet { if phase != oldValue { updateSummaryClock() } }
+        didSet {
+            guard phase != oldValue else { return }
+            updateSummaryClock()
+            // The microphone would hear the replay and transcribe it.
+            if phase != .idle, replay.isPlaying { replay.pause() }
+        }
     }
     var isRemoteTapActive: Bool { callChannel.isCapturing }
     var isMicCaptureActive: Bool { micChannel.isCapturing }
@@ -237,6 +243,26 @@ final class MeetingController: ObservableObject {
     @Published private(set) var recognition: SpeakerRecognition
     /// Streaming live/recorded Q&A state, isolated so token updates only re-render the Q&A view.
     let qaJob = QAJob()
+    /// Questions about every meeting. The answers quote many meetings, so they aren't saved.
+    let archiveQA = ArchiveQAJob()
+    /// Menu commands for the window, which owns the selected tab and keyboard focus.
+    let deckCommands = PassthroughSubject<DeckCommand, Never>()
+
+    // MARK: - Saved audio
+
+    /// Off unless the user turns it on: Meeting Pony otherwise never writes audio to disk.
+    @Published var savesAudio: Bool {
+        didSet {
+            guard savesAudio != oldValue else { return }
+            preferences?.set(savesAudio, forKey: "saveAudioForReplay")
+        }
+    }
+    @Published private(set) var savedAudioIDs: Set<UUID> = []
+    /// Recordings whose audio is being compressed.
+    @Published private(set) var preparingAudioIDs: Set<UUID> = []
+    let replay = ReplayPlayer()
+    let audioArchive: AudioArchive
+    private var recorder: SessionAudioRecorder?
 
     // MARK: - Engines
 
@@ -269,6 +295,8 @@ final class MeetingController: ObservableObject {
         callChannel = AudioChannel(kind: .call, meter: meters.remoteAccumulator)
         micChannel = AudioChannel(kind: .microphone, meter: meters.micAccumulator)
         self.store = store
+        audioArchive = AudioArchive(rootDirectoryURL: store.rootDirectoryURL)
+        savesAudio = preferences?.bool(forKey: "saveAudioForReplay") ?? false
         self.systemTap = systemTap
         self.microphone = microphone
         self.preferences = preferences
@@ -391,6 +419,7 @@ final class MeetingController: ObservableObject {
         if selectedMeetingID == nil {
             selectedMeetingID = meetings.first?.id
         }
+        loadSavedAudio()
         if !snapshot.updatedIDs.isEmpty {
             for meeting in snapshot.meetings where snapshot.updatedIDs.contains(meeting.id) {
                 store.save(meeting)
@@ -427,7 +456,8 @@ final class MeetingController: ObservableObject {
 
     @discardableResult
     func flushPendingSavesForQuit() -> [UUID: Error] {
-        store.flushNow()
+        audioArchive.emptyDeleted()
+        return store.flushNow()
     }
 
     func finishAndFlushForQuit(timeout: Duration = .seconds(8)) async -> [UUID: Error] {
@@ -438,9 +468,11 @@ final class MeetingController: ObservableObject {
         }
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
-        while phase != .idle && clock.now < deadline {
+        // Audio that isn't compressed in time is finished on the next launch.
+        while (phase != .idle || !preparingAudioIDs.isEmpty) && clock.now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
+        audioArchive.emptyDeleted()
         return store.flushNow()
     }
 
@@ -648,6 +680,7 @@ final class MeetingController: ObservableObject {
             summaryTasks.removeValue(forKey: id)?.task.cancel()
             pendingSummaryRefresh.remove(id)
             if qaJob.meetingID == id { cancelQuestion() }
+            setAudioAside(for: id, title: meeting.title)
             if recognition.meetingID == id { recognition.beginMeeting(nil) }
             if selectedMeetingID == id { nextIndex = kept.count }
             removed.append(meeting)
@@ -657,6 +690,7 @@ final class MeetingController: ObservableObject {
             errorBanner = "Couldn’t delete \(subject). \(first.error.localizedDescription)"
         }
         guard !removed.isEmpty else { return [] }
+        archiveQA.forget(meetings: Set(removed.map(\.id)))
         meetings = kept
         if let nextIndex {
             selectedMeetingID = nextIndex < kept.count ? kept[nextIndex].id : kept.last?.id
@@ -679,6 +713,7 @@ final class MeetingController: ObservableObject {
             selectedMeetingID = meetings.first?.id
         }
         restored.forEach(store.save)
+        for id in restored.map(\.id) where audioArchive.restoreDeleted(id) { savedAudioIDs.insert(id) }
     }
 
     /// All distinct tags currently used across recordings (sorted alphabetically, case-insensitive).
@@ -713,6 +748,7 @@ final class MeetingController: ObservableObject {
         liveCaptions.items = []
         cancelVolatileTranslations()
         hasNotifiedMissingPackThisSession = false
+        startSavingAudio(for: id)
     }
 
     /// Starts `channel`'s recognizer for this recording. Its results arrive on the main actor.
@@ -826,11 +862,13 @@ final class MeetingController: ObservableObject {
                 await cleanupCaptureHardware()
                 if let failedID = activeMeetingID,
                    let idx = meetings.firstIndex(where: { $0.id == failedID }),
-                   meetings[idx].segments.isEmpty,
+                   meetings[idx].segments.isEmpty, meetings[idx].userNotes.isEmpty,
                    (try? store.delete(id: failedID)) != nil {
                     meetings.remove(at: idx)
                     selectedMeetingID = meetings.first?.id
                 }
+                await recorder?.discard()
+                recorder = nil
                 activeMeetingID = nil
                 phase = .idle
                 if !Task.isCancelled { errorBanner = error.localizedDescription }
@@ -845,14 +883,14 @@ final class MeetingController: ObservableObject {
         let clock = recordingClock
         do {
             if let system {
-                try await systemTap.startAsync(onAudio: gate.whenActive(call.sink(for: system, echo: echoDetector, clock: clock))) { [weak self] event in
+                try await systemTap.startAsync(onAudio: gate.whenActive(call.sink(for: system, echo: echoDetector, clock: clock, recorder: recorder))) { [weak self] event in
                     Task { @MainActor [weak self] in self?.captureChanged(event, on: call, gate: gate) }
                 }
                 call.isCapturing = true
             }
             try Task.checkCancellation()
             if let mic {
-                try await microphone.startAsync(onAudio: gate.whenActive(local.sink(for: mic, echo: echoDetector, clock: clock))) { [weak self] event in
+                try await microphone.startAsync(onAudio: gate.whenActive(local.sink(for: mic, echo: echoDetector, clock: clock, recorder: recorder))) { [weak self] event in
                     Task { @MainActor [weak self] in self?.captureChanged(event, on: local, gate: gate) }
                 }
                 local.isCapturing = true
@@ -1045,7 +1083,7 @@ final class MeetingController: ObservableObject {
                     playAudioOutLoud: playOutLoud,
                     speedMultiplier: speedMultiplier,
                     readAhead: readAhead,
-                    onAudio: callChannel.sink(for: transcriber),
+                    onAudio: callChannel.sink(for: transcriber, recorder: recorder),
                     onProgress: { [weak self] elapsed, total in
                         Task { @MainActor [weak self] in
                             guard let self, self.activeMeetingID == record.id, self.phase.isRecording else { return }
@@ -1064,11 +1102,13 @@ final class MeetingController: ObservableObject {
                 await cleanupCaptureHardware()
                 if let failedID = activeMeetingID,
                    let idx = meetings.firstIndex(where: { $0.id == failedID }),
-                   meetings[idx].segments.isEmpty,
+                   meetings[idx].segments.isEmpty, meetings[idx].userNotes.isEmpty,
                    (try? store.delete(id: failedID)) != nil {
                     meetings.remove(at: idx)
                     selectedMeetingID = meetings.first?.id
                 }
+                await recorder?.discard()
+                recorder = nil
                 activeMeetingID = nil
                 phase = .idle
                 if !Task.isCancelled { errorBanner = error.localizedDescription }
@@ -1234,6 +1274,11 @@ final class MeetingController: ObservableObject {
                     meetings[idx].durationSeconds = lastEnd
                 }
                 store.save(meetings[idx])
+            }
+            if let recorder {
+                self.recorder = nil
+                await recorder.close()
+                compressAudio(for: recorder.meetingID)
             }
 
             activeMeetingID = nil
@@ -1516,6 +1561,180 @@ final class MeetingController: ObservableObject {
             qaJob.dismissError()
         }
         store.save(meetings[idx])
+    }
+
+    // MARK: - Questions about every meeting
+
+    private var archiveTask: Task<Void, Never>?
+
+    func askArchive(_ question: String) {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !archiveQA.isRunning, !meetings.isEmpty else { return }
+        archiveQA.begin(trimmed)
+        let snapshot = meetings, english = englishOnlyTranscript, summarizer = summarizer
+        archiveTask = Task { [weak self] in
+            // Several model requests can be needed, so this gets longer than a single meeting.
+            let timeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(45)) } catch { return }
+                self?.cancelArchiveQuestion(message: "This question took too long. Add a name, a topic or a period such as “last week”.")
+            }
+            defer { timeout.cancel() }
+            do {
+                let answer = try await summarizer.answer(archive: snapshot, question: trimmed, preferEnglishTranslation: english)
+                guard !Task.isCancelled, let self else { return }
+                // A meeting deleted while the answer was being written must not reappear in it.
+                self.archiveQA.finish(answer.keeping(meetings: Set(self.meetings.map(\.id))))
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.archiveQA.fail(error.localizedDescription)
+            }
+        }
+    }
+
+    func cancelArchiveQuestion(message: String? = nil) {
+        archiveTask?.cancel()
+        archiveTask = nil
+        archiveQA.fail(message)
+    }
+
+    // MARK: - Your own notes
+
+    /// The moment a new note is about: now while recording, or the replay position afterwards.
+    func noteTime(for meetingID: UUID) -> TimeInterval? {
+        if activeMeetingID == meetingID { return phase.canStop ? elapsedSeconds : nil }
+        return replay.meetingID == meetingID && replay.position > 0 ? replay.position : nil
+    }
+
+    func addNote(_ text: String, to meetingID: UUID, at time: TimeInterval?, undoManager: UndoManager? = nil) {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty, let m = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        setNotes(meetings[m].userNotes + [UserNote(text: body, time: time)], in: meetingID, action: "Add Note", undoManager: undoManager)
+    }
+
+    /// Clearing a note's text deletes it.
+    func updateNote(_ noteID: UUID, in meetingID: UUID, text: String, undoManager: UndoManager? = nil) {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return deleteNote(noteID, in: meetingID, undoManager: undoManager) }
+        guard var notes = meetings.first(where: { $0.id == meetingID })?.userNotes,
+              let n = notes.firstIndex(where: { $0.id == noteID }), notes[n].text != body else { return }
+        notes[n].text = body
+        setNotes(notes, in: meetingID, action: "Edit Note", undoManager: undoManager)
+    }
+
+    func deleteNote(_ noteID: UUID, in meetingID: UUID, undoManager: UndoManager? = nil) {
+        guard let notes = meetings.first(where: { $0.id == meetingID })?.userNotes,
+              notes.contains(where: { $0.id == noteID }) else { return }
+        setNotes(notes.filter { $0.id != noteID }, in: meetingID, action: "Delete Note", undoManager: undoManager)
+    }
+
+    private func setNotes(_ notes: [UserNote], in meetingID: UUID, action: String, undoManager: UndoManager?) {
+        guard let m = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+        let previous = meetings[m].userNotes
+        meetings[m].userNotes = UserNote.ordered(notes)
+        store.save(meetings[m])
+        undoManager?.registerUndo(withTarget: self) { [weak undoManager] controller in
+            controller.setNotes(previous, in: meetingID, action: action, undoManager: undoManager)
+        }
+        undoManager?.setActionName(action)
+    }
+
+    // MARK: - Saving and replaying audio
+
+    private func startSavingAudio(for id: UUID) {
+        recorder = nil
+        guard savesAudio else { return }
+        do {
+            recorder = try SessionAudioRecorder(meetingID: id, archive: audioArchive) { [weak self] error in
+                Task { @MainActor [weak self] in
+                    self?.errorBanner = "Audio stopped saving. The transcript continues. \(error.localizedDescription)"
+                }
+            }
+        } catch {
+            errorBanner = "Audio can’t be saved for this recording. The transcript continues. \(error.localizedDescription)"
+        }
+    }
+
+    private func compressAudio(for id: UUID) {
+        guard preparingAudioIDs.insert(id).inserted else { return }
+        let archive = audioArchive
+        Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { Result { try archive.finish(id) } }.value
+            guard let self else { return }
+            self.preparingAudioIDs.remove(id)
+            switch result {
+            case .success(let saved):
+                guard saved else { return }
+                self.savedAudioIDs.insert(id)
+                if !self.meetings.contains(where: { $0.id == id }) { self.setAudioAside(for: id, title: "the deleted recording") }
+            case .failure(let error):
+                self.errorBanner = "Couldn’t finish saving the audio. Meeting Pony will try again the next time it opens. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Finds saved audio at launch, and finishes any that a quit or crash interrupted.
+    private func loadSavedAudio() {
+        audioArchive.emptyDeleted()
+        let known = Set(meetings.map(\.id))
+        savedAudioIDs = audioArchive.savedMeetingIDs.intersection(known)
+        for id in audioArchive.unfinishedMeetingIDs.intersection(known) where id != activeMeetingID {
+            compressAudio(for: id)
+        }
+    }
+
+    /// Deleted audio waits in its own folder while Undo is offered, then goes to the Trash.
+    private func setAudioAside(for id: UUID, title: String) {
+        if replay.meetingID == id { replay.close() }
+        if !preparingAudioIDs.contains(id) { audioArchive.removeRaw(for: id) }
+        guard savedAudioIDs.remove(id) != nil else { return }
+        do {
+            try audioArchive.markDeleted(id)
+        } catch {
+            errorBanner = "Couldn’t delete the audio of “\(title)”. \(error.localizedDescription)"
+            return
+        }
+        let archive = audioArchive
+        Task {
+            try? await Task.sleep(for: .seconds(8))
+            archive.emptyDeleted([id])
+        }
+    }
+
+    /// Moves a meeting's audio to the Trash and keeps its transcript.
+    func deleteAudio(for id: UUID) {
+        guard let meeting = meetings.first(where: { $0.id == id }) else { return }
+        setAudioAside(for: id, title: meeting.title)
+        audioArchive.emptyDeleted([id])
+    }
+
+    func revealAudioInFinder(for id: UUID) {
+        guard savedAudioIDs.contains(id) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([audioArchive.url(for: id)])
+    }
+
+    /// Replay is unavailable during a recording, when the microphone would pick it up.
+    func canReplay(_ id: UUID) -> Bool { savedAudioIDs.contains(id) && phase == .idle }
+
+    /// Moves the replay position. Opening the audio doesn't start it.
+    @discardableResult
+    func seekReplay(_ id: UUID, to time: TimeInterval?) -> Bool {
+        guard canReplay(id), let meeting = meetings.first(where: { $0.id == id }) else { return false }
+        do {
+            try replay.open(meeting, url: audioArchive.url(for: id))
+        } catch {
+            errorBanner = "Couldn’t open the audio of “\(meeting.title)”. \(error.localizedDescription)"
+            return false
+        }
+        if let time { replay.seek(to: time) }
+        return true
+    }
+
+    func playAudio(_ id: UUID, from time: TimeInterval? = nil) {
+        if seekReplay(id, to: time) { replay.play() }
+    }
+
+    func toggleReplay(_ id: UUID) {
+        if replay.meetingID == id, replay.isPlaying { replay.pause() } else { playAudio(id) }
     }
 
     // MARK: - Transcription Event Handling

@@ -118,6 +118,8 @@ struct MeetingPonyApp: App {
                     }
                     .disabled(controller.phase.isBusy)
                 }
+                Toggle("Save Audio for Replay", isOn: $controller.savesAudio)
+                    .disabled(controller.phase.isBusy)
                 Divider()
                 Button("Transcribe Audio File…") { controller.importAudioFile() }
                     .keyboardShortcut("o", modifiers: .command)
@@ -125,7 +127,17 @@ struct MeetingPonyApp: App {
                 Button("Run Demo Call") { controller.startLiveDemoCall() }
                     .disabled(controller.phase.isBusy)
             }
+            MeetingCommands(controller: controller)
             CommandGroup(after: .toolbar) {
+                Divider()
+                Button("Transcript") { controller.deckCommands.send(.show(.transcript)) }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("Summary") { controller.deckCommands.send(.show(.summary)) }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("Ask") { controller.deckCommands.send(.show(.ask)) }
+                    .keyboardShortcut("3", modifiers: .command)
+                Button("Notes") { controller.deckCommands.send(.show(.notes)) }
+                    .keyboardShortcut("4", modifiers: .command)
                 Divider()
                 Toggle("Compact Call Deck", isOn: $isCompactMode)
                     .keyboardShortcut("m", modifiers: [.command, .shift])
@@ -177,6 +189,70 @@ struct MeetingPonyApp: App {
             appDelegate.controller = controller
         }
         return controller
+    }
+}
+
+/// The Meeting and Playback menus. Every shortcut has a menu item, so it can be looked up and
+/// changed in System Settings → Keyboard.
+private struct MeetingCommands: Commands {
+    @ObservedObject var controller: MeetingController
+
+    var body: some Commands {
+        let selected = controller.selectedMeeting
+        CommandMenu("Meeting") {
+            Button("Add Note") { controller.deckCommands.send(.addNote) }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(selected == nil)
+            Divider()
+            Button("Ask About This Call") { controller.deckCommands.send(.ask) }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(selected == nil)
+            Button("Ask All Calls") { controller.deckCommands.send(.askAll) }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(controller.meetings.isEmpty)
+            Button("Search Transcripts") { controller.deckCommands.send(.search) }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(controller.meetings.isEmpty)
+            Divider()
+            Button("Previous Call in List") { controller.deckCommands.send(.step(-1)) }
+                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                .disabled(controller.meetings.isEmpty)
+            Button("Next Call in List") { controller.deckCommands.send(.step(1)) }
+                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                .disabled(controller.meetings.isEmpty)
+            Divider()
+            Button("Copy as Markdown") { controller.deckCommands.send(.copyMarkdown) }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(selected == nil)
+            Button("Export Markdown…") { if let selected { controller.exportMarkdownFile(meeting: selected) } }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(selected == nil)
+        }
+        CommandMenu("Playback") {
+            PlaybackCommands(controller: controller, player: controller.replay)
+        }
+    }
+}
+
+private struct PlaybackCommands: View {
+    @ObservedObject var controller: MeetingController
+    @ObservedObject var player: ReplayPlayer
+
+    var body: some View {
+        let id = controller.selectedMeetingID
+        let ready = id.map(controller.canReplay) ?? false
+        let isOpen = ready && player.meetingID == id
+        Button(isOpen && player.isPlaying ? "Pause Audio" : "Play Audio") { if let id { controller.toggleReplay(id) } }
+            .keyboardShortcut("p", modifiers: .command)
+            .disabled(!ready)
+        Button("Back 15 Seconds") { player.skip(by: -15) }
+            .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+            .disabled(!isOpen)
+        Button("Forward 15 Seconds") { player.skip(by: 15) }
+            .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+            .disabled(!isOpen)
+        Button("Change Speed") { player.cycleRate() }
+            .disabled(!ready)
     }
 }
 

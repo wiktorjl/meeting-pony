@@ -268,3 +268,60 @@ final class QAJob: ObservableObject {
         error = nil
     }
 }
+
+/// Answers about every meeting, kept until the app quits.
+@MainActor
+final class ArchiveQAJob: ObservableObject {
+    @Published private(set) var answers: [ArchiveAnswer] = []
+    @Published private(set) var question = ""
+    @Published private(set) var isRunning = false
+    @Published private(set) var error: String?
+
+    func begin(_ question: String) {
+        self.question = question
+        isRunning = true
+        error = nil
+    }
+
+    func finish(_ answer: ArchiveAnswer) {
+        answers.append(answer)
+        question = ""
+        isRunning = false
+    }
+
+    func fail(_ message: String?) {
+        isRunning = false
+        error = message
+        if message == nil { question = "" }
+    }
+
+    func dismissError() { error = nil }
+
+    func clear() {
+        answers.removeAll()
+        error = nil
+    }
+
+    /// Quotes from a deleted meeting go with it.
+    func forget(meetings ids: Set<UUID>) {
+        answers = answers.compactMap { answer in
+            guard answer.groups.contains(where: { ids.contains($0.meetingID) }) else { return answer }
+            let rest = answer.groups.filter { !ids.contains($0.meetingID) }
+            guard !rest.isEmpty else { return nil }
+            var copy = answer
+            copy.groups = rest
+            return copy
+        }
+    }
+}
+
+/// Menu commands that act on the window: its tab, keyboard focus and toasts.
+enum DeckCommand {
+    case show(DeckDetailTab)
+    case search
+    case ask
+    case askAll
+    case addNote
+    case copyMarkdown
+    case step(Int)
+}

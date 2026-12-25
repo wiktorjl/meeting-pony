@@ -18,6 +18,8 @@ struct TranscriptView: View {
     @State private var editingSegmentID: UUID?
     @State private var filteredSpeakerID: UUID?
     @State private var followLive = true
+    /// Keeps the played line in view until the user scrolls away.
+    @State private var followReplay = true
     @State private var scrollState = TranscriptScrollState()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var paused: Bool { isLive && controller.phase.isPaused }
@@ -26,6 +28,12 @@ struct TranscriptView: View {
         guard let filteredSpeakerID else { return meeting.segments }
         return meeting.segments.filter { $0.speakerId == filteredSpeakerID }
     }
+
+    private var unidentifiedSpeakers: Set<UUID> {
+        Set(meeting.speakers.filter { $0.isUnidentified == true }.map(\.id))
+    }
+
+    private var canReplay: Bool { !isLive && controller.canReplay(meeting.id) }
 
     private var showEnglishOnlyControl: Bool {
         meeting.hasTranslations
@@ -89,8 +97,7 @@ struct TranscriptView: View {
                             .padding(.top, 4)
                     } else {
                         let liveTail = (isLive && !paused && filteredSpeakerID == nil) ? meeting.segments.last : nil
-                        let unknown = Set(meeting.speakers.filter { $0.isUnidentified == true }.map(\.id))
-                        let rows = TranscriptParagraph.group(displayedSegments, unidentified: unknown, target: targetSegmentID)
+                        let rows = TranscriptParagraph.group(displayedSegments, unidentified: unidentifiedSpeakers, target: targetSegmentID)
                         ForEach(Array(rows.enumerated()), id: \.element.id) { index, paragraph in
                             let previous = index > 0 ? rows[index - 1].last : nil
                             let segment = paragraph.first
@@ -131,8 +138,10 @@ struct TranscriptView: View {
                                     NSPasteboard.general.setString("[\(segment.formattedTime)] \(name): \(copiedBody)", forType: .string)
                                     onToast("doc.on.doc", "Copied line")
                                 },
-                                englishOnly: controller.englishOnlyTranscript
+                                englishOnly: controller.englishOnlyTranscript,
+                                onPlay: canReplay ? { controller.playAudio(meeting.id, from: $0) } : nil
                             )
+                            .background { if canReplay { ReplayHighlight(cursor: controller.replay.cursor, lines: paragraph.lines) } }
                             .id(segment.id)
                         }
 
@@ -163,6 +172,18 @@ struct TranscriptView: View {
                 .frame(maxWidth: .infinity)
             }
             .background(AppTheme.surfacePrimary)
+            .background {
+                if canReplay {
+                    ReplayFollower(player: controller.replay, cursor: controller.replay.cursor, onStart: { followReplay = true }) { id in
+                        guard followReplay, !scrollState.userIsScrolling, editingSegmentID == nil, targetSegmentID == nil,
+                              let row = TranscriptParagraph.group(displayedSegments, unidentified: unidentifiedSpeakers)
+                                .first(where: { $0.lines.contains { $0.id == id } }) else { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
+                            proxy.scrollTo(row.id, anchor: UnitPoint(x: 0.5, y: 0.3))
+                        }
+                    }
+                }
+            }
             .task(id: targetSegmentID) {
                 guard let target = targetSegmentID else { return }
                 defer { if targetSegmentID == target { targetSegmentID = nil } }
@@ -177,6 +198,7 @@ struct TranscriptView: View {
             }
             .onScrollPhaseChange { _, phase in
                 scrollState.userIsScrolling = phase == .interacting || phase == .tracking || phase == .decelerating
+                if scrollState.userIsScrolling && followReplay { followReplay = false }
             }
             .onScrollGeometryChange(for: TranscriptScrollMetrics.self) { geo in
                 TranscriptScrollMetrics(
@@ -921,6 +943,8 @@ private struct TranscriptRow: View {
     let onReassign: (UUID, UUID) -> Void
     let onCopy: () -> Void
     var englishOnly: Bool = false
+    /// Plays the recording from a time. Nil when this meeting has no saved audio.
+    var onPlay: ((TimeInterval) -> Void)? = nil
 
     @State private var isHovered = false
     @State private var showReview = false
@@ -1064,7 +1088,15 @@ private struct TranscriptRow: View {
             .menuIndicator(.hidden)
             .help("Rename, remember a voice, or reassign this line")
 
-            Text(segment.formattedTime)
+            Button { onPlay?(segment.startTime) } label: {
+            HStack(spacing: 3) {
+                if onPlay != nil {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 6, weight: .bold))
+                        .foregroundStyle(AppTheme.ledBlue)
+                }
+                Text(segment.formattedTime)
+            }
                 .font(AppTheme.monoLabel(isCompact ? 8.5 : 9, weight: .bold))
                 .foregroundStyle(isTarget ? AppTheme.signalOrange : AppTheme.oledDim)
                 .padding(.horizontal, 5)
@@ -1074,6 +1106,11 @@ private struct TranscriptRow: View {
                     RoundedRectangle(cornerRadius: 2.5)
                         .strokeBorder(isTarget ? AppTheme.signalOrange.opacity(0.55) : AppTheme.hairlineSoft, lineWidth: 0.75)
                 )
+            }
+            .buttonStyle(.plain)
+            .allowsHitTesting(onPlay != nil)
+            .help(onPlay != nil ? "Play from here" : "")
+            .accessibilityLabel(onPlay != nil ? "Play from \(segment.formattedTime)" : segment.formattedTime)
 
             if let suggestion, let speaker {
                 Button {
@@ -1109,6 +1146,10 @@ private struct TranscriptRow: View {
     }
 
     @ViewBuilder private var lineOptions: some View {
+        if let onPlay {
+            Button("Play from Here", systemImage: "play.fill") { onPlay(segment.startTime) }
+            Divider()
+        }
         if speaker?.isUnidentified == true {
             Button("Name This Sentence’s Speaker…", systemImage: "person.badge.plus") {
                 assignedName = ""
