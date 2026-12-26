@@ -60,6 +60,8 @@ The screenshots use sample transcript data from the bundled demo call.
   - Type notes in the **Notes** tab during or after a call. A note written while recording is linked to the moment you started typing it. Notes appear in Summary, search, Ask, exports, and the Notes and Minutes templates. They stay out of the follow-up email.
 - **Audio replay (optional)**
   - With **Save Audio for Replay** on, new recordings keep their audio. Click a timestamp to hear that moment, and follow the highlighted line as it plays.
+- **Automatic export (optional)**
+  - Pick a folder, such as one in an Obsidian vault, and each finished recording or import is saved there as a Markdown file. The file follows later changes to the meeting until you edit it yourself.
 - **Compact controls and transcript archive**
   - Click **MINI** or press **⇧⌘M** to switch to the **Compact Call Deck** for live captions, recording controls, Summary and quick questions. Click **FULL** to return to the expanded workspace. Use **Float Window on Top** in the View menu to keep the deck above other windows.
   - In the expanded **Transcripts** sidebar, active recordings appear above dated sections such as **Today**, **Yesterday** and **Past Week**. Search by title, speaker or transcript text, or filter by tag. Remove a single transcript, a whole section or all saved matches. The **Undo** toast restores the most recent removal for five seconds.
@@ -100,6 +102,16 @@ Click **Pause** in the toolbar or press **⇧⌘P**. Meeting Pony releases the s
 Saving audio is off by default. Turn on **Save Audio for Replay** in the audio source menu before you record. Meeting Pony then mixes the selected inputs into one compressed file per meeting, about 15 MB an hour, in `~/Library/Application Support/MeetingPony/audio/`. Earlier recordings have no audio to replay.
 
 Open the meeting and use the bar above it to play, skip 15 seconds or change the speed. Playback is unavailable while anything is recording, because the microphone would pick it up. Right-click a meeting to show its audio in Finder or delete only the audio. Deleting a meeting moves its audio to the Trash once the time to undo has passed.
+
+### Exporting to a folder automatically
+
+Automatic export is off by default. Choose **File → Automatic Export → Choose Folder…**, or use the same entry in the **EXPORT** menu. Recordings and imports that finish from then on are saved there as `2026-03-04 0905 Title.md`, or `2026-03-04 0905 Meeting.md` until you name the meeting. Earlier meetings, the demo call, and meetings with no transcript or notes are left out. The same menu shows the folder in Finder, changes it or turns export off.
+
+Exported files are plain text. Any app that can open the folder can read them, and iCloud Drive, Dropbox or another sync service uploads them if the folder is synced.
+
+Meeting Pony updates a file when the summary is refined or you change the title, words, speaker names or notes. A new title also renames the file if that name is free. **If you edit, move, rename or delete an exported file, Meeting Pony leaves it alone and stops updating that meeting’s file.** Your edits stay in that file and don’t change the meeting in the app. To get a newer copy, use **Export Markdown…**. Files the app didn’t write are never replaced.
+
+Removing a meeting in the app keeps its exported file. If you switch folders, files in the old folder stay there and are no longer updated. If the folder is missing or can’t be written to, Meeting Pony shows a message, keeps the meeting, and tries again at the next export or launch. It never recreates a missing folder.
 
 ### Keyboard shortcuts
 

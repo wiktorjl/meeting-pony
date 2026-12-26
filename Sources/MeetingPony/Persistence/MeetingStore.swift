@@ -40,6 +40,7 @@ final class MeetingStore: @unchecked Sendable {
     private var writeFailureHandler: (@MainActor @Sendable (String) -> Void)?
     private var saveSucceededHandler: (@MainActor @Sendable () -> Void)?
     private var errorStateChangedHandler: (@MainActor @Sendable (String?) -> Void)?
+    private var saveHandler: (@MainActor @Sendable (MeetingRecord) -> Void)?
     private let retryBaseDelay: TimeInterval
     private let retryMaxDelay: TimeInterval
     private let encoder: JSONEncoder
@@ -122,6 +123,11 @@ final class MeetingStore: @unchecked Sendable {
         pendingLock.withLock { errorStateChangedHandler = handler }
     }
 
+    /// Invoked with every version of a meeting passed to `save`, in order, before it is written.
+    func onSave(_ handler: @escaping @MainActor @Sendable (MeetingRecord) -> Void) {
+        pendingLock.withLock { saveHandler = handler }
+    }
+
     func loadAll() -> [MeetingRecord] {
         loadAllWithReport().meetings
     }
@@ -166,9 +172,17 @@ final class MeetingStore: @unchecked Sendable {
             scheduledFlushWorkItem = item
             workItem = item
         }
+        let reportSave = saveHandler
         pendingLock.unlock()
         if let workItem {
             ioQueue.asyncAfter(deadline: .now() + 0.5, execute: workItem)
+        }
+        if let reportSave {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { reportSave(meeting) }
+            } else {
+                Task { @MainActor in reportSave(meeting) }
+            }
         }
     }
 

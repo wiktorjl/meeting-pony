@@ -300,6 +300,11 @@ final class MeetingController: ObservableObject {
         apps.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    // MARK: - Automatic export
+
+    /// Off until the user picks a folder.
+    let automaticExport: AutomaticExport
+
     // MARK: - Engines
 
     private let store: MeetingStore
@@ -336,6 +341,7 @@ final class MeetingController: ObservableObject {
         offersToRecordCalls = preferences?.object(forKey: "offerToRecordCalls") as? Bool ?? true
         let silenced = preferences?.dictionary(forKey: "silencedCallApps") as? [String: String] ?? [:]
         silencedCallApps = Self.sortedByName(silenced.map { CallApp(id: $0.key, name: $0.value) })
+        automaticExport = AutomaticExport(rootDirectoryURL: store.rootDirectoryURL, preferences: preferences)
         self.systemTap = systemTap
         self.microphone = microphone
         self.preferences = preferences
@@ -371,6 +377,8 @@ final class MeetingController: ObservableObject {
         store.onErrorStateChanged { [weak self] message in
             self?.saveErrorBanner = message
         }
+        automaticExport.controller = self
+        store.onSave { [weak self] in self?.automaticExport.meetingSaved($0) }
         let profiles = recognition.profiles
         let canRepairDangling = recognition.loadError == nil && !profiles.isEmpty
         if loadAsync {
@@ -464,6 +472,7 @@ final class MeetingController: ObservableObject {
                 store.save(meeting)
             }
         }
+        automaticExport.resume()
     }
 
     func revealUnreadableMeetingsInFinder() {
@@ -496,7 +505,9 @@ final class MeetingController: ObservableObject {
     @discardableResult
     func flushPendingSavesForQuit() -> [UUID: Error] {
         audioArchive.emptyDeleted()
-        return store.flushNow()
+        let errors = store.flushNow()
+        automaticExport.finishForQuit()
+        return errors
     }
 
     func finishAndFlushForQuit(timeout: Duration = .seconds(8)) async -> [UUID: Error] {
@@ -512,7 +523,9 @@ final class MeetingController: ObservableObject {
             try? await Task.sleep(for: .milliseconds(50))
         }
         audioArchive.emptyDeleted()
-        return store.flushNow()
+        let errors = store.flushNow()
+        await automaticExport.finishForQuit(until: deadline)
+        return errors
     }
 
     // MARK: - Language & Translation Helpers
@@ -864,7 +877,7 @@ final class MeetingController: ObservableObject {
                 micChannel.translatesToEnglish = localWillTranslate
 
                 let record = MeetingRecord(
-                    title: Self.shortTimestamp(),
+                    title: MeetingRecord.automaticTitle(for: Date()),
                     sourceName: mode.description,
                     languageIdentifier: remoteLocale,
                     translationTargetLanguage: (remoteWillTranslate || localWillTranslate) ? "en" : nil,
@@ -1004,7 +1017,7 @@ final class MeetingController: ObservableObject {
             fileURL: demoURL,
             mode: .liveDemo,
             title: "Demo call",
-            sourceName: "Demo Conference Call (3 Speakers)",
+            sourceName: MeetingRecord.demoSourceName,
             playOutLoud: playDemoAudioOutLoud,
             speedMultiplier: demoSpeed
         )
@@ -2642,9 +2655,4 @@ final class MeetingController: ObservableObject {
         echoDetector = nil
     }
 
-    private static func shortTimestamp() -> String {
-        let df = DateFormatter()
-        df.dateFormat = "MMM d, h:mm a"
-        return df.string(from: Date())
-    }
 }

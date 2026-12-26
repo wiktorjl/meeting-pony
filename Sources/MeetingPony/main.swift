@@ -123,6 +123,7 @@ struct MeetingPonyApp: App {
                 Toggle("Save Audio for Replay", isOn: $controller.savesAudio)
                     .disabled(controller.phase.isBusy)
                 CallPromptMenuItems(controller: controller)
+                AutomaticExportMenu(export: controller.automaticExport)
                 Divider()
                 Button("Transcribe Audio File…") { controller.importAudioFile() }
                     .keyboardShortcut("o", modifiers: .command)

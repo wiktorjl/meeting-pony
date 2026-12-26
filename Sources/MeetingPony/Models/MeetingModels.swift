@@ -622,6 +622,18 @@ struct MeetingRecord: Identifiable, Codable, Hashable {
         }.joined(separator: "\n")
     }
 
+    private static var automaticTitleFormat: DateFormatter {
+        let df = DateFormatter()
+        df.dateFormat = "MMM d, h:mm a"
+        return df
+    }
+
+    /// What a recording is called until the user names it.
+    static func automaticTitle(for date: Date) -> String { automaticTitleFormat.string(from: date) }
+
+    /// The user hasn't named this recording: its title is only a date and time.
+    var hasAutomaticTitle: Bool { Self.automaticTitleFormat.date(from: title) != nil }
+
     func exportMarkdown(englishOnly: Bool = false) -> String {
         // Every value comes from speech, the model, file names or typing, never from this app.
         let safe = MarkdownExport.inert

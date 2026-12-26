@@ -1515,6 +1515,7 @@ struct MainWindowView: View {
             } label: {
                 Label("Export Markdown…", systemImage: "square.and.arrow.up")
             }
+            AutomaticExportMenu(export: controller.automaticExport)
         } label: {
             HStack(spacing: 4) {
                 Text("EXPORT")
