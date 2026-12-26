@@ -34,7 +34,7 @@ final class MicrophoneUseMonitor: MicrophoneUseMonitoring, @unchecked Sendable {
     // Confined to `queue`:
     private var onUpdate: (@Sendable ([MicrophoneProcess]) -> Void)?
     private var systemListeners: [PropertyListener] = []
-    private var processListeners: [AudioObjectID: [PropertyListener]] = [:]
+    private var processListeners: [AudioObjectID: PropertyListener] = [:]
     private var lastReported: [MicrophoneProcess]?
     private var safetyTimer: DispatchSourceTimer?
 
@@ -98,9 +98,11 @@ final class MicrophoneUseMonitor: MicrophoneUseMonitoring, @unchecked Sendable {
         for gone in processListeners.keys where !current.contains(gone) { processListeners[gone] = nil }
         // Listen before reading, so a change in between isn't missed.
         for process in others where processListeners[process.id] == nil {
-            processListeners[process.id] = [kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunning].compactMap { selector in
-                PropertyListener(object: process.id, selector: selector, queue: queue) { [weak self] in self?.read(always: false) }
-            }
+            // Core Audio never announces a change of `kAudioProcessPropertyIsRunningInput` itself (macOS 26.7).
+            // It does announce the input devices in use, each time a process takes or releases the microphone.
+            processListeners[process.id] = PropertyListener(
+                object: process.id, selector: kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput, queue: queue
+            ) { [weak self] in self?.read(always: false) }
         }
 
         let users = others.compactMap { process -> MicrophoneProcess? in
