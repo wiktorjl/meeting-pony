@@ -33,6 +33,9 @@ The screenshots use sample transcript data from the bundled demo call.
   - Core Audio’s real-time callbacks copy samples into a lock-free ring. Conversion, transcription and speaker work run on other queues. Every buffer carries its capture time, and audio lost to a device switch or restart becomes silence of the same length, so the call and the microphone stay on one clock.
   - If call audio or the microphone stops arriving mid-recording, Meeting Pony says so and reconnects (recreating the tap, or moving to the current default input), and clears the notice once audio returns.
   - Imported files are read only as far ahead as transcription and the speaker model have got, so memory stays flat and long recordings keep their speakers apart from the first minute.
+- **Call prompts**
+  - When another app starts using a microphone, Meeting Pony offers to record the call. When that call ends, it offers to stop. It never starts or stops a recording by itself.
+  - The prompt names the app you know, even when a browser or an Electron app uses the microphone from a helper process. Siri, dictation, Voice Memos, QuickTime Player and common recorders are ignored.
 - **Live transcription and translation**
   - [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) via [FluidAudio](https://github.com/FluidInference/FluidAudio) is the primary recognizer for supported languages. The app prepares its weights in the background on first use (about 630 MB). Audio stays on this Mac. The language menu shows download status and offers a retry after failure.
   - Apple Speech supplies provisional captions while Ultra processes each input independently. Ultra finalizes text at pauses and uses overlapping windows with word-aligned boundaries during continuous speech. Its word timings and confidence scores feed speaker attribution, transcript review and summaries. Pause and Stop flush the remaining speech.
@@ -73,6 +76,20 @@ The screenshots use sample transcript data from the bundled demo call.
 Before recording or importing, you can open **Meeting Vocabulary…** in the language menu. Apple Speech uses names and terms as hints, including saved speaker names. An explicit rule such as `fig ma => Figma` corrects text from either engine. The list applies to the next recording or import.
 
 To transcribe an existing recording, drop an audio or video file on the window, click **IMPORT**, or choose **File → Transcribe Audio File…** (⌘O). Files are transcribed one at a time, and only while nothing is recording. **File → Run Demo Call** plays the bundled sample. Right-click a saved transcript to rename it, add tags, copy it as Markdown, export it or remove it. To clear a dated section, click the trash icon beside its heading. With a search or tag filter active, bulk removal applies to the visible saved matches.
+
+### Call prompts
+
+After another app has used a microphone for about 3 seconds, a small prompt appears at the top right of the screen. It leaves the keyboard with your call.
+
+- **Record** does the same as **REC** and uses your chosen audio source. With **Microphone Only**, the prompt reminds you that the other side of the call won’t be recorded.
+- **Not Now** keeps the prompt away until that app has been off the microphone for a minute. The prompt also goes away after 20 seconds, or when the app stops using the microphone.
+- **Don’t Ask for …** silences that app. To undo it, choose the app in **File → Silenced Apps**.
+
+A browser may be using the microphone for something other than a call, so its prompt asks whether you’re on one.
+
+When the app has been off the microphone for about 10 seconds during a recording, Meeting Pony offers to stop. This also works for recordings you started yourself, and while paused. The offer stays until you answer it or the app uses the microphone again. An app that first uses the microphone after you started recording counts as the call once it has used it for 30 seconds.
+
+To turn all of this off, uncheck **Offer to Record Calls** in the **File** menu or the audio source menu.
 
 ### Pausing and resuming
 
@@ -222,3 +239,5 @@ Live recording requires permission for the inputs you select. **System + Mic (Ca
 
 1. **System Audio Recording** lets Meeting Pony capture the system mix. Find it in System Settings → Privacy & Security → Screen & System Audio Recording. Without `SIGN_IDENTITY`, builds are ad-hoc signed, so macOS may treat each rebuild as a new app and give it silence even though the old entry still looks allowed. If a recording warns that no call audio arrived, remove Meeting Pony from that list and allow it again.
 2. **Microphone** lets Meeting Pony transcribe voices near the default input. If access is denied, enable Meeting Pony in System Settings → Privacy & Security → Microphone and start recording again.
+
+Call prompts need no permission. Meeting Pony asks Core Audio which apps are using a microphone. It doesn’t open the microphone or listen to do this.

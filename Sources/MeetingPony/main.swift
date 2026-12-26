@@ -88,6 +88,8 @@ struct MeetingPonyApp: App {
                         if Diagnostics.environment("MEETINGPONY_HIDE") == "1" {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.hide(nil) }
                         }
+                    } else {
+                        controller.startCallDetection()
                     }
                 }
         }
@@ -120,6 +122,7 @@ struct MeetingPonyApp: App {
                 }
                 Toggle("Save Audio for Replay", isOn: $controller.savesAudio)
                     .disabled(controller.phase.isBusy)
+                CallPromptMenuItems(controller: controller)
                 Divider()
                 Button("Transcribe Audio File…") { controller.importAudioFile() }
                     .keyboardShortcut("o", modifiers: .command)

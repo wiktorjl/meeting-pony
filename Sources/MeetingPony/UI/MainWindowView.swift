@@ -1366,6 +1366,7 @@ struct MainWindowView: View {
         let mode = controller.captureMode
         return Menu {
             Toggle("Save Audio for Replay", isOn: $controller.savesAudio)
+            CallPromptMenuItems(controller: controller)
             Divider()
             Picker("Audio Source", selection: $controller.captureMode) {
                 ForEach(AudioCaptureMode.allCases) { option in

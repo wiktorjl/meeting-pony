@@ -264,6 +264,42 @@ final class MeetingController: ObservableObject {
     let audioArchive: AudioArchive
     private var recorder: SessionAudioRecorder?
 
+    // MARK: - Call prompts
+
+    @Published var offersToRecordCalls: Bool {
+        didSet {
+            guard offersToRecordCalls != oldValue else { return }
+            preferences?.set(offersToRecordCalls, forKey: "offerToRecordCalls")
+        }
+    }
+    /// Apps the user doesn't want to be asked about, by name.
+    @Published private(set) var silencedCallApps: [CallApp] {
+        didSet {
+            preferences?.set(Dictionary(uniqueKeysWithValues: silencedCallApps.map { ($0.id, $0.name) }), forKey: "silencedCallApps")
+        }
+    }
+    private var callWatch: CallWatch?
+
+    /// Starts noticing calls in other apps. Only the running app asks for this, never tests or command-line modes.
+    func startCallDetection(monitor: any MicrophoneUseMonitoring = MicrophoneUseMonitor(),
+                            presenter: (any CallPromptPresenting)? = nil) {
+        guard callWatch == nil else { return }
+        callWatch = CallWatch(controller: self, monitor: monitor, presenter: presenter ?? CallPromptPresenter())
+    }
+
+    func silenceCallApp(_ app: CallApp) {
+        guard !silencedCallApps.contains(where: { $0.id == app.id }) else { return }
+        silencedCallApps = Self.sortedByName(silencedCallApps + [app])
+    }
+
+    func unsilenceCallApp(_ app: CallApp) {
+        silencedCallApps.removeAll { $0.id == app.id }
+    }
+
+    private static func sortedByName(_ apps: [CallApp]) -> [CallApp] {
+        apps.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
     // MARK: - Engines
 
     private let store: MeetingStore
@@ -297,6 +333,9 @@ final class MeetingController: ObservableObject {
         self.store = store
         audioArchive = AudioArchive(rootDirectoryURL: store.rootDirectoryURL)
         savesAudio = preferences?.bool(forKey: "saveAudioForReplay") ?? false
+        offersToRecordCalls = preferences?.object(forKey: "offerToRecordCalls") as? Bool ?? true
+        let silenced = preferences?.dictionary(forKey: "silencedCallApps") as? [String: String] ?? [:]
+        silencedCallApps = Self.sortedByName(silenced.map { CallApp(id: $0.key, name: $0.value) })
         self.systemTap = systemTap
         self.microphone = microphone
         self.preferences = preferences
