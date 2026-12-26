@@ -4,21 +4,25 @@
 
 Meeting Pony is a native app for Apple Silicon Macs running macOS 26 or later. Record system audio, your microphone, or both. Follow a speaker-labeled transcript as it comes in, open the automatically updating **Summary**, or use **Ask** to find decisions and action items with links to the original sentences. Transcription, speaker recognition and summaries run on your Mac. Meeting Pony stores transcripts locally. It doesn’t save audio unless you turn on **Save Audio for Replay**.
 
-![Meeting Pony’s full workspace with a speaker-labeled transcript, audio source selector and dated transcript sections](assets/screenshot-workspace.png)
+![Meeting Pony’s Tracks sidebar and replay controls, with Priya’s current sentence highlighted in the transcript](assets/screenshot-workspace.png)
 
 Download the Apple Silicon DMG from [Releases](https://github.com/wiktorjl/meeting-pony/releases), open it, and drag **Meeting Pony** into **Applications**.
 
 ## Screenshots
 
-The screenshots use sample transcript data from the bundled demo call.
+These screenshots use fictional meetings. With [audio replay](#replaying-audio) enabled, click a timestamp to hear the highlighted sentence.
 
 ### Automatic summary
 
-![Summary showing the meeting focus, purpose and topic key points with clickable speaker and timestamp references](assets/screenshot-summary.png)
+![The Overview template groups launch decisions and tasks by topic, with speaker names and timestamps linking back to the transcript](assets/screenshot-summary.png)
 
-### Ask
+### Ask across meetings
 
-![Ask showing a list of action items, owners, deadlines and timestamp citations](assets/screenshot-qa.png)
+![Ask with All Calls selected, showing Daniel’s commitments from three meetings and a timestamp for each answer](assets/screenshot-qa.png)
+
+### Personal notes
+
+![Notes from launch planning, with timestamps on two notes written during the call and a follow-up added afterward](assets/screenshot-notes.png)
 
 ### Compact Call Deck
 
@@ -64,7 +68,7 @@ The screenshots use sample transcript data from the bundled demo call.
   - Pick a folder, such as one in an Obsidian vault, and each finished recording or import is saved there as a Markdown file. The file follows later changes to the meeting until you edit it yourself.
 - **Compact controls and transcript archive**
   - Click **MINI** or press **⇧⌘M** to switch to the **Compact Call Deck** for live captions, recording controls, Summary and quick questions. Click **FULL** to return to the expanded workspace. Use **Float Window on Top** in the View menu to keep the deck above other windows.
-  - In the expanded **Transcripts** sidebar, active recordings appear above dated sections such as **Today**, **Yesterday** and **Past Week**. Search by title, speaker or transcript text, or filter by tag. Remove a single transcript, a whole section or all saved matches. The **Undo** toast restores the most recent removal for five seconds.
+  - In the expanded **Tracks** sidebar, active recordings appear above dated sections such as **Today**, **Yesterday** and **Past Week**. Search by title, speaker or transcript text, or filter by tag. Remove a single transcript, a whole section or all saved matches. The **Undo** toast restores the most recent removal for five seconds.
 
 ## Using It
 
@@ -83,6 +87,8 @@ To transcribe an existing recording, drop an audio or video file on the window, 
 
 After another app has used a microphone for about 3 seconds, a small prompt appears at the top right of the screen. It leaves the keyboard with your call.
 
+<img src="assets/screenshot-call-start.png" width="330" alt="Meeting Pony offers to record a FaceTime call, dismiss the prompt or silence future prompts for FaceTime">
+
 - **Record** does the same as **REC** and uses your chosen audio source. With **Microphone Only**, the prompt reminds you that the other side of the call won’t be recorded.
 - **Not Now** keeps the prompt away until that app has been off the microphone for a minute. The prompt also goes away after 20 seconds, or when the app stops using the microphone.
 - **Don’t Ask for …** silences that app. To undo it, choose the app in **File → Silenced Apps**.
@@ -90,6 +96,8 @@ After another app has used a microphone for about 3 seconds, a small prompt appe
 A browser may be using the microphone for something other than a call, so its prompt asks whether you’re on one.
 
 When the app has been off the microphone for about 10 seconds during a recording, Meeting Pony offers to stop. This also works for recordings you started yourself, and while paused. The offer stays until you answer it or the app uses the microphone again. An app that first uses the microphone after you started recording counts as the call once it has used it for 30 seconds.
+
+<img src="assets/screenshot-call-end.png" width="330" alt="When the FaceTime call appears to end, Meeting Pony offers Stop and Keep Recording">
 
 To turn all of this off, uncheck **Offer to Record Calls** in the **File** menu or the audio source menu.
 
@@ -158,7 +166,7 @@ The app needs a few seconds of clear speech and the on-device WeSpeaker model. B
 
 ### Browsing a speaker’s history
 
-Choose **Voices** next to **Transcripts** in the sidebar and select a saved speaker. Their words are grouped by meeting, newest first. Search for a phrase or meeting title, then click a timestamp to jump to the highlighted line in the full transcript. You can also click a linked speaker’s name in a transcript and choose **View Across Meetings**.
+Choose **Voices** next to **Tracks** in the sidebar and select a saved speaker. Their words are grouped by meeting, newest first. Search for a phrase or meeting title, then click a timestamp to jump to the highlighted line in the full transcript. You can also click a linked speaker’s name in a transcript and choose **View Across Meetings**.
 
 Older recordings may only have a name. When that name uniquely matches a saved speaker, the meeting shows **Name only**. Choose **Link Speaker** to confirm the connection or **Exclude** to leave those lines out. To link a different name in an archived recording, click the name and choose **Rename or Remember Voice…** → **Link to speaker history…**. Linking a recording leaves the transcript and voiceprint unchanged.
 
